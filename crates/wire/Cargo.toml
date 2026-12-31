@@ -1,0 +1,12 @@
+[package]
+name = "netkit-wire"
+description = "Bit packing, records, acks and packets. No std, no allocation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libm.workspace = true
+
+[lints]
+workspace = true

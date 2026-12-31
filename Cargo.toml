@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "game", "play"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+netkit-alloc = { path = "crates/alloc" }
+netkit-wire = { path = "crates/wire" }
+netkit-sim = { path = "crates/sim" }
+netkit-room = { path = "crates/room" }
+netkit-client = { path = "crates/client" }
+netkit-web = { path = "crates/web" }
+netkit-net = { path = "crates/net" }
+libm = "0.2.16"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+# The page's build: small to download, still quick.
+[profile.web]
+inherits = "release"
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

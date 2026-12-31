@@ -1,0 +1,167 @@
+//! Player to server: what the player held for the last few ticks (so one lost packet costs
+//! nothing), the acts the server hasn't confirmed (so each arrives, and is done once), and which
+//! snapshots the player has.
+
+use crate::record::{self, MAX_FIELDS, Record};
+use crate::{BitReader, BitWriter, DecodeError, KIND_BITS, KIND_INPUT};
+
+/// Ticks of input in a packet: the newest and the ones before it.
+pub const MAX_TICKS: usize = 8;
+/// Acts in a packet.
+pub const MAX_ACTS: usize = 8;
+const BACK_BITS: u32 = 7;
+
+/// An act with its number and the tick it was done at.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stamped<A> {
+    pub seq: u16,
+    pub tick: u32,
+    pub act: A,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputPacket<I, A> {
+    /// What the player has: the stream, the newest datagram and the 32 before it (`ack`).
+    pub ack: (u8, u16, u32),
+    /// The player's clock (ms, wrapping), echoed back to time the round trip.
+    pub time_ms: u16,
+    /// The tick of `inputs[0]`; `inputs[i]` is for `i` ticks before it.
+    pub tick: u32,
+    pub inputs: [I; MAX_TICKS],
+    pub n_inputs: usize,
+    /// Oldest first, numbered in a row.
+    pub acts: [Stamped<A>; MAX_ACTS],
+    pub n_acts: usize,
+}
+
+impl<I: Record, A: Record> Default for InputPacket<I, A> {
+    fn default() -> Self {
+        Self {
+            ack: (0, 0, 0),
+            time_ms: 0,
+            tick: 0,
+            inputs: [I::default(); MAX_TICKS],
+            n_inputs: 0,
+            acts: [Stamped::default(); MAX_ACTS],
+            n_acts: 0,
+        }
+    }
+}
+
+impl<I: Record, A: Record> InputPacket<I, A> {
+    /// Into `buf`: the bytes written, or `None` if it doesn't fit or isn't well made.
+    pub fn encode(&self, buf: &mut [u8]) -> Option<usize> {
+        if !(1..=MAX_TICKS).contains(&self.n_inputs) || self.n_acts > MAX_ACTS {
+            return None;
+        }
+        let mut w = BitWriter::new(buf);
+        w.write_bits(KIND_INPUT, KIND_BITS);
+        w.write_u8(self.ack.0);
+        w.write_u16(self.ack.1);
+        w.write_u32(self.ack.2);
+        w.write_u16(self.time_ms);
+        w.write_u32(self.tick);
+        w.write_bits(self.n_inputs as u32 - 1, 3);
+        // Each against the one after it: held keys cost a bit a tick.
+        let mut base = [0; MAX_FIELDS];
+        for i in &self.inputs[..self.n_inputs] {
+            let cur = record::pack(i);
+            record::write::<I>(&mut w, &cur, &base);
+            base = cur;
+        }
+        w.write_bits(self.n_acts as u32, 4);
+        let acts = &self.acts[..self.n_acts];
+        if let Some(first) = acts.first() {
+            w.write_u16(first.seq);
+            for (k, a) in acts.iter().enumerate() {
+                if a.seq != first.seq.wrapping_add(k as u16) {
+                    return None;
+                }
+                // One done long ago and still unconfirmed says it is as old as can be said.
+                w.write_bits(self.tick.saturating_sub(a.tick).min((1 << BACK_BITS) - 1), BACK_BITS);
+                record::write::<A>(&mut w, &record::pack(&a.act), &[0; MAX_FIELDS]);
+            }
+        }
+        (!w.overflowed()).then(|| w.bytes_written())
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = BitReader::new(bytes);
+        if r.read_bits(KIND_BITS) != KIND_INPUT {
+            return Err(DecodeError::WrongKind);
+        }
+        let mut p = Self {
+            ack: (r.read_u8(), r.read_u16(), r.read_u32()),
+            time_ms: r.read_u16(),
+            tick: r.read_u32(),
+            n_inputs: r.read_bits(3) as usize + 1,
+            ..Self::default()
+        };
+        let mut base = [0; MAX_FIELDS];
+        for i in &mut p.inputs[..p.n_inputs] {
+            base = record::read::<I>(&mut r, &base)?;
+            *i = I::from_words(&base);
+        }
+        p.n_acts = r.read_bits(4) as usize;
+        if p.n_acts > MAX_ACTS {
+            return Err(DecodeError::Invalid);
+        }
+        if p.n_acts > 0 {
+            let first = r.read_u16();
+            for k in 0..p.n_acts {
+                let tick = p.tick.saturating_sub(r.read_bits(BACK_BITS));
+                let act = A::from_words(&record::read::<A>(&mut r, &[0; MAX_FIELDS])?);
+                p.acts[k] = Stamped { seq: first.wrapping_add(k as u16), tick, act };
+            }
+        }
+        if r.overflowed() { Err(DecodeError::Truncated) } else { Ok(p) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    crate::record! { struct Held { turn: range(-1.0, 1.0, 8), fire: flag } }
+    crate::record! { struct Buy { item: bits(6) } }
+
+    fn packet() -> InputPacket<Held, Buy> {
+        let mut p =
+            InputPacket { ack: (3, 0xBEEF, 0xF0F0_0F0F), time_ms: 4321, tick: 900, ..Default::default() };
+        p.n_inputs = MAX_TICKS;
+        for (k, i) in p.inputs.iter_mut().enumerate() {
+            *i = Held { turn: 0.0, fire: k < 2 };
+        }
+        p.n_acts = 2;
+        p.acts[0] = Stamped { seq: u16::MAX, tick: 895, act: Buy { item: 9 } };
+        p.acts[1] = Stamped { seq: 0, tick: 900, act: Buy { item: 1 } };
+        p
+    }
+
+    #[test]
+    fn a_packet_round_trips_and_is_small() {
+        let p = packet();
+        let mut buf = [0u8; 256];
+        let n = p.encode(&mut buf).unwrap();
+        assert_eq!(InputPacket::decode(&buf[..n]).unwrap(), p);
+        assert!(n < 32, "{n} bytes");
+    }
+
+    #[test]
+    fn cut_or_hostile_bytes_are_refused_without_a_panic() {
+        let mut buf = [0u8; 256];
+        let n = packet().encode(&mut buf).unwrap();
+        for cut in 0..n {
+            assert!(InputPacket::<Held, Buy>::decode(&buf[..cut]).is_err(), "cut at {cut}");
+        }
+        let mut x = 1u32;
+        for _ in 0..20_000 {
+            let mut junk = [0u8; 40];
+            for b in &mut junk {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *b = (x >> 24) as u8;
+            }
+            let _ = InputPacket::<Held, Buy>::decode(&junk);
+        }
+    }
+}

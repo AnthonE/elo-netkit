@@ -1,0 +1,96 @@
+//! One player's connection: a hello on a stream, then datagrams both ways until either hangs up.
+
+use std::time::{Duration, Instant};
+
+use netkit_sim::Game;
+use netkit_sim::wire::MAX_DATAGRAM;
+use serde_json::{Value, json};
+use wtransport::{Connection, VarInt};
+
+use crate::rooms::{Full, Handle, Rooms, ToRoom};
+
+/// How long someone has to say hello, and how much they may say.
+const HELLO: Duration = Duration::from_secs(5);
+const HELLO_MOST: usize = 1_024;
+/// Datagrams a second a page may send, and at once. Ours sends about [`Game::TICK_HZ`].
+const RATE: f64 = 200.0;
+const BURST: f64 = 200.0;
+
+/// Reloading helps a player whose page is old; whoever makes the game has two builds to match.
+const OTHER_RULES: &str =
+    "this page and the server are different versions of the game: reload, or build both again";
+
+/// Tells the room they've gone, however this ends.
+struct Seated {
+    room: Handle,
+    seat: usize,
+}
+
+impl Drop for Seated {
+    fn drop(&mut self) {
+        self.room.send(ToRoom::Leave { seat: self.seat });
+    }
+}
+
+pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<()> {
+    let (mut tx, mut rx) = tokio::time::timeout(HELLO, line.accept_bi()).await??;
+    let hello = tokio::time::timeout(HELLO, async {
+        let mut said = Vec::new();
+        let mut buf = [0u8; 256];
+        while !said.contains(&b'\n') && said.len() < HELLO_MOST {
+            let Some(n) = rx.read(&mut buf).await? else { break };
+            said.extend_from_slice(&buf[..n]);
+        }
+        anyhow::Ok(said)
+    })
+    .await??;
+    let hello: Value = serde_json::from_slice(&hello).unwrap_or(Value::Null);
+    let seated = seat(&hello, &line, rooms).await;
+    let answer = match &seated {
+        Ok(s) => json!({ "seat": s.seat, "room": s.room.code }),
+        Err(why) => json!({ "error": why }),
+    };
+    tx.write_all(format!("{answer}\n").as_bytes()).await?;
+    let Ok(seated) = seated else {
+        // Give the answer time to arrive before the line goes.
+        let _ = tokio::time::timeout(HELLO, line.closed()).await;
+        return Ok(());
+    };
+
+    let (mut allowed, mut last) = (BURST, Instant::now());
+    while let Ok(datagram) = line.receive_datagram().await {
+        let at = Instant::now();
+        allowed = (allowed + (at - last).as_secs_f64() * RATE).min(BURST);
+        last = at;
+        if allowed < 1.0 || datagram.len() > MAX_DATAGRAM {
+            continue;
+        }
+        allowed -= 1.0;
+        if !seated.room.send(ToRoom::Data { seat: seated.seat, datagram, at }) {
+            line.close(VarInt::from_u32(1), b"the match closed");
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Result<Seated, &'static str> {
+    if hello["rules"].as_str() != Some(&rooms.rules()) {
+        return Err(OTHER_RULES);
+    }
+    let code = hello["room"].as_str().unwrap_or("").to_ascii_lowercase();
+    if code.len() > 24 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err("a room's code is letters, digits and dashes, 24 at most");
+    }
+    // One may fill or close between being found and being joined: look again.
+    for _ in 0..3 {
+        let room = rooms.find(&code).map_err(|f| match f {
+            Full::Room => "that room is full",
+            Full::Server => "the server is full",
+        })?;
+        if let Some(seat) = room.join(line.clone()).await {
+            return Ok(Seated { room, seat });
+        }
+    }
+    Err("that room is full")
+}

@@ -1,0 +1,31 @@
+# What `cargo play check` runs, then the game in two real browsers.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with: { node-version: "22" }
+      - run: rustup update stable && rustup default stable && rustup component add clippy rustfmt && rustup target add wasm32-unknown-unknown
+      - name: lint, tests, and the browser plays the same game
+        run: cargo play check
+      - name: a browser
+        working-directory: e2e
+        run: npm i --no-save --prefix . playwright@1.56.1 && npx --prefix . playwright install --with-deps chromium
+      - name: two people in two browsers, and one alone
+        run: |
+          cargo play --http 127.0.0.1:8123 --udp 4533 &
+          for i in $(seq 60); do curl -sf 127.0.0.1:8123/netkit.json && break; sleep 1; done
+          node e2e/play.mjs http://127.0.0.1:8123/

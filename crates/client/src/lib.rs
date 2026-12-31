@@ -1,0 +1,464 @@
+//! The player's half: what the server said, what the player is doing about it before the server
+//! answers, and what to draw this instant.
+//!
+//! Hand it datagrams as they come ([`Client::receive`]), what the player holds each frame
+//! ([`Client::update`]), and send what [`Client::packet`] gives you. Then draw [`Client::me`] and
+//! [`Client::things`]. It has no socket, no engine and no clock: `now` is any clock in seconds that
+//! only goes forward.
+
+#![forbid(unsafe_code)]
+
+mod clock;
+
+pub use clock::Clock;
+
+use std::collections::VecDeque;
+
+use netkit_sim::wire::ack::{AckWindow, Verdict};
+use netkit_sim::wire::input::{InputPacket, MAX_ACTS, MAX_TICKS, Stamped};
+use netkit_sim::wire::snapshot::{
+    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, Header, KEPT, ME_BACK_BITS, ME_KEPT, id_bits,
+};
+use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_FIELDS, Words, record};
+use netkit_sim::{Game, Record, floats};
+
+/// Ticks of the player's input and predictions kept.
+const HISTORY: usize = 128;
+/// Records of an entity kept to draw between.
+const TRACK: usize = 16;
+/// Ticks over which an entity that lay still is drawn into its next record.
+const BLEND: f64 = 3.0;
+/// Acts unconfirmed at once.
+const ACTS: usize = 32;
+/// How fast a wrong prediction is eased away (1/s).
+const SETTLE: f64 = 12.0;
+
+/// One entity, as the page has it.
+#[derive(Clone)]
+struct Thing<E: Record> {
+    /// The newest records taken, by their number: what a change is against.
+    kept: [(u8, Words); KEPT as usize],
+    taken: u32,
+    /// What there was to draw and since when, oldest first (`None`: not there).
+    track: [(u32, Option<E>); TRACK],
+    n: usize,
+}
+
+impl<E: Record> Thing<E> {
+    fn new() -> Self {
+        Self { kept: [(u8::MAX, [0; MAX_FIELDS]); KEPT as usize], taken: 0, track: [(0, None); TRACK], n: 0 }
+    }
+
+    fn base(&self, number: u8) -> Option<&Words> {
+        (1..=self.taken.min(KEPT))
+            .map(|back| &self.kept[((self.taken - back) % KEPT) as usize])
+            .find(|(n, _)| *n == number)
+            .map(|(_, w)| w)
+    }
+
+    fn take(&mut self, tick: u32, number: u8, words: Option<&Words>) {
+        if let Some(w) = words {
+            self.kept[(self.taken % KEPT) as usize] = (number, *w);
+            self.taken += 1;
+        }
+        let new = (tick, words.map(|w| E::from_words(w)));
+        if self.n > 0 && self.track[self.n - 1].0 >= tick {
+            self.track[self.n - 1] = new;
+            return;
+        }
+        if self.n == TRACK {
+            self.track.copy_within(1.., 0);
+            self.n -= 1;
+        }
+        self.track[self.n] = new;
+        self.n += 1;
+    }
+
+    fn at(&self, at: f64, jumped: fn(&E, &E) -> bool) -> Option<E> {
+        let track = &self.track[..self.n];
+        let k = track.iter().rposition(|(t, _)| f64::from(*t) <= at)?;
+        let (ta, a) = track[k];
+        let a = a?;
+        let Some(&(tb, Some(b))) = track.get(k + 1) else { return Some(a) };
+        if jumped(&a, &b) {
+            return Some(a);
+        }
+        // Nothing said since `a` means nothing changed since: it only set off for `b` at the end.
+        let gap = f64::from(tb - ta);
+        let over = gap.min(BLEND);
+        let t = (at - f64::from(ta) - (gap - over)) / over;
+        Some(if t <= 0.0 { a } else { a.between(&b, t as f32) })
+    }
+}
+
+/// What a snapshot said, read whole before any of it is believed.
+struct Scratch {
+    things: Vec<(u16, u8, Option<Words>)>,
+    events: Vec<(u32, Words)>,
+}
+
+/// How the connection is doing, for a corner of the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Health {
+    pub rtt_ms: f32,
+    /// Ticks this player runs ahead of the server, and draws others behind it.
+    pub lead: f32,
+    pub behind: f32,
+    /// Of the last 30 ticks, how many the server had to stand in for.
+    pub missed: u8,
+    /// How far off the last correction was, summed over the player's drawn fields.
+    pub correction: f32,
+}
+
+pub struct Client<G: Game> {
+    clock: Clock,
+    ack: AckWindow,
+    inputs: [(u32, G::Input); HISTORY],
+    /// The newest tick this player has input for.
+    newest: u32,
+    acts: VecDeque<Stamped<G::Act>>,
+    act_seq: u16,
+
+    me_kept: [(u32, Words); ME_KEPT as usize],
+    /// The server's last word on the player, and the tick it was for.
+    told: Option<(u32, G::Me)>,
+    predicted: [(u32, G::Me); HISTORY],
+    /// How far what is drawn is from what is predicted, easing away since a moment.
+    error: ([f32; MAX_FIELDS], f64),
+
+    things: Vec<Thing<G::Entity>>,
+    events: VecDeque<(u32, G::Event)>,
+    event_next: u16,
+    scratch: Scratch,
+    missed: u8,
+    correction: f32,
+}
+
+impl<G: Game> Default for Client<G> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<G: Game> Client<G> {
+    pub fn new() -> Self {
+        Self {
+            clock: Clock::new(G::TICK_HZ),
+            ack: AckWindow::default(),
+            inputs: [(0, G::Input::default()); HISTORY],
+            newest: 0,
+            acts: VecDeque::with_capacity(ACTS),
+            act_seq: 0,
+            me_kept: [(0, [0; MAX_FIELDS]); ME_KEPT as usize],
+            told: None,
+            predicted: [(0, G::Me::default()); HISTORY],
+            error: ([0.0; MAX_FIELDS], 0.0),
+            things: vec![Thing::new(); G::MAX_ENTITIES],
+            events: VecDeque::with_capacity(256),
+            event_next: 0,
+            scratch: Scratch { things: Vec::with_capacity(G::MAX_ENTITIES), events: Vec::with_capacity(32) },
+            missed: 0,
+            correction: 0.0,
+        }
+    }
+
+    /// Takes a datagram that came at `now`. An error means it wasn't one of ours, and nothing of it
+    /// was taken.
+    pub fn receive(&mut self, bytes: &[u8], now: f64) -> Result<(), DecodeError> {
+        let mut r = BitReader::new(bytes);
+        let h = Header::read(&mut r)?;
+        let verdict = self.ack.check(h.stream, h.seq, h.tick);
+        let fresh = match verdict {
+            Verdict::Stale => return Ok(()),
+            Verdict::NewStream(_) => true,
+            Verdict::Next(_) | Verdict::Unsequenced => false,
+        };
+        let me = if h.has_me { Some(self.read_me(&mut r, h.tick, fresh)?) } else { None };
+        let first = if h.has_me { self.read_events(&mut r, h.tick)? } else { 0 };
+        self.read_things(&mut r, fresh)?;
+
+        // All of it is good.
+        if fresh {
+            self.start_over();
+        }
+        self.ack.commit(h.stream, verdict, h.tick);
+        for (k, (tick, w)) in self.scratch.events.drain(..).enumerate() {
+            if first.wrapping_add(k as u16) == self.event_next {
+                self.event_next = self.event_next.wrapping_add(1);
+                self.events.push_back((tick, G::Event::from_words(&w)));
+            }
+        }
+        for (id, number, w) in self.scratch.things.drain(..) {
+            self.things[usize::from(id)].take(h.tick, number, w.as_ref());
+        }
+        if let Some(w) = me {
+            while self.acts.front().is_some_and(|a| h.act_next.wrapping_sub(a.seq) as i16 > 0) {
+                self.acts.pop_front();
+            }
+            self.missed = h.missed;
+            let ms = (now * 1000.0) as u64 as u16;
+            let rtt = (self.newest != 0 && h.hold_ms < 1_023)
+                .then(|| (f64::from(ms.wrapping_sub(h.time_echo)) - f64::from(h.hold_ms)) / 1000.0);
+            self.clock.on_snapshot(h.tick, now, rtt, h.depth);
+            self.me_kept[(h.tick % ME_KEPT) as usize] = (h.tick, w);
+            self.correct(h.tick, G::Me::from_words(&w), now);
+        }
+        Ok(())
+    }
+
+    fn read_me(&mut self, r: &mut BitReader<'_>, tick: u32, fresh: bool) -> Result<Words, DecodeError> {
+        let base = if r.read_bool() {
+            let at = tick.wrapping_sub(r.read_bits(ME_BACK_BITS));
+            let (t, w) = self.me_kept[(at % ME_KEPT) as usize];
+            if t != at || fresh {
+                return Err(DecodeError::NoBaseline);
+            }
+            w
+        } else {
+            [0; MAX_FIELDS]
+        };
+        record::read::<G::Me>(r, &base)
+    }
+
+    fn read_events(&mut self, r: &mut BitReader<'_>, tick: u32) -> Result<u16, DecodeError> {
+        self.scratch.events.clear();
+        let n = r.read_bits(EVENT_COUNT_BITS);
+        let first = if n > 0 { r.read_u16() } else { 0 };
+        for _ in 0..n {
+            let at = tick.saturating_sub(r.read_bits(EVENT_BACK_BITS));
+            self.scratch.events.push((at, record::read::<G::Event>(r, &[0; MAX_FIELDS])?));
+        }
+        Ok(first)
+    }
+
+    fn read_things(&mut self, r: &mut BitReader<'_>, fresh: bool) -> Result<(), DecodeError> {
+        self.scratch.things.clear();
+        while r.read_bool() {
+            let id = r.read_bits(id_bits(G::MAX_ENTITIES)) as usize;
+            let number = r.read_bits(COUNT_BITS) as u8;
+            let there = r.read_bool();
+            if id >= G::MAX_ENTITIES || self.scratch.things.len() == G::MAX_ENTITIES {
+                return Err(DecodeError::Invalid);
+            }
+            let words = if there {
+                let base = if r.read_bool() {
+                    let n = r.read_bits(COUNT_BITS) as u8;
+                    let held = if fresh { None } else { self.things[id].base(n) };
+                    *held.ok_or(DecodeError::NoBaseline)?
+                } else {
+                    [0; MAX_FIELDS]
+                };
+                Some(record::read::<G::Entity>(r, &base)?)
+            } else {
+                None
+            };
+            self.scratch.things.push((id as u16, number, words));
+        }
+        if r.overflowed() { Err(DecodeError::Truncated) } else { Ok(()) }
+    }
+
+    /// A new seat: nothing held is of this match.
+    fn start_over(&mut self) {
+        self.clock = Clock::new(G::TICK_HZ);
+        self.newest = 0;
+        self.inputs.fill((0, G::Input::default()));
+        self.predicted.fill((0, G::Me::default()));
+        self.me_kept.fill((0, [0; MAX_FIELDS]));
+        self.told = None;
+        self.error.0 = [0.0; MAX_FIELDS];
+        self.things.fill(Thing::new());
+        self.events.clear();
+        self.event_next = 0;
+        self.acts.clear();
+        self.act_seq = 0;
+    }
+
+    /// The server's word on the player at `tick`: what they've done since is done again from there.
+    fn correct(&mut self, tick: u32, me: G::Me, now: f64) {
+        let before = self.predicted[self.newest as usize % HISTORY];
+        self.told = Some((tick, me));
+        self.replay();
+        let after = self.predicted[self.newest as usize % HISTORY].1;
+        if before.0 != self.newest || self.newest <= tick {
+            return;
+        }
+        if G::me_jumped(&before.1, &after) {
+            self.error.0 = [0.0; MAX_FIELDS];
+            return;
+        }
+        let (was, is) = (floats(&before.1), floats(&after));
+        let left = self.error_left(now);
+        self.correction = 0.0;
+        for (k, blend) in <G::Me as Record>::BLENDS.iter().enumerate() {
+            let off = match blend {
+                Blend::Step => 0.0,
+                Blend::Line => was[k] - is[k],
+                Blend::Turn => record::short_way(is[k], was[k]),
+            };
+            self.correction += off.abs();
+            self.error.0[k] = left[k] + off;
+        }
+        self.error.1 = now;
+    }
+
+    fn error_left(&self, now: f64) -> [f32; MAX_FIELDS] {
+        let fade = (-SETTLE * (now - self.error.1).max(0.0)).exp() as f32;
+        self.error.0.map(|e| e * fade)
+    }
+
+    /// Every tick from the server's last word to the newest.
+    fn replay(&mut self) {
+        let Some((tick, mut me)) = self.told else { return };
+        self.predicted[tick as usize % HISTORY] = (tick, me);
+        let (mut last, mut missed) = (self.input_at(tick).unwrap_or_default(), 0);
+        for t in tick + 1..=self.newest.min(tick + HISTORY as u32 - 1) {
+            let i = match self.input_at(t) {
+                Some(i) => {
+                    (last, missed) = (i, 0);
+                    i
+                }
+                None => {
+                    missed += 1;
+                    G::stand_in(&last, missed - 1)
+                }
+            };
+            G::predict(&mut me, &i);
+            self.predicted[t as usize % HISTORY] = (t, me);
+        }
+    }
+
+    fn input_at(&self, t: u32) -> Option<G::Input> {
+        let (at, i) = self.inputs[t as usize % HISTORY];
+        (at == t).then_some(i)
+    }
+
+    /// Call every frame with what the player holds now. True when there is something to send.
+    pub fn update(&mut self, now: f64, held: G::Input) -> bool {
+        if !self.clock.synced() {
+            return false;
+        }
+        let target = self.clock.input_tick(now).max(1);
+        if self.newest == 0 || target > self.newest + MAX_TICKS as u32 {
+            // Just seated, or the page was asleep: carry on from now.
+            self.newest = target - 1;
+        }
+        if target <= self.newest {
+            return false;
+        }
+        let held = held.crossed();
+        for t in self.newest + 1..=target {
+            self.inputs[t as usize % HISTORY] = (t, held);
+            let (at, mut me) = self.predicted[(t - 1) as usize % HISTORY];
+            if at == t - 1 {
+                G::predict(&mut me, &held);
+                self.predicted[t as usize % HISTORY] = (t, me);
+            }
+        }
+        let gap = self.predicted[target as usize % HISTORY].0 != target;
+        self.newest = target;
+        if gap {
+            self.replay();
+        }
+        true
+    }
+
+    /// Does something once. False if too many are still unconfirmed.
+    pub fn act(&mut self, act: G::Act) -> bool {
+        if self.acts.len() == ACTS || !self.clock.synced() {
+            return false;
+        }
+        self.acts.push_back(Stamped { seq: self.act_seq, tick: self.newest + 1, act });
+        self.act_seq = self.act_seq.wrapping_add(1);
+        true
+    }
+
+    /// The packet to send now, into `buf`: the bytes written.
+    pub fn packet(&self, now: f64, buf: &mut [u8]) -> Option<usize> {
+        if self.newest == 0 {
+            return None;
+        }
+        let mut p = InputPacket::<G::Input, G::Act> {
+            ack: self.ack.ack(),
+            time_ms: (now * 1000.0) as u64 as u16,
+            tick: self.newest,
+            ..InputPacket::default()
+        };
+        while p.n_inputs < MAX_TICKS
+            && let Some(i) = self.newest.checked_sub(p.n_inputs as u32).and_then(|t| self.input_at(t))
+        {
+            p.inputs[p.n_inputs] = i;
+            p.n_inputs += 1;
+        }
+        for a in self.acts.iter().take(MAX_ACTS) {
+            p.acts[p.n_acts] = *a;
+            p.n_acts += 1;
+        }
+        p.encode(buf)
+    }
+
+    /// The player, as they are drawn at `now`.
+    pub fn me(&self, now: f64) -> Option<G::Me> {
+        let (told, me) = self.told?;
+        let at = self.clock.own_tick(now).clamp(f64::from(told), f64::from(self.newest.max(told)));
+        let t = at.floor() as u32;
+        let get = |t: u32| {
+            let (at, m) = self.predicted[t as usize % HISTORY];
+            (at == t).then_some(m)
+        };
+        let a = get(t).unwrap_or(me);
+        let drawn = match get(t + 1) {
+            Some(b) if t < self.newest && !G::me_jumped(&a, &b) => a.between(&b, at.fract() as f32),
+            _ => a,
+        };
+        let mut f = floats(&drawn);
+        for (f, e) in f.iter_mut().zip(self.error_left(now)) {
+            *f += e;
+        }
+        Some(G::Me::from_floats(&f))
+    }
+
+    /// The player as predicted at the newest tick, not smoothed: what a rule on the page asks.
+    pub fn me_now(&self) -> Option<G::Me> {
+        let (at, me) = self.predicted[self.newest as usize % HISTORY];
+        if at == self.newest && at != 0 { Some(me) } else { self.told.map(|t| t.1) }
+    }
+
+    /// Everything else, as it is drawn at `now`.
+    pub fn things(&self, now: f64) -> impl Iterator<Item = (usize, G::Entity)> {
+        let at = self.clock.view_tick(now);
+        self.things.iter().enumerate().filter_map(move |(k, t)| Some((k, t.at(at, G::jumped)?)))
+    }
+
+    /// The newest there is of every entity, with the tick it was so: not for drawing.
+    pub fn newest_things(&self) -> impl Iterator<Item = (usize, u32, G::Entity)> {
+        self.things.iter().enumerate().filter_map(|(k, t)| {
+            let (tick, e) = t.track[t.n.checked_sub(1)?];
+            Some((k, tick, e?))
+        })
+    }
+
+    /// The next thing that happened, once what is drawn has got to it.
+    pub fn event(&mut self, now: f64) -> Option<G::Event> {
+        let due = self.events.front().is_some_and(|(t, _)| f64::from(*t) <= self.clock.view_tick(now));
+        if due { self.events.pop_front().map(|e| e.1) } else { None }
+    }
+
+    /// The tick of the newest snapshot, and of the newest input.
+    pub fn ticks(&self) -> (u32, u32) {
+        (self.ack.tick(), self.newest)
+    }
+
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    pub fn health(&self) -> Health {
+        Health {
+            rtt_ms: (self.clock.rtt * 1000.0) as f32,
+            lead: self.clock.lead as f32,
+            behind: self.clock.behind as f32,
+            missed: self.missed,
+            correction: self.correction,
+        }
+    }
+}

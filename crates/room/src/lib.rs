@@ -1,0 +1,259 @@
+//! One match: what players sent goes in, the game takes a step, and out comes what each player is
+//! sent. It has no thread, no socket and no clock of its own, so a server runs it on a thread and a
+//! browser tab runs it in a worker, the same code either way. After [`Room::new`] it allocates
+//! nothing.
+
+#![forbid(unsafe_code)]
+
+mod inputs;
+mod replica;
+#[doc(hidden)]
+pub mod toy;
+
+pub use inputs::Inputs;
+pub use replica::{MAX_PARTS, OUTBOX, Replica};
+
+use std::any::TypeId;
+use std::sync::Mutex;
+
+use netkit_sim::wire::input::InputPacket;
+use netkit_sim::wire::snapshot::Header;
+use netkit_sim::wire::{DecodeError, MAX_FIELDS};
+use netkit_sim::{Events, Game, Hasher, Record, Slate, View, Who, shape};
+
+/// Events one step may have.
+const EVENTS_A_STEP: usize = 1024;
+
+/// What a room has sent and taken, all told.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub datagrams: u64,
+    pub bytes: u64,
+    pub records: u64,
+    /// Events there was no room to keep for a player who has stopped answering.
+    pub events_dropped: u64,
+    /// Packets that weren't ones a page of ours writes.
+    pub malformed: u64,
+}
+
+struct Seat<G: Game> {
+    who: Option<Who>,
+    inputs: Inputs<G>,
+    replica: Replica<G>,
+}
+
+pub struct Room<G: Game> {
+    game: G,
+    tick: u32,
+    bots: bool,
+    seats: Vec<Seat<G>>,
+    held: Vec<G::Input>,
+    events: Events<G::Event>,
+    slate: Slate,
+    stats: Stats,
+}
+
+impl<G: Game> Room<G> {
+    /// A new match. With `bots`, every seat nobody holds is played by one.
+    pub fn new(seed: u64, bots: bool) -> Self {
+        let mut room = Self {
+            game: G::new(seed),
+            tick: 0,
+            bots,
+            seats: (0..G::SEATS)
+                .map(|_| Seat { who: None, inputs: Inputs::default(), replica: Replica::new() })
+                .collect(),
+            held: vec![G::Input::default(); G::SEATS],
+            events: Events::with_room_for(EVENTS_A_STEP),
+            slate: Slate::new::<G>(),
+            stats: Stats::default(),
+        };
+        if bots {
+            (0..G::SEATS).for_each(|s| room.sit(s, Who::Bot));
+        }
+        room
+    }
+
+    fn sit(&mut self, seat: usize, who: Who) {
+        self.seats[seat].who = Some(who);
+        self.game.join(seat, who);
+    }
+
+    /// Seats a player: in an empty seat, or a bot's. `None` when people hold them all.
+    pub fn join(&mut self) -> Option<usize> {
+        let free = |w: Option<Who>| self.seats.iter().position(|s| s.who == w);
+        let seat = free(None).or_else(|| free(Some(Who::Bot)))?;
+        if self.seats[seat].who.is_some() {
+            self.game.leave(seat);
+        }
+        self.seats[seat].inputs = Inputs::default();
+        self.seats[seat].replica.reset();
+        self.sit(seat, Who::Person);
+        Some(seat)
+    }
+
+    /// A player is gone; a bot takes over, if this room has them.
+    pub fn leave(&mut self, seat: usize) {
+        if self.seats[seat].who != Some(Who::Person) {
+            return;
+        }
+        self.game.leave(seat);
+        self.seats[seat].who = None;
+        // What they did a few ticks ahead goes with them, or whoever sits here next does it.
+        self.seats[seat].inputs = Inputs::default();
+        if self.bots {
+            self.sit(seat, Who::Bot);
+        }
+    }
+
+    /// A datagram from the player in `seat`, which came at `now_us`.
+    pub fn receive(&mut self, seat: usize, bytes: &[u8], now_us: u64) -> Result<(), DecodeError> {
+        let s = &mut self.seats[seat];
+        if s.who != Some(Who::Person) {
+            return Ok(());
+        }
+        let p = InputPacket::<G::Input, G::Act>::decode(bytes).inspect_err(|_| self.stats.malformed += 1)?;
+        s.replica.on_ack(p.ack);
+        s.inputs.take(&p, now_us, self.tick + 1);
+        Ok(())
+    }
+
+    /// One step.
+    pub fn step(&mut self) {
+        let next = self.tick + 1;
+        for (k, s) in self.seats.iter_mut().enumerate() {
+            self.held[k] = match s.who {
+                Some(Who::Person) => s.inputs.input(next),
+                Some(Who::Bot) => self.game.bot(k).crossed(),
+                None => G::Input::default(),
+            };
+        }
+        self.events.clear();
+        for (k, s) in self.seats.iter_mut().enumerate() {
+            while let Some(a) = s.inputs.act(next) {
+                self.game.act(k, &a, &mut self.events);
+            }
+            if s.who == Some(Who::Bot)
+                && let Some(a) = self.game.bot_act(k)
+            {
+                self.game.act(k, &a.crossed(), &mut self.events);
+            }
+        }
+        self.game.step(&self.held, &mut self.events);
+        self.tick = next;
+        for (to, e) in self.events.iter() {
+            for (k, s) in self.seats.iter_mut().enumerate() {
+                if s.who == Some(Who::Person) && to.is_none_or(|t| t == k) {
+                    s.replica.event(next, e, &mut self.stats);
+                }
+            }
+        }
+    }
+
+    /// Hands `emit` what each player is sent after a step: a seat, and a datagram for it.
+    pub fn send(&mut self, now_us: u64, emit: &mut dyn FnMut(usize, &[u8])) {
+        for (k, s) in self.seats.iter_mut().enumerate() {
+            if s.who != Some(Who::Person) {
+                continue;
+            }
+            self.game.view(k, &mut View::new(&mut self.slate));
+            let head = Header {
+                tick: self.tick,
+                act_next: s.inputs.act_next,
+                depth: s.inputs.depth(self.tick),
+                missed: s.inputs.missed(),
+                time_echo: s.inputs.echo.0,
+                hold_ms: (now_us.saturating_sub(s.inputs.echo.1) / 1_000).min(1_023) as u16,
+                ..Header::default()
+            };
+            s.replica.send(head, &self.game.me(k), &self.slate, &mut self.stats, &mut |b| emit(k, b));
+        }
+    }
+
+    pub fn game(&self) -> &G {
+        &self.game
+    }
+
+    /// Steps taken.
+    pub fn tick(&self) -> u32 {
+        self.tick
+    }
+
+    pub fn who(&self, seat: usize) -> Option<Who> {
+        self.seats[seat].who
+    }
+
+    /// People in the room.
+    pub fn people(&self) -> usize {
+        self.seats.iter().filter(|s| s.who == Some(Who::Person)).count()
+    }
+
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+}
+
+/// What `seat` can see, for a game's own tests: each entity's number, and it as it would arrive.
+pub fn seen<G: Game>(game: &G, seat: usize) -> Vec<(usize, G::Entity)> {
+    let mut slate = Slate::new::<G>();
+    game.view(seat, &mut View::new(&mut slate));
+    let whole = |w: &[u32]| {
+        let mut all = [0; MAX_FIELDS];
+        all[..w.len()].copy_from_slice(w);
+        G::Entity::from_words(&all)
+    };
+    (0..G::MAX_ENTITIES).filter_map(|k| Some((k, whole(slate.get(k)?.0)))).collect()
+}
+
+/// A match of bots, as a number: `ticks` steps of the game, everything they do in it, and all of
+/// it that [`Game::hash`] covers.
+pub fn played<G: Game>(ticks: u32) -> u64 {
+    let mut room = Room::<G>::new(7, true);
+    (0..ticks).for_each(|_| room.step());
+    room.game.hash()
+}
+
+/// What a page and a server compare when they meet: the shape of what they send, and a few seconds
+/// of bots playing. A page built before a rule changed is told so, rather than having its player
+/// pulled about for no reason they can see. (Worked out once for each game.)
+pub fn rules<G: Game>() -> u64 {
+    static KNOWN: Mutex<Vec<(TypeId, u64)>> = Mutex::new(Vec::new());
+    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let id = TypeId::of::<G>();
+    if let Some((_, r)) = lock().iter().find(|k| k.0 == id) {
+        return *r;
+    }
+    let r = *Hasher::default().u64(shape::<G>()).u64(played::<G>(150));
+    lock().push((id, r.finish()));
+    r.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::toy::{Pick, Toy};
+    use netkit_sim::wire::input::Stamped;
+
+    #[test]
+    fn who_has_left_does_nothing_more() {
+        for bots in [false, true] {
+            let mut room = Room::<Toy>::new(1, bots);
+            let seat = room.join().unwrap();
+            room.step();
+            // Done a few ticks ahead, as a player's acts are; then they go before it is due.
+            let mut p = InputPacket::<crate::toy::Push, Pick> {
+                tick: 5,
+                n_inputs: 1,
+                n_acts: 1,
+                ..Default::default()
+            };
+            p.acts[0] = Stamped { seq: 0, tick: 5, act: Pick { what: 9 } };
+            let mut buf = [0; 256];
+            let n = p.encode(&mut buf).unwrap();
+            room.receive(seat, &buf[..n], 0).unwrap();
+            room.leave(seat);
+            (0..8).for_each(|_| room.step());
+            assert_eq!(room.game().at[seat].picked, 0, "bots {bots}");
+        }
+    }
+}

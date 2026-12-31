@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Tag</title>
+<style>
+  :root { color-scheme: dark; font: 500 16px/1.35 system-ui, sans-serif; color: #f4f1ea; }
+  html, body { margin: 0; height: 100%; background: #14181f; overflow: hidden; touch-action: none; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #you { position: fixed; left: 50%; top: max(20px, env(safe-area-inset-top)); translate: -50% 0; font-size: 28px; font-weight: 700; text-align: center; text-shadow: 0 2px 8px #0008; }
+  #said { position: fixed; left: 50%; top: 84px; translate: -50% 0; color: #ffd9a0; text-align: center; }
+  #board { position: fixed; right: 20px; top: 20px; text-align: right; font-variant-numeric: tabular-nums; }
+  #line { position: fixed; left: 20px; bottom: 16px; font-size: 13px; color: #9aa3b2; font-variant-numeric: tabular-nums; }
+  #does { position: fixed; right: 20px; bottom: 16px; display: flex; gap: 10px; }
+  button { font: inherit; color: inherit; background: #2a3342; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer; }
+  button:hover:enabled { background: #364156; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible { outline: 2px solid #7fe0c3; outline-offset: 2px; }
+  @media (max-width: 600px) { #board { font-size: 13px; top: auto; bottom: 74px; } #you { font-size: 22px; } #line { bottom: 74px; } }
+</style>
+<canvas id="view"></canvas>
+<div id="you" role="status">Loading…</div>
+<div id="said" aria-live="polite"></div>
+<div id="board"></div>
+<div id="line"></div>
+<div id="does">
+  <button id="buy">Shield</button>
+  <button id="play">Play online</button>
+</div>
+<script type="module" src="main.js"></script>

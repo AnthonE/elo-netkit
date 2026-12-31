@@ -1,0 +1,12 @@
+[package]
+name = "netkit-client"
+description = "The player's half: clock, prediction, interpolation. No engine and no sockets."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+netkit-sim.workspace = true
+
+[lints]
+workspace = true

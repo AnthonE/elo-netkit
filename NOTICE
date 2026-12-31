@@ -1,0 +1,12 @@
+elo-netkit
+Copyright (c) 2026 MoreRight. MIT licence (LICENSE).
+
+Code from our own games:
+  Eloram (github.com/AnthonE/Eloram), MIT, (c) 2026 Anthony Eckert:
+    crates/wire/src/{bits,ack,fields}.rs, crates/alloc, crates/net/src/{admit,endpoint}.rs,
+    and the clock in crates/client/src/clock.rs. Some of it came to Eloram from Before Colony.
+  Gates (github.com/AnthonE/Gates), MIT, (c) 2026 MoreRight DAO:
+    crates/sim/src/{math,rng}.rs
+
+In the page:
+  three.js 0.188.0 (web/vendor), MIT, (c) three.js authors: web/vendor/THREE-LICENSE

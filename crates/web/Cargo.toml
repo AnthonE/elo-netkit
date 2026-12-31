@@ -1,0 +1,14 @@
+[package]
+name = "netkit-web"
+description = "The browser's door: a game as one plain WebAssembly file."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+netkit-sim.workspace = true
+netkit-room.workspace = true
+netkit-client.workspace = true
+
+[lints]
+workspace = true

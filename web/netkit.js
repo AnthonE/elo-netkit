@@ -1,0 +1,228 @@
+// The page's side of the kit. Three things to know:
+//
+//   const kit = await load("pkg/game.wasm");
+//   const match = await local(kit);              // the whole match in this tab, with bots
+//   const match = await connect(kit, "/");       // or a server's
+//
+//   // every frame:
+//   const { me, things, events } = match.frame({ x: 1, y: 0 });
+//
+//   match.act({ what: 2 });                      // something done once: buy this, pick that
+//
+// `me` is you, `things` a Map of everything else you can see by its number, and `events` what has
+// happened since the last frame. Their fields are the ones your game's records declare, as numbers
+// (a `flag` is 0 or 1); a name none of them has is an error. `kit.facts` has the numbers the game
+// shares with the page (`PAGE`).
+
+const now = () => performance.now() / 1000;
+
+/** Loads a game's WebAssembly. */
+export async function load(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`${url}: ${res.status}`);
+  const module = await WebAssembly.compile(await res.arrayBuffer());
+  const { schema, nk } = await open(module);
+  const rules = BigInt.asUintN(64, nk.nk_rules()).toString(16).padStart(16, "0");
+  return { module, rules, ...schema };
+}
+
+/** One instance of the game: its functions, its shared memory, and what its records are. */
+export async function open(module) {
+  const { exports: nk } = await WebAssembly.instantiate(module, {});
+  const at = { bytes: nk.nk_bytes(), floats: nk.nk_floats() };
+  // Memory that grew is another buffer, so look each time.
+  const bytes = () => new Uint8Array(nk.memory.buffer, at.bytes, 65536);
+  const floats = () => new Float32Array(nk.memory.buffer, at.floats);
+  const schema = JSON.parse(new TextDecoder().decode(bytes().slice(0, nk.nk_schema())));
+  return { nk, bytes, floats, schema };
+}
+
+/**
+ * A match in this tab, in a worker: the server's own code, with bots in the empty seats. No network.
+ * `ping` (ms, there and back) and `loss` (0 to 1) make it as bad as a real line, to try things on.
+ */
+export async function local(kit, { seed = Date.now(), bots = true, ping = 0, loss = 0 } = {}) {
+  const worker = new Worker(new URL("./netkit-worker.js", import.meta.url), { type: "module" });
+  worker.postMessage({ module: kit.module, seed: seed >>> 0, bots, hz: kit.hz });
+  const line = {
+    send: (b) => over(() => worker.postMessage(b, [b.buffer])),
+    close: () => worker.terminate(),
+  };
+  const over = (deliver) => {
+    if (loss && Math.random() < loss) return;
+    if (ping) setTimeout(deliver, (ping / 2) * (0.8 + 0.4 * Math.random()));
+    else deliver();
+  };
+  const seat = await new Promise((ok, no) => {
+    worker.onmessage = (e) => ok(e.data.seat);
+    worker.onerror = (e) => no(new Error(`the match stopped: ${e.message}`));
+  });
+  const match = await Match.on(kit, line, { seat, where: "local" });
+  worker.onmessage = (e) => over(() => match.receive(e.data));
+  worker.onerror = (e) => match.ended(`the match stopped: ${e.message}`);
+  return match;
+}
+
+/**
+ * A match on a server. `url` is where `netkit.json` is served; `room` a code to play together
+ * (without one, you're put with whoever is there).
+ */
+export async function connect(kit, url = "/", { room = "" } = {}) {
+  if (!("WebTransport" in globalThis)) throw new Error("this browser can't play online (no WebTransport)");
+  const res = await fetch(new URL("netkit.json", new URL(url, location.href)), { cache: "no-store" });
+  if (!res.ok) throw new Error(`no server there (${res.status})`);
+  const at = await res.json();
+  if (at.rules !== kit.rules) {
+    throw new Error("this page and the server are different versions of the game: reload, or build both again");
+  }
+  const host = at.host || new URL(url, location.href).hostname;
+  const options = { requireUnreliable: true, congestionControl: "low-latency" };
+  if (at.cert) options.serverCertificateHashes = [{ algorithm: "sha-256", value: unhex(at.cert) }];
+  const wt = new WebTransport(`https://${host.includes(":") ? `[${host}]` : host}:${at.port}/play`, options);
+  await wt.ready;
+  const hello = await wt.createBidirectionalStream();
+  const w = hello.writable.getWriter();
+  await w.write(new TextEncoder().encode(JSON.stringify({ rules: kit.rules, room }) + "\n"));
+  const answer = JSON.parse(await firstLine(hello.readable));
+  if (answer.error) {
+    wt.close();
+    throw new Error(answer.error);
+  }
+  const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
+  const line = {
+    // Never waits: a datagram there is no room for is one the next will cover.
+    send: (b) => void (out.desiredSize > 0 && out.write(b).catch(() => {})),
+    close: () => wt.close(),
+  };
+  wt.datagrams.outgoingHighWaterMark = 8;
+  const match = await Match.on(kit, line, { seat: answer.seat, room: answer.room, where: "online" });
+  (async () => {
+    const r = wt.datagrams.readable.getReader();
+    for (;;) {
+      const { value, done } = await r.read();
+      if (done) break;
+      match.receive(value);
+    }
+  })().catch(() => {});
+  wt.closed.then(
+    (c) => match.ended(c?.reason || "the server closed the match"),
+    () => match.ended("the connection was lost"),
+  );
+  return match;
+}
+
+/** A match you're in. */
+class Match {
+  static async on(kit, line, about) {
+    const m = new Match();
+    Object.assign(m, await open(kit.module), about, { line, open: true, onend: null });
+    m.things = new Map();
+    m.me = null;
+    m.stats = { bytesIn: 0, bytesOut: 0, packetsIn: 0, since: now() };
+    return m;
+  }
+
+  /**
+   * Call once a frame with what the player holds. Returns what to draw: `me` (null until the match
+   * has begun), `things`, and `events`.
+   */
+  frame(held = {}) {
+    const t = now();
+    const { nk, schema } = this;
+    this.#write(schema.input, held);
+    if (nk.nk_update(t)) {
+      const n = nk.nk_packet(t);
+      if (n) {
+        this.stats.bytesOut += n;
+        this.line.send(this.bytes().slice(0, n));
+      }
+    }
+    const count = nk.nk_frame(t);
+    const f = this.floats();
+    let k = 1;
+    if (f[0]) this.me = this.#read(schema.me, f, k, this.me ?? {});
+    k += schema.me.length + 1;
+    const gone = new Set(this.things.keys());
+    for (let i = 0; i < count; i++) {
+      const id = f[k];
+      gone.delete(id);
+      // The same thing is the same object from frame to frame, so you can hang a mesh on it.
+      let thing = this.things.get(id);
+      if (!thing) this.things.set(id, (thing = { id }));
+      this.#read(schema.entity, f, k + 1, thing);
+      k += 1 + schema.entity.length;
+    }
+    for (const id of gone) this.things.delete(id);
+    const events = [];
+    while (nk.nk_event(t)) events.push(this.#read(schema.event, this.floats(), 0, {}));
+    return { me: this.me, things: this.things, events };
+  }
+
+  /**
+   * Does something once (the game's `Act`): it arrives once, in order. False if it wasn't taken,
+   * because the match hasn't begun or 32 are still on their way: ask again.
+   */
+  act(what) {
+    this.#write(this.schema.act, what);
+    return !!this.nk.nk_act();
+  }
+
+  /** How the connection is doing. */
+  health() {
+    this.nk.nk_health();
+    const [rtt, ahead, behind, missed, correction, snapshot, input] = this.floats();
+    const s = this.stats;
+    const secs = Math.max(now() - s.since, 0.001);
+    return {
+      rtt, ahead, behind, missed, correction, snapshot, input,
+      kbIn: s.bytesIn / secs / 1000, kbOut: s.bytesOut / secs / 1000,
+    };
+  }
+
+  close() {
+    this.open = false;
+    this.line.close();
+  }
+
+  receive(b) {
+    this.stats.bytesIn += b.length;
+    this.stats.packetsIn++;
+    this.bytes().set(b);
+    this.nk.nk_receive(b.length, now());
+  }
+
+  ended(why) {
+    if (!this.open) return;
+    this.open = false;
+    this.onend?.(why);
+  }
+
+  #write(fields, from) {
+    for (const name in from) {
+      if (fields.includes(name)) continue;
+      throw new TypeError(`no field "${name}": there ${fields.length ? `is ${fields.join(", ")}` : "are none"}`);
+    }
+    const f = this.floats();
+    fields.forEach((name, k) => (f[k] = Number(from[name] ?? 0)));
+  }
+
+  #read(fields, f, at, into) {
+    fields.forEach((name, k) => (into[name] = f[at + k]));
+    return into;
+  }
+}
+
+const unhex = (s) => Uint8Array.from(s.match(/../g), (h) => parseInt(h, 16));
+
+async function firstLine(readable) {
+  const r = readable.getReader();
+  let text = "";
+  const decoder = new TextDecoder();
+  while (!text.includes("\n")) {
+    const { value, done } = await r.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  r.releaseLock();
+  return text || '{"error":"the server hung up"}';
+}

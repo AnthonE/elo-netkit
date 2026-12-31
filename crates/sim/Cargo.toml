@@ -1,0 +1,13 @@
+[package]
+name = "netkit-sim"
+description = "The Game trait, maths that is the same on every machine, and random numbers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+netkit-wire.workspace = true
+libm.workspace = true
+
+[lints]
+workspace = true

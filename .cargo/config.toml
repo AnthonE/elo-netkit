@@ -1,0 +1,2 @@
+[alias]
+play = "run --release --quiet -p play --"

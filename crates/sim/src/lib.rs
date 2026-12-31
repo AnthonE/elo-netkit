@@ -1,0 +1,287 @@
+//! What a game is to the kit: one [`Game`], written once.
+//!
+//! The same code runs in three places: on a server, in each player's page for the part they
+//! predict, and whole inside one browser tab. So a step may depend on nothing but the game and its
+//! inputs: no clock, no thread, no `HashMap` order, and floats through [`math`].
+
+#![forbid(unsafe_code)]
+
+pub mod math;
+pub mod rng;
+
+pub use netkit_wire as wire;
+pub use netkit_wire::{Record, record};
+pub use rng::Pcg32;
+
+use wire::record::pack;
+
+/// Who sits in a seat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Who {
+    Person,
+    Bot,
+}
+
+/// A multiplayer game.
+pub trait Game: Sized + 'static {
+    /// Its name, in small letters: a page and a server of two games don't play together.
+    const NAME: &'static str;
+    /// The most players in a room.
+    const SEATS: usize;
+    /// Steps a second.
+    const TICK_HZ: u32 = 30;
+    /// Entity numbers run from 0 to one less than this (65,536 at most). It counts everything
+    /// [`view`](Self::view) may put: players and coins and shots together.
+    const MAX_ENTITIES: usize = 256;
+    /// Numbers the page needs too (how big the field is, how long a dash lasts), so they are
+    /// written once: `kit.facts.field` there.
+    const PAGE: &'static [(&'static str, f32)] = &[];
+
+    /// What a player is holding this tick: a stick, keys down. Sent every tick, many times over.
+    /// For a press, say the key is down and act on the tick it wasn't down before.
+    type Input: Record;
+    /// Something a player does once: buy this, pick that. Each arrives, once, in order. `()` for none.
+    type Act: Record;
+    /// A player's own state, sent to them alone: what [`predict`](Self::predict) moves (as `float`
+    /// fields, which cross exactly), what only they should know, and what everyone may (the round's
+    /// clock, who leads): a field that didn't change costs a bit or less.
+    type Me: Record;
+    /// A thing in the world, as someone else sees it. There is one record for every sort of thing:
+    /// give it a `kind`, and each sort its own run of numbers.
+    type Entity: Record;
+    /// Something that happened: a goal, a hit. Each arrives, once, in order. `()` for none.
+    type Event: Record;
+
+    fn new(seed: u64) -> Self;
+
+    /// Someone takes a seat, or gives it up.
+    fn join(&mut self, _seat: usize, _who: Who) {}
+    fn leave(&mut self, _seat: usize) {}
+
+    /// A player's act, before the step it falls in.
+    fn act(&mut self, _seat: usize, _act: &Self::Act, _events: &mut Events<Self::Event>) {}
+
+    /// One step. `inputs` has one for every seat; an empty seat's is `Input::default()`.
+    fn step(&mut self, inputs: &[Self::Input], events: &mut Events<Self::Event>);
+
+    /// What `seat` may see now. **What isn't put here never leaves the server**, so hidden things
+    /// stay hidden however a player changes their page.
+    fn view(&self, seat: usize, see: &mut View<'_, Self::Entity>);
+
+    /// `seat`'s own state now.
+    fn me(&self, seat: usize) -> Self::Me;
+
+    /// One step of a player's own state, run on their page before the server has answered: the
+    /// same code [`step`](Self::step) moves them with, so what they see is what happens.
+    fn predict(_me: &mut Self::Me, _input: &Self::Input) {}
+
+    /// What a bot in `seat` holds this tick. It is handed the whole game: look only at what a
+    /// player there could see, or it cheats.
+    fn bot(&self, _seat: usize) -> Self::Input {
+        Self::Input::default()
+    }
+
+    /// What a bot in `seat` does once this tick, if anything: its [`act`](Self::act).
+    fn bot_act(&self, _seat: usize) -> Option<Self::Act> {
+        None
+    }
+
+    /// The input for a tick whose own never came: the last one that did, for the first few ticks
+    /// `missed`, then hands off.
+    fn stand_in(last: &Self::Input, missed: u32) -> Self::Input {
+        if missed < 4 { *last } else { Self::Input::default() }
+    }
+
+    /// Whether an entity (or the player) went from one place to the other at once, rather than
+    /// along the way between: a teleport, a respawn. It is then drawn at one and then the other.
+    fn jumped(_from: &Self::Entity, _to: &Self::Entity) -> bool {
+        false
+    }
+    fn me_jumped(_from: &Self::Me, _to: &Self::Me) -> bool {
+        false
+    }
+
+    /// Everything that matters, as one number ([`Hasher`]): two machines that agree on it are
+    /// playing the same game.
+    fn hash(&self) -> u64;
+}
+
+/// What happened in a step, and who is told.
+#[derive(Debug)]
+pub struct Events<E> {
+    list: Vec<(Option<usize>, E)>,
+    room: usize,
+}
+
+impl<E: Record> Events<E> {
+    pub fn with_room_for(n: usize) -> Self {
+        Self { list: Vec::with_capacity(n), room: n }
+    }
+
+    /// Tells everyone. Ask first whether everyone may know.
+    pub fn all(&mut self, e: E) {
+        self.push(None, e);
+    }
+
+    /// Tells one player.
+    pub fn to(&mut self, seat: usize, e: E) {
+        self.push(Some(seat), e);
+    }
+
+    fn push(&mut self, to: Option<usize>, e: E) {
+        // Full means hundreds in one step; the rest are dropped rather than grow in the tick.
+        if self.list.len() < self.room {
+            self.list.push((to, e));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(Option<usize>, E)> {
+        self.list.iter()
+    }
+}
+
+/// What one player sees: filled by [`Game::view`].
+pub struct View<'a, E: Record> {
+    slate: &'a mut Slate,
+    _of: core::marker::PhantomData<E>,
+}
+
+impl<'a, E: Record> View<'a, E> {
+    /// Over a wiped `slate`.
+    pub fn new(slate: &'a mut Slate) -> Self {
+        slate.wipe();
+        Self { slate, _of: core::marker::PhantomData }
+    }
+
+    /// Shows entity `id`. The same thing keeps the same number.
+    pub fn put(&mut self, id: usize, e: &E) {
+        self.put_first(id, e, 1.0);
+    }
+
+    /// Shows it with a weight: when a tick doesn't fit in its datagrams, heavier goes first, and
+    /// what waited gets heavier. Something like `1.0 / (1.0 + distance)`.
+    pub fn put_first(&mut self, id: usize, e: &E, weight: f32) {
+        let s = &mut *self.slate;
+        // Loud, or it is a coin nobody can see and no test that says why.
+        assert!(id < s.weight.len(), "entity {id} is past MAX_ENTITIES ({}): raise it", s.weight.len());
+        let w = pack(e);
+        s.words[id * s.stride..][..s.stride].copy_from_slice(&w[..s.stride]);
+        s.weight[id] = weight.max(1e-6);
+    }
+}
+
+/// Where a [`View`] is written: every entity's words, and a weight for each that is there.
+pub struct Slate {
+    stride: usize,
+    words: Vec<u32>,
+    weight: Vec<f32>,
+}
+
+impl Slate {
+    pub fn new<G: Game>() -> Self {
+        let stride = <G::Entity as Record>::LEN;
+        Self { stride, words: vec![0; stride * G::MAX_ENTITIES], weight: vec![0.0; G::MAX_ENTITIES] }
+    }
+
+    fn wipe(&mut self) {
+        self.weight.fill(0.0);
+    }
+
+    /// Entity `id`'s words and weight, if it is there.
+    pub fn get(&self, id: usize) -> Option<(&[u32], f32)> {
+        let w = self.weight[id];
+        (w > 0.0).then(|| (&self.words[id * self.stride..][..self.stride], w))
+    }
+}
+
+/// A game's state as one number (FNV-1a over 64 bits).
+#[derive(Clone, Copy, Debug)]
+pub struct Hasher(u64);
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher {
+    pub fn u64(&mut self, v: u64) -> &mut Self {
+        for b in v.to_le_bytes() {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+        self
+    }
+
+    pub fn f32(&mut self, v: f32) -> &mut Self {
+        self.u64(u64::from(v.to_bits()))
+    }
+
+    /// A record, exactly as it would cross.
+    pub fn record<R: Record>(&mut self, r: &R) -> &mut Self {
+        for w in &pack(r)[..R::LEN] {
+            self.u64(u64::from(*w));
+        }
+        self
+    }
+
+    /// The dice, so two games about to roll differently are told apart.
+    pub fn dice(&mut self, r: &Pcg32) -> &mut Self {
+        self.u64(u64::from({ *r }.next_u32()))
+    }
+
+    pub fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The game's name and the shape of all it sends, as a number. `netkit_room::rules` adds how it
+/// plays.
+pub fn shape<G: Game>() -> u64 {
+    fn of<R: Record>(h: &mut Hasher) {
+        h.u64(R::LEN as u64);
+        for (n, w) in R::NAMES.iter().zip(R::WIDTHS) {
+            for b in n.bytes() {
+                h.u64(u64::from(b));
+            }
+            h.u64(u64::from(*w));
+        }
+        // The ends of a range change what its bits mean and not how many there are.
+        h.record(&R::from_words(&[1; wire::MAX_FIELDS]));
+        for f in floats(&R::from_words(&[1; wire::MAX_FIELDS])) {
+            h.f32(f);
+        }
+    }
+    let mut h = Hasher::default();
+    for b in G::NAME.bytes() {
+        h.u64(u64::from(b));
+    }
+    h.u64(u64::from(wire::WIRE_VERSION)).u64(G::SEATS as u64);
+    h.u64(u64::from(G::TICK_HZ)).u64(G::MAX_ENTITIES as u64);
+    of::<G::Input>(&mut h);
+    of::<G::Act>(&mut h);
+    of::<G::Me>(&mut h);
+    of::<G::Entity>(&mut h);
+    of::<G::Event>(&mut h);
+    h.finish()
+}
+
+/// A record with something in every field, for a test's player to hold. (`float` fields are left at
+/// zero: any bits at all is rarely what a game expects.)
+pub fn anything<R: Record>(r: &mut Pcg32) -> R {
+    let mut w = [0; wire::MAX_FIELDS];
+    for (w, bits) in w.iter_mut().zip(R::WIDTHS) {
+        *w = if *bits == 32 { 0 } else { r.next_u32() & ((1 << bits) - 1) };
+    }
+    R::from_words(&w)
+}
+
+/// A record's fields as the page has them; those past its length are zero.
+pub fn floats<R: Record>(r: &R) -> [f32; wire::MAX_FIELDS] {
+    let mut f = [0.0; wire::MAX_FIELDS];
+    r.floats(&mut f);
+    f
+}

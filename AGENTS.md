@@ -1,0 +1,111 @@
+# For an agent working in this repo
+
+A person has asked you for a multiplayer game, and this is a working one to
+start from. Read `game/src/lib.rs` first: it is the whole game, tests and all,
+and uses every part of the kit once (movement, coins, something to buy, grass
+that hides you, bots). Then `web/main.js`, which draws it.
+
+## Run and check
+
+```bash
+cargo play          # build and serve: http://127.0.0.1:8080
+cargo play check    # must pass before you say it's done
+```
+
+`cargo play` keeps running: start it in the background, and restart it after
+changing Rust. For a change to `web/` alone, reload the page. `check` can run
+beside it.
+
+To see what you made, open the page in a browser you can drive. `game.match`
+in its console is the match: `game.match.me`, `game.match.things`,
+`game.match.health()`. `node e2e/play.mjs URL` plays it in two real browsers
+(it needs Playwright): what is true of any game is in that file, and what is
+true of yours goes in `e2e/mine.mjs`.
+
+## Where things go
+
+**Records.** Whatever crosses the network is declared with `record!`:
+
+| a field written | is | crosses as |
+|---|---|---|
+| `x: range(-50.0, 50.0, 14)` | `f32` | 14 bits between the two; more is clamped |
+| `facing: angle(8)` | `f32`, radians | 8 bits, wrapping |
+| `speed: float` | `f32` | itself, exactly |
+| `hue: bits(5)` | `u32` | 5 bits; more is clamped |
+| `score: int(12)` | `i32` | 12 bits with a sign; more is clamped |
+| `alive: flag` | `bool` | 1 bit |
+
+On the page they are numbers under the same names; a flag is 0 or 1.
+
+| you want | it goes in |
+|---|---|
+| what a player holds: a stick, fire held down | `Input`: `match.frame({ x, y, fire })`, every frame |
+| what they do once: buy, pick, ready | `Act`: `match.act({ what: 2 })`. Decide in `act` whether they may |
+| their own health, money, cooldowns | `Me` |
+| what everyone may know: the round's clock, who leads | also `Me`, the same for all. What didn't change costs almost nothing |
+| players, coins, shots | `Entity`: one record for all of them, with a `kind`, and each kind its own run of numbers |
+| something that happened: a goal, a hit | `Event`, told to all or to one seat |
+| a number the page needs too | `PAGE`, then `kit.facts.name` |
+
+`MAX_ENTITIES` counts everything `view` may put. Raise it when you add a kind.
+
+**Bots** hold what `bot` says and do what `bot_act` says. Give them only what a
+player in that seat could see.
+
+**Tests** of a game: `netkit_room::seen(&game, seat)` is what a player sees,
+`Room::new(seed, true)` a match of bots, and `Events::with_room_for(8)`
+somewhere for events to go.
+
+## The rules that matter
+
+1. **The game is a function of its inputs.** In `game/`, no clock (count
+   ticks), no threads, no `HashMap` or `HashSet` (their order differs), no
+   files or network, and `netkit_sim::math::sin`, never `f32::sin`. Dice come
+   from a `Pcg32` kept in the game. Clippy names most of these, and `cargo
+   play check` plays a match of bots here and in the browser's build and
+   compares them. It sees only what bots do and what `hash` covers, so put
+   every new piece of state in `hash`.
+2. **`step` moves a player by calling `predict`.** One piece of code, or the
+   player is pulled about. `predict` sees only `Me` and the input, so whatever
+   affects how someone moves (a boost, a stun) is a field of `Me`.
+3. **What moves a player is a `float` field of `Me`**; those cross exactly.
+   Everything in `Entity` is for looking at: give it as few bits as look right.
+4. **`view` is the only way out.** Leave out what a player shouldn't know. Never
+   send it and hide it on the page. Remember what else gives it away: a
+   scoreboard made from who you can see will be missing whoever is hidden.
+5. **`Input` is what is held, not what was pressed.** Send `fire` while the
+   button is down, and in `step` act on the tick it wasn't down before.
+6. **An entity keeps its number for life.** If a number is used again, or a
+   thing moves somewhere at once, say so in `jumped`, or it slides across the
+   map.
+7. **The page decides nothing.** It draws what `match.frame()` returns.
+
+## Making it another game
+
+- `game/src/lib.rs`: your type, its `NAME`, and `pub use YourType as Mine`.
+- `web/index.html`: the title and what's around the picture.
+- `e2e/mine.mjs`: what two people should see in yours.
+- `README.md`: it describes this one.
+
+Nothing in `crates/`, `play/` or `web/netkit*.js` names the game, so none of it
+needs changing.
+
+## When something is off
+
+- *"this page and the server are different versions of the game"*: one of them
+  was built from other source. Restart `cargo play`. If the page is hosted
+  apart from the server, build and upload both.
+- The room closes, and the terminal says *entity N is past MAX_ENTITIES*: rule
+  above.
+- The player is pulled about: rule 2 or 3. `game.match.health().correction`
+  should stay at 0.
+- To try it on a bad line in one tab: `?ping=150&loss=0.1`.
+
+## Limits
+
+A record has 32 fields at most, a room 65,536 entities, a player's datagrams
+about 1.1 KB each and three a tick. If a tick doesn't fit, what waits goes
+next: give what matters more weight with `put_first`.
+
+There is no lag compensation, no saved games and no accounts here. Don't tell
+the person there is.

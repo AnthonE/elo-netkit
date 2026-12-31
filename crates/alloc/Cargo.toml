@@ -1,0 +1,12 @@
+[package]
+name = "netkit-alloc"
+description = "A counting allocator, to prove a tick allocates nothing."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+
+[lints]
+workspace = true
