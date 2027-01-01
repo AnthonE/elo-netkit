@@ -500,3 +500,28 @@ fn a_player_on_a_far_line_is_heard_as_soon_as_the_line_allows() {
     println!("300 ms each way: the first input landed {unheard} ticks in, {} stood in since", p.stood_in());
     assert!(unheard <= 40 && p.stood_in() == 0, "{unheard} ticks, {} stood in", p.stood_in());
 }
+
+/// Everyone else is drawn no further behind the newest snapshot than a page keeps records to
+/// draw between, whatever a tick is and however unevenly snapshots are read. A page at four
+/// frames a second reads sixty at once at 240 ticks a second, each stamped as it is read: all
+/// it knows of is drawn in every frame. (Kept back by the unevenness alone, things were
+/// missing from some.)
+#[test]
+fn what_a_slow_page_knows_of_is_drawn_at_any_rate() {
+    let mut rig = Rig::new(Room::<Walkers<240>>::new(7, true), 1);
+    let me = rig.join(Shape::lossy(60.0, 40.0, 0.02));
+    (rig.pages[me].stamp_read, rig.pages[me].every) = (true, 0.25);
+    rig.held = Box::new(|seat, newest| wander(newest / 8, seat));
+    rig.ticks(10 * 240);
+    let (went, mut frames, mut short) = (rig.now, 0, 0);
+    while rig.now < went + 30.0 {
+        if rig.step() == Did::Frame(me) {
+            let c = &rig.pages[me].client;
+            frames += 1;
+            // (One or two it has only just heard of are not yet there to draw.)
+            short += u32::from(c.things(rig.now).count() + 2 < c.newest_things().count());
+        }
+    }
+    println!("four frames a second at 240 ticks: things missing from {short} of {frames} frames");
+    assert_eq!(short, 0, "of {frames} frames");
+}
