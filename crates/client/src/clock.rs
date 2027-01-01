@@ -572,4 +572,34 @@ mod tests {
             assert!(c.view_tick(now) < truth - 0.05 * hz + 1.0, "{hz}: the view is the past again");
         }
     }
+
+    /// What the clock costs a page: a snapshot taken, and a frame weighed with its three times
+    /// read. Printed, and held only to being nothing beside a frame.
+    #[test]
+    fn a_snapshot_and_a_frame_cost_a_page_nothing_it_would_see() {
+        let run = |frames: bool| {
+            let mut c = Clock::new(30);
+            let (mut now, mut sum) = (settle(&mut c, 30.0, 0.1, 5.0, 10.0), 0.0);
+            let started = std::time::Instant::now();
+            for k in 0..2_000_000u32 {
+                now += 1.0 / 30.0;
+                let tick = (1000.0 + (now - 0.05) * 30.0) as u32;
+                // Now short, now to spare, now late: every way through it.
+                let late = if k % 64 == 0 { 0.1 } else { 0.0 };
+                c.on_snapshot(tick, now + late, Some(0.1 + late), Said { depth: (k % 5) as u8, held: 0.0 });
+                if frames {
+                    c.framed(now);
+                    sum += f64::from(c.input_tick(now)) + c.own_tick(now) + c.view_tick(now);
+                }
+            }
+            std::hint::black_box((sum, c.lead));
+            started.elapsed().as_secs_f64() * 1e9 / 2_000_000.0
+        };
+        let snapshot = (0..5).map(|_| run(false)).fold(f64::MAX, f64::min);
+        let frame = (0..5).map(|_| run(true)).fold(f64::MAX, f64::min) - snapshot;
+        println!(
+            "a snapshot taken: {snapshot:.0} ns; a frame weighed and its three times read: {frame:.0} ns"
+        );
+        assert!(snapshot < 5_000.0 && frame < 5_000.0, "{snapshot} ns, {frame} ns");
+    }
 }

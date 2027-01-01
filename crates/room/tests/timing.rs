@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use netkit_client::Client;
 use netkit_room::Room;
-use netkit_room::toy::{Push, Toy, wander};
+use netkit_room::toy::{HALF, Push, Toy, Walkers, wander};
 use netkit_sim::{Record, Who};
 use rig::{Did, Rig, Shape};
 
@@ -372,4 +372,131 @@ fn a_way_up_that_stalls_for_longer_than_a_lead_is_raises_it_no_further_than_the_
         assert!(back <= 3.5, "{secs} s: the lead took {back} s to come back");
         assert_eq!(rig.room.who(rig.pages[me].seat), Some(Who::Person));
     }
+}
+
+/// What a player feels of a line that changes under them.
+#[derive(Debug)]
+struct Felt {
+    /// Ticks the server stood in for them.
+    stood: usize,
+    /// Frames their own figure stood still in while they pushed, the most it moved in one (in
+    /// sixtieths of a second's walk), and the least its time moved (as a share of time's pace).
+    still: u32,
+    moved: f64,
+    pace: f64,
+    /// The worst correction, the most the view was behind the newest snapshot the page had
+    /// (ticks), and the most the lead went over where it rested (ticks).
+    corrected: f32,
+    behind: f64,
+    lead: f32,
+}
+
+/// A player at `R` ticks a second on a clean line of `ms` each way, at rest after ten seconds:
+/// `fault` is called before every step of the twenty that follow, with the seconds since.
+fn felt<const R: u32>(ms: f32, fault: impl Fn(&mut Rig<Walkers<R>>, usize, f64)) -> Felt {
+    let mut rig = Rig::new(Room::<Walkers<R>>::new(7, true), 1);
+    let me = rig.join(Shape::clean(ms));
+    rig.held = Box::new(|seat, newest| wander(newest * 30 / R, seat));
+    rig.ticks(10 * R);
+    let (went, stood, rested) = (rig.now, rig.pages[me].stood_in(), rig.pages[me].client.health().lead);
+    let mut f =
+        Felt { stood: 0, still: 0, moved: 0.0, pace: f64::MAX, corrected: 0.0, behind: 0.0, lead: 0.0 };
+    let mut last = None::<(f64, f64, f32, f32)>;
+    while rig.now < went + 20.0 {
+        let t = rig.now - went;
+        fault(&mut rig, me, t);
+        if rig.step() != Did::Frame(me) {
+            continue;
+        }
+        let (now, c) = (rig.now, &rig.pages[me].client);
+        let (own, is, h) = (c.clock().own_tick(now), c.me(now).expect("told where they are"), c.health());
+        if let Some((then, was, x, y)) = last {
+            let walked = f64::from((is.x - x).hypot(is.y - y)) * 10.0;
+            let free = [x, y, is.x, is.y].iter().all(|v| v.abs() < HALF - 1.0);
+            f.still += u32::from(free && walked < 0.1);
+            f.moved = f.moved.max(walked);
+            f.pace = f.pace.min((own - was) / ((now - then) * f64::from(R)));
+        }
+        last = Some((now, own, is.x, is.y));
+        f.corrected = f.corrected.max(h.correction);
+        f.behind = f.behind.max(f64::from(c.ticks().0) - c.clock().view_tick(now));
+        f.lead = f.lead.max(h.lead - rested);
+    }
+    f.stood = rig.pages[me].stood_in() - stood;
+    assert_eq!(rig.room.who(rig.pages[me].seat), Some(Who::Person));
+    f
+}
+
+/// A way down that takes a second for three seconds and is then as quick as it was (a route
+/// that went and came back): every snapshot is far late and then far early. The server's time
+/// is found again at once, and the input's and the view's go there at once, where easing them
+/// there left the player stood in for and standing still on their own page, and everyone else
+/// drawn a second late for two more. Nor is the lead left high for what was said meanwhile.
+#[test]
+fn a_line_that_was_slow_for_a_while_is_as_it_was_once_it_is_quick_again() {
+    let f = felt::<30>(20.0, |rig, me, t| {
+        rig.pages[me].down.shape = Shape::clean(if (1.0..4.0).contains(&t) { 1000.0 } else { 20.0 });
+    });
+    println!("the way down a second long for three: {f:?}");
+    assert!(f.stood <= 50 && f.still <= 5, "{f:?}");
+    assert!(f.corrected <= 1.0 && f.behind <= 3.0, "{f:?}");
+    assert!(f.lead <= 7.0, "{f:?}");
+}
+
+/// A way down that got 0.4 s shorter at once leaves the lead with more than it needs: it is
+/// given back at a pace the player's own figure does not show.
+#[test]
+fn a_lead_is_given_back_at_a_pace_a_player_does_not_see() {
+    let f = felt::<30>(400.0, |rig, me, t| {
+        if t >= 1.0 {
+            rig.pages[me].down.shape = Shape::clean(10.0);
+        }
+    });
+    println!("the way down from 400 ms to 10: {f:?}");
+    assert!(f.pace >= 0.88 && f.stood == 0 && f.still == 0, "{f:?}");
+}
+
+/// A page that stops for longer than a packet carries input for, and not so long that it
+/// starts afresh, makes the newest ticks a packet has room for: the ticks before them the
+/// server stood in for, and the page says what it did then, not what was held. (Predicted as
+/// held, 0.4 s at 60 ticks a second was a correction of 1.4 and twice the walk in one frame.)
+#[test]
+fn a_stumble_longer_than_a_packet_carries_is_predicted_as_the_server_stood_in() {
+    let f = felt::<60>(40.0, |rig, me, t| {
+        if (1.0..1.0 + 1.0 / 240.0).contains(&t) {
+            let now = rig.now;
+            rig.pages[me].freeze(now, 0.4);
+        }
+    });
+    println!("a page at 60 ticks a second stopped 0.4 s: {f:?}");
+    assert!(f.corrected <= 0.3 && f.moved <= 13.0, "{f:?}");
+}
+
+/// The lead is never more than the server keeps input ahead for, whatever a tick is: at 240 a
+/// second half a second is 120 ticks, and input that far ahead is refused. (A line that got
+/// quicker at once left such a player stood in for from then on.)
+#[test]
+fn a_lead_is_no_more_ticks_than_the_server_keeps_at_any_rate() {
+    let f = felt::<240>(400.0, |rig, me, t| {
+        if t >= 1.0 {
+            rig.pages[me].line(Shape::clean(10.0));
+        }
+    });
+    println!("400 ms each way to 10 at 240 ticks a second: {f:?}");
+    assert!(f.stood <= 100, "{f:?}");
+}
+
+/// A player who joins over a long line has the lead it takes from the first round trip timed:
+/// their first input is there 1.2 s after they are seated at 300 ms each way, where a lead
+/// raised only as the server ran short had it there 0.6 s later.
+#[test]
+fn a_player_on_a_far_line_is_heard_as_soon_as_the_line_allows() {
+    let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
+    let me = rig.join(Shape::clean(300.0));
+    rig.held = Box::new(|seat, newest| wander(newest, seat));
+    rig.ticks(150);
+    let p = &rig.pages[me];
+    let unheard = 150 - p.early.len();
+    println!("300 ms each way: the first input landed {unheard} ticks in, {} stood in since", p.stood_in());
+    assert!(unheard <= 40 && p.stood_in() == 0, "{unheard} ticks, {} stood in", p.stood_in());
 }
