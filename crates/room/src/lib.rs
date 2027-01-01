@@ -34,8 +34,10 @@ pub struct Stats {
     pub events_dropped: u64,
     /// Packets that weren't ones a page of ours writes.
     pub malformed: u64,
-    /// Acts done later than their tick because their seat had done its share
-    /// ([`Game::ACTS_A_SECOND`]): none is dropped. A page of ours makes few; many is a page that isn't.
+    /// Acts done later than their tick because their seat had spent all the pace gives it
+    /// ([`Game::ACTS_A_SECOND`], and what it had saved): none is dropped. Acts a gap on the line
+    /// held up are not among them if they were made at the pace, so many is a page that isn't ours
+    /// or a game whose players do act faster.
     pub acts_deferred: u64,
 }
 

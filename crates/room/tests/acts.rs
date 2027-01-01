@@ -1,8 +1,10 @@
 //! A player's acts are run at a pace: a page that sends them as fast as it can is made to wait its
-//! turn, loses none, and costs nobody else anything; a page that keeps to the pace never waits.
+//! turn and loses none; a page that keeps to the pace never waits, on a good line or after a bad one.
 
-use netkit_room::Room;
+use std::collections::VecDeque;
+
 use netkit_room::toy::{Pick, Push, Toy};
+use netkit_room::{OUTBOX, Room};
 use netkit_sim::wire::input::{InputPacket, MAX_ACTS, Stamped};
 use netkit_sim::{Events, Game, View};
 
@@ -22,7 +24,7 @@ fn send<G: Game<Input = Push, Act = Pick>>(room: &mut Room<G>, seat: usize, tick
 }
 
 #[test]
-fn a_flood_of_acts_is_paced_and_costs_nobody_else_an_event() {
+fn a_flood_of_acts_is_paced_and_none_is_lost() {
     let mut room = Room::<Toy>::new(1, false);
     let (loud, _quiet) = (room.join().unwrap(), room.join().unwrap());
     // A second of a page that keeps its window of 32 full, every one due now.
@@ -34,7 +36,6 @@ fn a_flood_of_acts_is_paced_and_costs_nobody_else_an_event() {
     }
     let done = room.game().picks;
     assert!((10..=4 + 10).contains(&done), "{done} in a second");
-    assert_eq!(room.stats().events_dropped, 0, "the listener, who acks nothing, still has every one");
     assert!(room.stats().acts_deferred > 0);
     // What waited is done all the same, each once and in the order it was numbered.
     let sent = done + 32;
@@ -45,6 +46,80 @@ fn a_flood_of_acts_is_paced_and_costs_nobody_else_an_event() {
         assert_eq!(g.at[loud].picked + 1, g.picks, "in order");
     }
     assert_eq!(room.game().picks, sent, "none was dropped");
+}
+
+/// What the pace buys someone else, and no more than that: a listener who answers nothing is
+/// owed every event, and has room for [`OUTBOX`] of them. Unpaced, one loud seat filled that in
+/// 8 ticks. Paced, it takes one seat over 20 seconds; it is still filled in the end, and sooner
+/// by several seats together (a few seconds by 8), and what then finds no room is counted in
+/// `events_dropped` and not sent. The pace does not close that: it wants a bound on the events
+/// of a step, or on a listener who answers nothing.
+#[test]
+fn one_loud_seat_takes_many_seconds_not_ticks_to_fill_a_silent_listeners_events() {
+    let mut room = Room::<Toy>::new(1, false);
+    let (loud, _silent) = (room.join().unwrap(), room.join().unwrap());
+    for t in 1..=600 {
+        let next = room.game().picks as u16;
+        send(&mut room, loud, t, next, 32);
+        room.step();
+        let most = Toy::ACTS_AT_ONCE + t * Toy::ACTS_A_SECOND / Toy::TICK_HZ;
+        assert!(room.game().picks <= most, "tick {t}: an act is an event to everyone here");
+    }
+    assert!(room.game().picks < OUTBOX as u32);
+    assert_eq!(room.stats().events_dropped, 0, "twenty seconds of one page doing its worst");
+}
+
+/// A page as ours is: each act stamped with the tick it was made at, at most 32 unconfirmed, the
+/// oldest eight sent every tick the line is up until the server has done them.
+struct Page {
+    made: u16,
+    held: VecDeque<(u16, u32)>,
+}
+
+impl Page {
+    fn tick(&mut self, room: &mut Room<Toy>, seat: usize, t: u32, acts: usize, line_up: bool) {
+        for _ in 0..acts {
+            if self.held.len() < 32 {
+                self.held.push_back((self.made, t));
+                self.made += 1;
+            }
+        }
+        if !line_up {
+            return;
+        }
+        self.held.retain(|a| u32::from(a.0) >= room.game().picks);
+        let mut p = InputPacket::<Push, Pick> { tick: t, n_inputs: 1, ..Default::default() };
+        for (k, &(seq, tick)) in self.held.iter().take(MAX_ACTS).enumerate() {
+            p.acts[k] = Stamped { seq, tick, act: Pick { what: u32::from(seq) } };
+            p.n_acts = k + 1;
+        }
+        let mut buf = [0; 256];
+        let len = p.encode(&mut buf).unwrap();
+        room.receive(seat, &buf[..len], 0).unwrap();
+    }
+}
+
+#[test]
+fn a_player_within_the_pace_is_caught_up_at_once_after_a_gap_on_the_line() {
+    // (Acts a second, the gap in ticks.) The last is longer than a page can hold acts for.
+    for (rate, gap) in [(10, 30), (6, 60), (10, 90), (10, 150), (3, 300)] {
+        let mut room = Room::<Toy>::new(1, false);
+        let seat = room.join().unwrap();
+        let mut page = Page { made: 0, held: VecDeque::new() };
+        let back = 100 + gap;
+        for t in 1..=back + 300 {
+            let acts = usize::from(t * rate / 30 != (t - 1) * rate / 30);
+            page.tick(&mut room, seat, t, acts, !(100..back).contains(&t));
+            room.step();
+            // Nothing arrives in the gap. Once the line is back, what was held is done as fast as
+            // it can be sent, and from then on each act at its own tick again.
+            if t < 100 || t >= back + 8 {
+                assert_eq!(room.game().picks, u32::from(page.made), "{rate} a second, {gap} ticks: tick {t}");
+            }
+        }
+        assert!(page.made > 30);
+        assert_eq!(room.stats().acts_deferred, 0, "{rate} a second, {gap} ticks: they kept the pace");
+    }
 }
 
 #[test]
