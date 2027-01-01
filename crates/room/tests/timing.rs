@@ -221,22 +221,43 @@ fn input_goes_on_whatever_the_servers_time_does() {
 }
 
 /// The twin of a page that stopped for a moment: one that is slow all the time sends in bursts
-/// as a matter of course, and is given the lead that takes. Every tick's input is its own.
+/// as a matter of course, and is given the lead that takes, on a short line as on a long one,
+/// and whether it can stamp a datagram as it lands or only when a frame of its reads it. What is
+/// asked is what the server says it stood in for, and that the newest input is one the server
+/// has yet to step. (With the lead so short that the page had made no input for the tick a
+/// report was of, no report was weighed, and of a burst read in one instant only the first
+/// counted: at five and six frames a second over 100 ms there and back, stamped when read,
+/// every tick was stood in for, for good, with the page's newest input behind the server.)
 #[test]
 fn a_page_that_is_always_slow_is_given_the_lead_its_pace_needs() {
-    for fps in [60.0, 10.0, 5.0, 4.0] {
-        let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
-        let me = rig.join(Shape::clean(50.0));
-        rig.pages[me].every = 1.0 / fps;
-        rig.held = Box::new(|seat, newest| wander(newest, seat));
-        rig.ticks(300);
-        let stood = rig.pages[me].stood_in();
-        rig.ticks(900);
-        let (stood, lead) = (rig.pages[me].stood_in() - stood, rig.pages[me].client.health().lead);
-        println!("{fps} frames a second: {stood} of 900 ticks stood in, a lead of {lead:.1} ticks");
-        assert_eq!(stood, 0, "{fps} frames a second: {stood} ticks stood in");
-        // The way up, two in hand, and the ticks a frame of its is long.
-        assert!(f64::from(lead) > 1.5 + 2.0 + 30.0 / fps - 1.5, "{fps} frames a second: a lead of {lead}");
+    for ms in [2.0, 10.0, 25.0, 50.0] {
+        for read in [false, true] {
+            let mut line =
+                format!("{ms:>2} ms each way, stamped {}:", if read { "when read  " } else { "as it lands" });
+            for fps in [60.0, 10.0, 8.0, 6.0, 5.0, 4.0] {
+                let (mut stood, mut ahead, mut n) = (0.0, f64::MAX, 0.0);
+                for seed in 1..=4 {
+                    let mut rig = Rig::new(Room::<Toy>::new(7, true), seed);
+                    let me = rig.join(Shape::clean(ms));
+                    (rig.pages[me].every, rig.pages[me].stamp_read) = (1.0 / fps, read);
+                    // (Where in a tick its frames fall.)
+                    rig.pages[me].shift(seed as f64 * 0.0037);
+                    rig.held = Box::new(|seat, newest| wander(newest, seat));
+                    rig.ticks(300);
+                    for _ in 0..600 {
+                        rig.tick();
+                        let c = &rig.pages[me].client;
+                        stood += f64::from(c.health().missed);
+                        ahead = ahead.min(f64::from(c.ticks().1) - rig.server_now());
+                        n += 1.0;
+                    }
+                }
+                line += &format!("  {fps} fps {:.1} of 30, {ahead:.1} ahead", stood / n);
+                assert_eq!(stood, 0.0, "{ms} ms, {fps} frames a second, read {read}: stood in for");
+                assert!(ahead > 0.0, "{ms} ms, {fps} frames a second, read {read}: {ahead} ahead");
+            }
+            println!("{line}");
+        }
     }
 }
 
@@ -265,6 +286,42 @@ fn recurring(ms: f32, every: u32, fault: impl Fn(&mut Rig<Toy>, usize)) -> (f64,
         rest += (stood[2] - stood[1]) as f64 / 8.0;
     }
     (first, rest, most)
+}
+
+/// A page that stumbles again and again (a collector, a shader built, a phone with much else to
+/// do) is one whose pace that is: from the second stumble the lead goes to cover them, and once
+/// it has the server stands in for no more than it did when every stop raised the lead. (Every
+/// stumble was forgiven as a stop is, so the lead never moved and each one cost its ticks for as
+/// long as they went on: on 100 ms there and back, 60 ticks of 900 for 100 ms twice a second,
+/// 113 for 120 ms and 120 for 200 ms every second, the last twenty seconds as the first ten.)
+/// Its twin is a page that stopped once, whose first stumble this is:
+/// `a_page_that_stopped_is_aimed_where_it_was_a_second_after_it_is_back`.
+#[test]
+fn a_page_that_stumbles_again_and_again_is_given_the_lead_that_covers_it() {
+    // The line each way (ms), the stumble (s), every so many ticks; stood in for at most, in the
+    // first ten seconds and in the next twenty.
+    for (ms, secs, every, learning, after) in [
+        (50.0, 0.08, 12, 1.0, 0.0),
+        (50.0, 0.1, 15, 3.0, 0.0),
+        (50.0, 0.12, 15, 5.0, 0.0),
+        (50.0, 0.15, 30, 5.0, 0.0),
+        (50.0, 0.2, 30, 9.0, 0.0),
+        (50.0, 0.2, 60, 12.0, 10.0),
+        (10.0, 0.12, 15, 3.0, 0.0),
+        (150.0, 0.2, 30, 9.0, 0.0),
+        (150.0, 0.3, 60, 19.0, 20.0),
+    ] {
+        let (first, rest, most) = recurring(ms, every, |rig, me| {
+            let now = rig.now;
+            rig.pages[me].freeze(now, secs);
+        });
+        println!(
+            "{ms} ms each way, {secs} s every {every} ticks: {first:.1} ticks stood in for in 10 s, {rest:.1} in the 20 s after, a lead of {most:.2} s over the way up at most"
+        );
+        assert!(first <= learning, "{ms} ms, {secs} s every {every}: {first} stood in for at first");
+        assert!(rest <= after, "{ms} ms, {secs} s every {every}: {rest} stood in for after");
+        assert!(most <= 0.5 + 0.02, "{ms} ms, {secs} s every {every}: a lead of {most} s");
+    }
 }
 
 /// A way up that holds everything for a third of a second or a little more, again and again, is

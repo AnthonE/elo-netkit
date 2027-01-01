@@ -266,7 +266,7 @@ impl<G: Game> Client<G> {
             let ms = (now * 1000.0) as u64 as u16;
             let rtt = (self.newest != 0 && h.hold_ms < 1_023)
                 .then(|| (f64::from(ms.wrapping_sub(h.time_echo)) - f64::from(h.hold_ms)) / 1000.0);
-            let said = Said { depth: h.depth, held: f64::from(h.hold_ms) / 1000.0, made: self.newest };
+            let said = Said { depth: h.depth, held: f64::from(h.hold_ms) / 1000.0 };
             self.clock.on_snapshot(h.tick, now, rtt, said);
             self.me_kept[(h.tick % ME_KEPT) as usize] = (h.tick, w);
             self.correct(h.tick, G::Me::from_words(&w), now);
@@ -441,25 +441,35 @@ impl<G: Game> Client<G> {
 
     /// Call every frame with what the player holds now. True when there is something to send.
     pub fn update(&mut self, now: f64, held: G::Input) -> bool {
-        // A frame that took far longer than this page's frames do is the page stopping for a
-        // moment (a slow page's all take long, and are its pace).
-        let took = now - self.seen;
-        let stopped = took > 2.0 * self.frame + 1.0 / f64::from(G::TICK_HZ);
+        // A frame that took far longer than this page's frames do is the page stumbling (a slow
+        // page's all take long, and are its pace).
+        let took = now - std::mem::replace(&mut self.seen, now);
+        let stumbled = took > 2.0 * self.frame + 1.0 / f64::from(G::TICK_HZ);
         self.frame =
             if took.is_finite() { self.frame + 0.2 * (took.clamp(0.0, 1.0) - self.frame) } else { 0.0 };
-        self.seen = now;
         if !self.clock.synced() {
             return false;
         }
-        let target = self.clock.input_tick(now).max(1);
-        let asleep = self.newest == 0 || target > self.newest + MAX_TICKS as u32;
-        if asleep {
-            // Just seated, or the page was asleep: carry on from now.
+        let mut target = self.clock.input_tick(now).max(1);
+        if self.newest == 0 || took > clock::AWAY {
+            // Just seated, or the page made no frame for longer than any lead is: carry on from
+            // now. What the server had in hand for the ticks up to here is nothing more lead
+            // would have changed.
             self.newest = target - 1;
-        }
-        if asleep || stopped {
-            // What the server had in hand for the ticks up to here is nothing the line did.
             self.clock.resumed(target, now);
+        } else {
+            // A frame in the page's stride, however long its stride is: what the server was short
+            // of since the last is what more lead is for. So is a stumble, if the page keeps
+            // making them.
+            if stumbled {
+                self.clock.stumbled(target, now);
+            } else {
+                self.clock.framed(now);
+            }
+            target = self.clock.input_tick(now).max(1);
+            // After a stumble longer than a packet carries input for, the newest it carries:
+            // those of them the lead still has ahead of the server are the player's own.
+            self.newest = self.newest.max(target.saturating_sub(MAX_TICKS as u32));
         }
         if target <= self.newest {
             return false;

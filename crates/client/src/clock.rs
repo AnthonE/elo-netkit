@@ -12,9 +12,11 @@
 //!   player runs ahead. The server says with every snapshot how many ticks of input it has in hand,
 //!   and the lead is steered to keep about two. It is the least of the last second that matters: a
 //!   page that sends in bursts has plenty just after one and none just before the next. A report
-//!   of none in hand is only reason for more lead if the player's input was on its way and late:
-//!   not when the page had made none to send, nor when the server had heard nothing for so long
-//!   that no lead would have had it there.
+//!   of none in hand is weighed when the page next makes a frame, the least since its last: a
+//!   page that is slow, or stops for a moment again and again, is given the lead its pace takes,
+//!   and one that made no frames (out of view, or stopped for long) is given none for that. Nor
+//!   is any given when the server had heard nothing for so long that no lead would have had the
+//!   input there.
 //! - [`Clock::view_tick`]: everyone else is drawn a little in the past, between two snapshots that
 //!   have both come; more so when they come unevenly.
 //!
@@ -27,7 +29,8 @@ const TARGET_DEPTH: f64 = 2.0;
 /// The least depth is taken over this long (s), kept in this many parts.
 const WINDOW: f64 = 1.0;
 const PARTS: usize = 8;
-/// Lead put on a second for each tick the server is short of that.
+/// Lead put on a second for each tick the server is short of that; in one frame, that tick at
+/// most.
 const RAISE: f64 = 9.0;
 /// How long the server must have had input to spare before the lead gives any back (s).
 const CONFIRM: f64 = 1.0;
@@ -40,6 +43,12 @@ const LEAD_MOST_TICKS: f64 = 48.0;
 /// The server's newest packet was older than this when it answered (s): the player's input was
 /// not late, it was not coming, and the most lead there is would not have had it there.
 const FRESH: f64 = LEAD_MOST;
+/// A page that made no frame for longer than this had stopped (s): what the server ran short of
+/// meanwhile is nothing more lead would have had there.
+pub const AWAY: f64 = LEAD_MOST;
+/// A page that stumbles again within this long of the last time (s) is one that stumbles: once
+/// is let go. (A lead put on is given back within about as long, so one rarer is not held.)
+const AGAIN: f64 = 5.0;
 
 /// The most time between two snapshots that counts as time passed (s): longer is a gap, and says
 /// no more than this much.
@@ -106,15 +115,13 @@ impl Ease {
     }
 }
 
-/// What a snapshot says of the player's input, and what the page knows of it.
+/// What a snapshot says of the player's input.
 #[derive(Clone, Copy, Debug)]
 pub struct Said {
     /// Ticks of the player's input the server had in hand.
     pub depth: u8,
     /// How old the newest packet it had from the player was (s).
     pub held: f64,
-    /// The newest tick the page has made input for.
-    pub made: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +150,12 @@ pub struct Clock {
     since: f64,
     /// Reports of ticks before this one say nothing of the line: the page had stopped.
     steer_from: u32,
+    /// The most the server was short by, of what it said since the page's last frame, if it said
+    /// anything; and when a frame last had something to weigh.
+    short: Option<f64>,
+    weighed: f64,
+    /// When the page last made a frame late for its pace.
+    stumble: f64,
     own: Ease,
     draw: Ease,
     view: Ease,
@@ -167,6 +180,9 @@ impl Clock {
             depths: [(i64::MIN, 0); PARTS],
             since: f64::NEG_INFINITY,
             steer_from: 0,
+            short: None,
+            weighed: f64::NEG_INFINITY,
+            stumble: f64::NEG_INFINITY,
             own: Ease::default(),
             draw: Ease::default(),
             view: Ease::default(),
@@ -223,6 +239,39 @@ impl Clock {
     fn forget(&mut self, now: f64) {
         self.depths = [(i64::MIN, 0); PARTS];
         self.since = now;
+        (self.short, self.weighed) = (None, now);
+    }
+
+    /// The page makes a frame at `now` far later than its frames come, and carries on from
+    /// `tick`. Once is a stop, and what the server says of the ticks before it is the page's
+    /// doing as for any; a page that does it again and again is weighed as one that is slow, and
+    /// given the lead that covers it.
+    pub fn stumbled(&mut self, tick: u32, now: f64) {
+        if now - std::mem::replace(&mut self.stumble, now) <= AGAIN {
+            self.framed(now);
+        } else {
+            self.resumed(tick, now);
+        }
+    }
+
+    /// The page makes a frame at `now`, as it has been doing: if the server ran short of the
+    /// player's input since the last, the lead goes up, by what it was short at most. The
+    /// input's time goes up with it at once (it is wanted now), and what is drawn follows.
+    pub fn framed(&mut self, now: f64) {
+        let Some(short) = self.short.take() else { return };
+        let since = std::mem::replace(&mut self.weighed, now);
+        let most = self.rtt * 0.5 * self.hz + (LEAD_MOST * self.hz).min(LEAD_MOST_TICKS);
+        let raise = (short * (RAISE * (now - since)).clamp(0.0, 1.0)).min(most - self.lead);
+        if raise <= 0.0 {
+            return;
+        }
+        let pace = self.most();
+        let (own, draw, to) = (self.own.at(now, pace), self.draw.at(now, pace), self.own.to + raise);
+        self.lead += raise;
+        self.own.aim(now, own + raise, to);
+        self.draw.aim(now, draw, to);
+        self.depths = [(i64::MIN, 0); PARTS];
+        self.since = now;
     }
 
     /// Takes a snapshot of `tick` that came at `now`, with a round trip it timed and what it said
@@ -268,7 +317,7 @@ impl Clock {
         // Where the drawn clocks are before anything moves them.
         let most = self.most();
         let (own, draw, free) = (self.own.at(now, most), self.draw.at(now, most), self.view.at(now, most));
-        let raised = self.steer(tick, now, dt, said, first || (own - self.own.to).abs() < SETTLED * hz);
+        self.steer(tick, now, dt, said, first || (own - self.own.to).abs() < SETTLED * hz);
         self.lead = self.lead.clamp(half + 0.5, half + (LEAD_MOST * hz).min(LEAD_MOST_TICKS));
         // The newest snapshot in hand is half a round trip old; stay two ticks behind that, so one
         // lost leaves two to draw between, and more when they come unevenly.
@@ -276,11 +325,15 @@ impl Clock {
         let margin = (1.5 + 2.0 * self.jitter).clamp(2.0, room);
         self.behind = half + margin;
 
-        // The input's time goes up by a raise at once (it is wanted now), and what is drawn
-        // follows; down, both go at the bounded pace, so neither ever goes back.
+        // Both go where they are put at the bounded pace, so neither ever goes back.
         let to = arrive + half + self.lead;
         let jump = first || to - own > SNAP * hz;
-        self.own.aim(now, if jump { to } else { own + raised }, to);
+        if jump {
+            // Input is made from somewhere else at once: what is said of the ticks before
+            // there was never the lead's to answer for.
+            self.resumed((now * hz + to).floor().max(0.0) as u32, now);
+        }
+        self.own.aim(now, if jump { to } else { own }, to);
         self.draw.aim(now, if jump { to } else { draw }, to);
         // A view that waited for want of snapshots is where it waited, if it must now be further
         // back than that; else it is where it would have been, and jumps there when they come.
@@ -298,31 +351,26 @@ impl Clock {
         self.stamp = self.stamp.max(now);
     }
 
-    /// Steers the lead by what the server had in hand: how much it went up by.
-    fn steer(&mut self, tick: u32, now: f64, dt: f64, said: Said, settled: bool) -> f64 {
+    /// Takes what the server had in hand: short, it is kept for the page's next frame to weigh;
+    /// to spare for a while, the lead gives some back.
+    fn steer(&mut self, tick: u32, now: f64, dt: f64, said: Said, settled: bool) {
         // While the input's time is on its way to where it was put (the server's time moved),
         // what the server has in hand says nothing of the lead, and nor does what it had before.
         if !settled {
             self.forget(now);
-            return 0.0;
+            return;
         }
-        // Nor does what is said of ticks the page had not made input for, or made before it last
-        // stopped.
-        if tick.saturating_add(TARGET_DEPTH as u32) > said.made || tick < self.steer_from {
-            return 0.0;
+        // Nor does what is said of ticks from before the page last stopped.
+        if tick < self.steer_from {
+            return;
         }
         let depth = f64::from(said.depth);
+        let short = self.short.get_or_insert(0.0);
         if depth < TARGET_DEPTH {
-            // Running dry, with the player's input coming: more lead at once, for as long as it
-            // is so and no further than the most there is.
-            if said.held > FRESH {
-                return 0.0;
+            if said.held <= FRESH {
+                *short = short.max(TARGET_DEPTH - depth);
             }
-            let most = self.rtt * 0.5 * self.hz + (LEAD_MOST * self.hz).min(LEAD_MOST_TICKS);
-            let raise = (RAISE * (TARGET_DEPTH - depth) * dt).min(most - self.lead).max(0.0);
-            self.lead += raise;
-            self.forget(now);
-            return raise;
+            return;
         }
         let part = (now * PARTS as f64 / WINDOW).floor() as i64;
         let slot = &mut self.depths[part.rem_euclid(PARTS as i64) as usize];
@@ -333,7 +381,6 @@ impl Clock {
         if now - self.since >= CONFIRM && f64::from(least) > TARGET_DEPTH {
             self.lead -= (SHED * (f64::from(least) - TARGET_DEPTH)).min(SHED_MOST * self.hz) * dt;
         }
-        0.0
     }
 }
 
@@ -348,7 +395,8 @@ mod tests {
         while now < from + secs {
             let tick = (1000.0 + (now - rtt / 2.0) * hz) as u32;
             let depth = (c.lead - rtt / 2.0 * hz - 0.5).max(0.0) as u8;
-            c.on_snapshot(tick, now, Some(rtt), Said { depth, held: 0.0, made: c.input_tick(now) });
+            c.on_snapshot(tick, now, Some(rtt), Said { depth, held: 0.0 });
+            c.framed(now);
             now += 1.0 / hz;
         }
         now
@@ -385,8 +433,7 @@ mod tests {
             for k in 0..(froze * hz) as u32 {
                 let tick = (1000.0 + (went - 0.05) * hz) as u32 + k;
                 let rtt = Some(froze - f64::from(k) / hz + 0.1);
-                let said =
-                    Said { depth: made.saturating_sub(tick).min(3) as u8, held: f64::from(k) / hz, made };
+                let said = Said { depth: made.saturating_sub(tick).min(3) as u8, held: f64::from(k) / hz };
                 c.on_snapshot(tick, back, rtt, said);
             }
             let after = (c.server_now(back), c.view_tick(back), c.input_tick(back), c.lead, c.rtt);
@@ -404,10 +451,10 @@ mod tests {
         }
     }
 
-    /// A page out of view reads every snapshot as it comes and makes no input: the server has
-    /// none in hand, and says so thirty times a second.
+    /// A page out of view reads every snapshot as it comes and makes no frame: the server has
+    /// no input in hand, and says so thirty times a second.
     #[test]
-    fn a_page_that_makes_no_input_is_not_given_more_lead() {
+    fn a_page_that_makes_no_frames_is_not_given_more_lead() {
         let mut c = Clock::new(30);
         let went = settle(&mut c, 30.0, 0.1, 5.0, 10.0);
         let (lead, made) = (c.lead, c.input_tick(went));
@@ -415,17 +462,49 @@ mod tests {
         for k in 0..300u32 {
             let tick = (1000.0 + (went - 0.05) * 30.0) as u32 + k;
             let depth = made.saturating_sub(tick).min(3) as u8;
-            c.on_snapshot(tick, now, None, Said { depth, held: f64::from(k) / 30.0, made });
+            c.on_snapshot(tick, now, None, Said { depth, held: f64::from(k) / 30.0 });
             now += 1.0 / 30.0;
         }
+        // Back, it carries on from where it is: nothing said meanwhile is weighed.
+        c.resumed(c.input_tick(now), now);
+        c.framed(now);
         assert_eq!(c.lead, lead);
         // And an input that is on its way and late is: at once, and no further than its bound.
         for _ in 0..300 {
             let tick = (1000.0 + (now - 0.05) * 30.0) as u32;
-            c.on_snapshot(tick, now, None, Said { depth: 0, held: 0.03, made: c.input_tick(now) });
+            c.on_snapshot(tick, now, None, Said { depth: 0, held: 0.03 });
+            c.framed(now);
             now += 1.0 / 30.0;
         }
         assert!(c.lead > lead + 3.0 && c.lead <= 1.5 + 15.0 + 1e-9, "{lead} to {}", c.lead);
+    }
+
+    /// A page that makes a frame every `every` seconds reads what came since in one instant, the
+    /// last of it saying the server had run dry: that is weighed once a frame, by the least said,
+    /// and the lead goes up a frame at a time by no more than the server was short.
+    #[test]
+    fn a_burst_a_slow_page_reads_raises_the_lead_by_its_least_once() {
+        for (hz, every) in [(30.0, 0.2), (30.0, 0.25), (60.0, 0.1), (20.0, 0.25)] {
+            let mut c = Clock::new(hz as u32);
+            let mut now = settle(&mut c, hz, 0.1, 5.0, 10.0);
+            let n = (every * hz) as u32;
+            for _ in 0..40 {
+                now += every;
+                let (lead, newest) = (c.lead, (1000.0 + (now - 0.05) * hz) as u32);
+                // The depth falls a tick a snapshot, to what the lead leaves at the frame's end.
+                let spare = (c.lead - 0.05 * hz - 0.5 - f64::from(n)).max(0.0) as u32;
+                for k in (0..n).rev() {
+                    let said = Said { depth: (spare + k).min(9) as u8, held: every * 0.9 };
+                    c.on_snapshot(newest - k, now, Some(0.1 + every), said);
+                }
+                assert_eq!(c.lead, lead, "{hz}, {every}: nothing is raised until the page's frame");
+                c.framed(now);
+                assert!(c.lead - lead <= TARGET_DEPTH, "{hz}, {every}: {lead} to {} in a frame", c.lead);
+            }
+            // The way up, two in hand and a frame of its own.
+            let needs = 0.05 * hz + TARGET_DEPTH + f64::from(n);
+            assert!((needs..needs + 2.0).contains(&c.lead), "{hz}, {every}: {} for {needs}", c.lead);
+        }
     }
 
     /// Whatever it is told, and whenever it is asked, none of its three times goes back, and the
@@ -454,9 +533,11 @@ mod tests {
                 }
                 if dice() < 0.4 {
                     let tick = (server - (down + dice() * 0.03) * hz).max(0.0) as u32;
-                    let said =
-                        Said { depth: (dice() * 5.0) as u8, held: dice() * 0.3, made: c.input_tick(now) };
+                    let said = Said { depth: (dice() * 5.0) as u8, held: dice() * 0.3 };
                     c.on_snapshot(tick, now, Some(2.0 * down + dice() * 0.5), said);
+                }
+                if dice() < 0.5 {
+                    c.framed(now);
                 }
                 let is = (c.input_tick(now), c.own_tick(now), c.view_tick(now));
                 assert!(is.0 >= last.0, "{hz}, {k}: the input's tick went back, {} to {}", last.0, is.0);
@@ -482,7 +563,7 @@ mod tests {
             let mut now = went + 1.0;
             while now < went + 2.0 {
                 let tick = (1000.0 + (now - 1.0 - 0.05) * hz) as u32;
-                c.on_snapshot(tick, now, Some(0.1), Said { depth: 9, held: 0.0, made: c.input_tick(now) });
+                c.on_snapshot(tick, now, Some(0.1), Said { depth: 9, held: 0.0 });
                 now += 1.0 / hz;
             }
             let truth = 1000.0 + (now - 1.0) * hz;

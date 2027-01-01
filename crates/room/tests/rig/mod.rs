@@ -181,6 +181,9 @@ pub struct Page<G: Game> {
     /// For every tick stepped since this page's first input landed: how long before the step its
     /// input was there (ms), or `None` where the server had to stand in for it.
     pub early: Vec<Option<f32>>,
+    /// It stamps a datagram when it reads it, at its frame, as a page over a real line does: it
+    /// cannot know when one landed. Without this a datagram is stamped as it landed.
+    pub stamp_read: bool,
     /// Frames made.
     pub frames: u64,
 }
@@ -275,6 +278,7 @@ impl<G: Game> Rig<G> {
             asleep: None,
             landed: vec![],
             early: vec![],
+            stamp_read: false,
             frames: 0,
         });
         k
@@ -393,7 +397,7 @@ impl<G: Game> Rig<G> {
             None => {}
         }
         while let Some((at, b)) = p.down.take(now) {
-            p.client.receive(&b, if read_late { now } else { at }).expect(READS);
+            p.client.receive(&b, if read_late || p.stamp_read { now } else { at }).expect(READS);
         }
         let held = (self.held)(p.seat, p.client.ticks().1);
         if p.client.update(now, held) {

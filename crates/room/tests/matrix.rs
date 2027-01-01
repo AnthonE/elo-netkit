@@ -66,14 +66,40 @@ enum Fault {
     Hide(f64),
     /// The way down holds everything for so long and lets it land at once.
     Stall(f64),
+    /// From here on the page makes so many frames a second, and stamps a datagram when a frame
+    /// of its reads it.
+    Slow(f64),
+    /// From here on the page does not run for so long, every so long.
+    Stumbles(f64, f64),
 }
 
 impl Fault {
     fn secs(self) -> f64 {
         match self {
-            Fault::None => 0.0,
+            // (What goes on for good is over at once: nothing is held to coming back from it.)
+            Fault::None | Fault::Slow(_) | Fault::Stumbles(..) => 0.0,
             Fault::Tunnel(s) | Fault::Freeze(s) | Fault::Hide(s) | Fault::Stall(s) => s,
         }
+    }
+
+    /// Does it to a page at `now`: when it is to be done again.
+    fn strike<G: netkit_sim::Game>(self, p: &mut rig::Page<G>, now: f64) -> f64 {
+        match self {
+            Fault::None => {}
+            Fault::Tunnel(s) => {
+                p.down.cut(now, s);
+                p.up.cut(now, s);
+            }
+            Fault::Freeze(s) => p.freeze(now, s),
+            Fault::Hide(s) => p.hide(now, s),
+            Fault::Stall(s) => p.down.stall(now, s),
+            Fault::Slow(fps) => (p.every, p.stamp_read) = (1.0 / fps, true),
+            Fault::Stumbles(s, every) => {
+                p.freeze(now, s);
+                return now + every;
+            }
+        }
+        f64::INFINITY
     }
 }
 
@@ -218,21 +244,10 @@ fn measure_at<const R: u32>(name: &'static str, line: Shape, fault: Fault, seed:
     };
     // When each pick was told, by its number; and the time of each tick stepped.
     let (mut told, mut picks, mut stepped) = (vec![], 0u32, vec![0.0]);
-    let (mut faulted, mut last_view, mut last_own) = (false, None::<f64>, None::<(f64, f32, f32)>);
+    let (mut fault_at, mut last_view, mut last_own) = (fault_at, None::<f64>, None::<(f64, f32, f32)>);
     while rig.now < END {
-        if !faulted && rig.now >= fault_at {
-            faulted = true;
-            let (now, p) = (rig.now, &mut rig.pages[me]);
-            match fault {
-                Fault::None => {}
-                Fault::Tunnel(s) => {
-                    p.down.cut(now, s);
-                    p.up.cut(now, s);
-                }
-                Fault::Freeze(s) => p.freeze(now, s),
-                Fault::Hide(s) => p.hide(now, s),
-                Fault::Stall(s) => p.down.stall(now, s),
-            }
+        if rig.now >= fault_at {
+            fault_at = fault.strike(&mut rig.pages[me], rig.now);
         }
         match rig.step() {
             Did::Tick => {
@@ -344,7 +359,7 @@ struct Line {
     meets: Bounds,
 }
 
-const LINES: [Line; 8] = [
+const LINES: [Line; 10] = [
     Line {
         name: "good wire",
         shape: GOOD,
@@ -457,6 +472,39 @@ const LINES: [Line; 8] = [
             events: (150.0, 1_100.0),
             correction: 0.0,
             own: Own { still: 0, moved: 2.0, back: 0.0 },
+        },
+    },
+    Line {
+        name: "page slows to 10 fps",
+        shape: STEADY,
+        fault: Fault::Slow(10.0),
+        // (These two at their worst over eight seeds. Its frames are a tenth of a second: so
+        // is what it moves in one, how far the lead goes to cover one, and how much later it
+        // hears. Stood in for while the lead gets there, and not after.)
+        meets: Bounds {
+            stood: (0, 6, 0.6),
+            lead: (1.5, 6.0, f64::MAX),
+            view: (0.3, 5.0, f64::MAX),
+            ahead: 0.0,
+            events: (350.0, 350.0),
+            correction: 0.0,
+            own: Own { still: 0, moved: 9.0, back: 0.0 },
+        },
+    },
+    Line {
+        name: "stumbles 0.1 s, 2/s",
+        shape: STEADY,
+        fault: Fault::Stumbles(0.1, 0.5),
+        // (The first stumble is let go as a stop is; from the second the lead goes to cover
+        // them, and nothing is stood in for after.)
+        meets: Bounds {
+            stood: (0, 7, 2.5),
+            lead: (1.5, 4.5, f64::MAX),
+            view: (0.3, 1.5, 0.0),
+            ahead: 0.0,
+            events: (190.0, 260.0),
+            correction: 0.3,
+            own: Own { still: 0, moved: 8.0, back: 0.0 },
         },
     },
 ];
@@ -596,19 +644,10 @@ fn a_fault_on_one_line_is_nobody_elses() {
         let (me, other) = (rig.join(l.shape), rig.join(GOOD));
         rig.held = Box::new(|seat, newest| wander(newest, seat));
         let mut corrected = 0.0f32;
+        let mut fault_at = 10.0;
         while rig.now < 40.0 {
-            if rig.now >= 10.0 && rig.pages[me].awake() && rig.room.tick() == 300 {
-                let (now, p) = (rig.now, &mut rig.pages[me]);
-                match l.fault {
-                    Fault::None => {}
-                    Fault::Tunnel(s) => {
-                        p.down.cut(now, s);
-                        p.up.cut(now, s);
-                    }
-                    Fault::Freeze(s) => p.freeze(now, s),
-                    Fault::Hide(s) => p.hide(now, s),
-                    Fault::Stall(s) => p.down.stall(now, s),
-                }
+            if rig.now >= fault_at {
+                fault_at = l.fault.strike(&mut rig.pages[me], rig.now);
             }
             if rig.step() == Did::Frame(other) && rig.now > 5.0 {
                 corrected = corrected.max(rig.pages[other].client.health().correction);
