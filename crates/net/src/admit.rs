@@ -86,8 +86,10 @@ pub enum Verdict {
 pub enum Refusal {
     /// The server has all the connections it takes.
     Full,
-    /// Its address has its share, or has opened its share this [`HANDSHAKE`].
+    /// Its address holds its share.
     Address,
+    /// Its address has opened its share this [`HANDSHAKE`].
+    Pace,
 }
 
 /// What one address holds, and how many more it may open now.
@@ -165,8 +167,10 @@ impl Admission {
         let mut holder =
             addresses.by_ip.remove(&ip).unwrap_or(Holder { held: 0, opens: f64::from(per_address), at: now });
         holder.refill(now, per_address);
-        let verdict = if !local && (holder.held >= per_address || holder.opens < 1.0) {
+        let verdict = if !local && holder.held >= per_address {
             Verdict::Refuse(Refusal::Address)
+        } else if !local && holder.opens < 1.0 {
+            Verdict::Refuse(Refusal::Pace)
         } else if !validated && self.handshaking.load(Ordering::Relaxed) >= self.limits.retry_above {
             Verdict::Retry
         } else {
@@ -301,7 +305,7 @@ mod tests {
             Verdict::Retry => panic!("retry"),
         };
         let refused =
-            |at: Duration| matches!(a.admit_at(ip(1), true, t0 + at), Verdict::Refuse(Refusal::Address));
+            |at: Duration| matches!(a.admit_at(ip(1), true, t0 + at), Verdict::Refuse(Refusal::Pace));
         // Opening and closing at once, as fast as it can: its share, then no more...
         opens(Duration::ZERO);
         opens(Duration::ZERO);

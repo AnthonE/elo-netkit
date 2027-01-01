@@ -121,6 +121,7 @@ async fn a_peer_stuck_before_settings_is_let_go_at_its_deadline() -> anyhow::Res
     let closed = tokio::time::timeout(HANDSHAKE + Duration::from_secs(3), conn.closed()).await;
     assert!(closed.is_ok(), "the server kept a connection that never finished its handshake");
     assert_eq!(held(&server, 0, 3.0).await, 0, "QUIC still holds it");
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1), "and it is counted as what it was");
     Ok(())
 }
 
@@ -138,6 +139,7 @@ async fn past_the_ceiling_on_what_quic_holds_a_connection_is_refused() -> anyhow
     let refused = tokio::time::timeout(Duration::from_secs(3), peers[1].connect(at, "localhost")?).await?;
     assert!(refused.is_err(), "a connection past the ceiling got in");
     assert!(Bot::<Toy>::join("127.0.0.1", server.udp, cert.as_deref(), "").await.is_err());
+    assert!(server.counts().get("refused_quic_full") >= Some(2), "each refused is counted, by why");
     // One goes, and there is room again.
     drop(player);
     held(&server, 1, 10.0).await;

@@ -260,12 +260,27 @@ fn swarm(n: usize, url: &str) -> anyhow::Result<()> {
         }
         anyhow::Ok(())
     })?;
-    for r in json(url, "status.json")?["rooms"].as_array().into_iter().flatten() {
+    let status = json(url, "status.json")?;
+    for r in status["rooms"].as_array().into_iter().flatten() {
         println!(
-            "room {}: {} ticks, {} late, the longest step {} µs",
-            r["room"], r["ticks"], r["late"], r["longest_us"]
+            "room {}: {} ticks, {} late, {} overran, the longest step {} µs{}",
+            r["room"],
+            r["ticks"],
+            r["late"],
+            r["overran"],
+            r["longest_us"],
+            if r["stalled"] == true { ", STALLED" } else { "" }
         );
     }
+    // Everything the server has dropped, refused, put off or ended, by its cause.
+    let counted: Vec<String> = status["counts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, n)| n.as_u64() > Some(0))
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    println!("counted since the server started: {}", counted.join(", "));
     Ok(())
 }
 

@@ -100,6 +100,7 @@ async fn a_line_told_its_room_is_not_answering_is_closed_though_it_never_hangs_u
     // Now it answers nobody. They are told, in time and in words...
     let (line, answer) = tokio::time::timeout(Duration::from_secs(8), hello(&s, "ours")).await.unwrap();
     assert!(answer.contains("that room is not answering"), "{answer}");
+    assert_eq!(s.counts().get("join_no_answer"), Some(1), "counted as what it was");
     // ...and having read them, they stay: the server is the one to hang up.
     let closed = tokio::time::timeout(Duration::from_secs(8), line.closed()).await;
     assert!(closed.is_ok(), "a line with no seat and no session was kept up");

@@ -108,6 +108,14 @@ needs changing.
 - The player is pulled about: rule 2 or 3. `game.match.health().correction`
   should stay at 0.
 - To try it on a bad line in one tab: `?ping=150&loss=0.1`.
+- Something was dropped, refused or cut off, and you want to know what:
+  `/status.json` has a count for every cause under `counts` (and each
+  room's own under its `counts`): those of a drop or a refusal stay at 0
+  in an honest match. A room's ticks are there too, those `late`, those
+  that `overran`, and the `worst_us` a step took lately. The
+  server's terminal gets a `status:` line every ten seconds in which any of
+  them moved. A room whose `step` does not come back for 3 seconds is
+  `stalled` there: nobody new is put in it, and nobody in it is removed.
 
 ## Limits
 

@@ -122,6 +122,7 @@ async fn a_seat_is_not_held_by_a_line_that_takes_no_answer() {
     assert!(let_go.is_ok(), "a line that never took its answer was kept");
     tokio::time::sleep(Duration::from_millis(300)).await;
     all.push(join().await.expect("the seat it held is free"));
+    assert_eq!(s.counts().get("join_answer_unsent"), Some(1), "and it is counted as what it was");
 }
 
 #[tokio::test(flavor = "multi_thread")]

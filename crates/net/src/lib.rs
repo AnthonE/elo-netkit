@@ -3,11 +3,15 @@
 //!
 //! - `/netkit.json`: where to connect, and which rules it plays by. `web/netkit.js` reads it.
 //! - `/status.json`: how many are playing. The Elo Pros store and launcher read it, and so can you.
+//!   It also says how the server is doing: every drop, refusal and ending counted by its cause
+//!   ([`counts`]), each room's ticks and how long they take, and any room that has stalled. The
+//!   log gets a `status:` line every ten seconds in which any of it moved.
 
 #![forbid(unsafe_code)]
 
 pub mod admit;
 pub mod bot;
+pub mod counts;
 pub mod endpoint;
 mod rooms;
 mod session;
@@ -18,11 +22,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use admit::{Admission, Limits, Verdict};
+use admit::{Admission, Limits, Refusal, Verdict};
 use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::routing::get;
 use axum::{Json, Router};
+use counts::{Counts, Reading, up};
 use endpoint::{CertHash, TlsSource};
 use netkit_sim::Game;
 use rooms::Rooms;
@@ -50,6 +55,9 @@ pub struct Config {
     /// Whether bots play the empty seats.
     pub bots: bool,
     pub limits: Limits,
+    /// How often the log is given a `status:` line, if anything moved since the last
+    /// ([`counts::line`]).
+    pub journal: Duration,
 }
 
 impl Default for Config {
@@ -64,6 +72,7 @@ impl Default for Config {
             rooms: 16,
             bots: true,
             limits: Limits::default(),
+            journal: Duration::from_secs(10),
         }
     }
 }
@@ -75,6 +84,7 @@ pub struct Server {
     /// Its own certificate's hash, as pages are given it.
     pub cert: Option<String>,
     door: Door,
+    counts: Arc<Counts>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
@@ -84,6 +94,11 @@ impl Server {
     /// Connections QUIC holds now: players, handshakes, and those still closing.
     pub fn connections(&self) -> usize {
         self.door.open_connections()
+    }
+
+    /// Everything it has counted since it started: each drop, refusal and ending, by its cause.
+    pub fn counts(&self) -> &Counts {
+        &self.counts
     }
 
     /// Stops taking players and closes every line.
@@ -150,6 +165,8 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
 
     let rooms = Arc::new(Rooms::<G>::new(config.rooms.max(1), config.bots, config.limits));
     tokio::spawn(take_players(door.clone(), rooms.clone(), Admission::new(config.limits), stopped.clone()));
+    tokio::spawn(keep_watch(door.clone(), rooms.clone(), config.journal, stopped.clone()));
+    let counts = rooms.counts.clone();
 
     let pinned = cert.read().ok().and_then(|c| c.clone());
     let site = Arc::new(Site { rooms, door: door.clone(), cert, udp, host: config.host });
@@ -178,7 +195,7 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
             tracing::error!("the page's server stopped: {e}");
         }
     });
-    Ok(Server { http, udp, cert: pinned, door, stop })
+    Ok(Server { http, udp, cert: pinned, door, counts, stop })
 }
 
 /// Takes connections as `admission` allows, each to its session, until the server stops.
@@ -194,12 +211,15 @@ async fn take_players<G: Game>(
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let ceiling = admission.limits().quic_connections as usize;
+    let counts = &rooms.counts.server;
     loop {
         let incoming = tokio::select! {
             i = door.accept() => i,
             _ = stopped.changed() => break,
         };
+        // Whatever becomes of a connection here is counted, under why.
         if door.open_connections() >= ceiling {
+            up(&counts.refused_quic_full);
             incoming.refuse();
             continue;
         }
@@ -207,19 +227,27 @@ async fn take_players<G: Game>(
             match admission.admit(incoming.remote_address().ip(), incoming.remote_address_validated()) {
                 Verdict::Admit(pass) => pass,
                 Verdict::Retry => {
+                    up(&counts.connections_retried);
                     incoming.retry();
                     continue;
                 }
-                Verdict::Refuse(_) => {
+                Verdict::Refuse(why) => {
+                    up(match why {
+                        Refusal::Full => &counts.refused_server_full,
+                        Refusal::Address => &counts.refused_address_share,
+                        Refusal::Pace => &counts.refused_address_pace,
+                    });
                     incoming.refuse();
                     continue;
                 }
             };
+        up(&counts.connections_admitted);
         let rooms = rooms.clone();
         tokio::spawn(async move {
             let shake = async {
                 let request = incoming.await?;
                 if request.path() != endpoint::PATH {
+                    up(&rooms.counts.server.handshakes_wrong_path);
                     request.not_found().await;
                     anyhow::bail!("not a path of ours");
                 }
@@ -232,13 +260,66 @@ async fn take_players<G: Game>(
                         tracing::debug!("a player's line ended: {e}");
                     }
                 }
-                Ok(Err(e)) => tracing::debug!("a handshake failed: {e}"),
-                Err(_) => tracing::debug!("a handshake took too long"),
+                Ok(Err(e)) => {
+                    up(&rooms.counts.server.handshakes_failed);
+                    tracing::debug!("a handshake failed: {e}");
+                }
+                Err(_) => {
+                    up(&rooms.counts.server.handshakes_timed_out);
+                    tracing::debug!("a handshake took too long");
+                }
             }
             drop(pass);
         });
     }
     door.close(0u32.into(), b"the server is stopping");
+}
+
+/// Looks at the rooms every second for one that has stalled ([`rooms::STALLED`]), and every
+/// `journal` gives the log a line if anything moved ([`counts::line`]). It reads atomics and the
+/// list of rooms: no room's thread waits on it.
+async fn keep_watch<G: Game>(
+    door: Door,
+    rooms: Arc<Rooms<G>>,
+    journal: Duration,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut second = tokio::time::interval(Duration::from_secs(1));
+    let (mut was, mut at) = (reading(&door, &rooms), tokio::time::Instant::now());
+    loop {
+        tokio::select! {
+            _ = second.tick() => {}
+            _ = stopped.changed() => return,
+        }
+        rooms.watch();
+        if at.elapsed() < journal {
+            continue;
+        }
+        let now = reading(&door, &rooms);
+        if let Some(line) = counts::line(&was, &now) {
+            // To whoever is listening: a log the embedder set up, or else the terminal (and so
+            // systemd's journal, or Docker's).
+            if tracing::dispatcher::has_been_set() {
+                tracing::info!("{line}");
+            } else {
+                eprintln!("{line}");
+            }
+        }
+        (was, at) = (now, tokio::time::Instant::now());
+    }
+}
+
+/// How the server is now, for the log's line.
+fn reading<G: Game>(door: &Door, rooms: &Rooms<G>) -> Reading {
+    let list = rooms.list();
+    Reading {
+        players: list.iter().map(|r| r.gauge.people.load(Ordering::Relaxed)).sum(),
+        rooms: list.len(),
+        stalled: list.iter().filter(|r| r.gauge.is_stalled()).count(),
+        connections: door.open_connections(),
+        worst_us: list.iter().map(|r| r.gauge.worst_us()).max().unwrap_or(0),
+        counts: rooms.counts.read(),
+    }
 }
 
 async fn netkit_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
@@ -247,21 +328,38 @@ async fn netkit_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
 }
 
 async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
+    // (Looked at here too, so what is said is as of now and not of the last second.)
+    s.rooms.watch();
     let rooms = s.rooms.list();
     let people = |r: &rooms::Handle| r.gauge.people.load(Ordering::Relaxed);
+    let named = |counts: Vec<(&'static str, u64)>| -> Value {
+        Value::Object(counts.into_iter().map(|(name, n)| (name.into(), n.into())).collect())
+    };
     Json(json!({
         "players": rooms.iter().map(people).sum::<usize>(),
         "max_players": s.rooms.seats(),
         // What QUIC holds: players, handshakes under way, and connections still closing.
         "connections": s.door.open_connections(),
+        // Rooms whose threads have stopped ticking: nobody is put in one.
+        "rooms_stalled": rooms.iter().filter(|r| r.gauge.is_stalled()).count(),
+        // Every drop, refusal and ending since the server started, by its cause; and every
+        // room's own counts summed, closed rooms' among them.
+        "counts": named(s.rooms.counts.read()),
         // A room asked for by its code is its players' business: it is counted and not named.
         "rooms": rooms.iter().map(|r| json!({
             "room": (!r.private).then_some(&r.code),
             "players": people(r),
-            "ticks": r.gauge.ticks.load(Ordering::Relaxed),
-            "late": r.gauge.late.load(Ordering::Relaxed),
+            "stalled": r.gauge.is_stalled(),
+            // Ticks run, those that ended past their time, and those whose own work took longer
+            // than a tick lasts; the longest step since the room began, and in the last ten
+            // seconds or so (µs).
+            "ticks": r.gauge.counts.ticks.load(Ordering::Relaxed),
+            "late": r.gauge.counts.late.load(Ordering::Relaxed),
+            "overran": r.gauge.counts.overran.load(Ordering::Relaxed),
             "longest_us": r.gauge.longest_us.load(Ordering::Relaxed),
-            "bytes_out": r.gauge.bytes_out.load(Ordering::Relaxed),
+            "worst_us": r.gauge.worst_us(),
+            "bytes_out": r.gauge.counts.bytes_out.load(Ordering::Relaxed),
+            "counts": named(r.gauge.counts.read()),
         })).collect::<Vec<_>>(),
     }))
 }

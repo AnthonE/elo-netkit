@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use netkit_room::{Room, rules};
+use netkit_room::{Room, Stats, rules};
 use netkit_sim::Game;
 use tokio::sync::oneshot;
 use wtransport::Connection;
@@ -16,9 +16,35 @@ use wtransport::datagram::Datagram;
 use wtransport::error::SendDatagramError;
 
 use crate::admit::{Limits, whose};
+use crate::counts::{Counts, RoomCounts, now_us, up};
 
-/// Datagrams a room may have waiting. Past it one is dropped, as any may be.
-const INBOX: usize = 4_096;
+/// Datagrams a room may have waiting. Past it one is dropped, as any may be, and counted
+/// (`inbox_full`).
+pub const INBOX: usize = 4_096;
+/// How long a room's thread may go without finishing a tick before the room is reported stalled
+/// (or four of its ticks, if that is longer). A stalled room is counted, named in `/status.json`
+/// and offered to nobody who is joining. It is not ended, and nobody in it is touched: if its
+/// thread comes back, so does the room.
+pub const STALLED: Duration = Duration::from_secs(3);
+/// The window a room's worst tick is kept over ([`Gauge::worst_us`]).
+pub const WORST_OVER: Duration = Duration::from_secs(10);
+
+/// What became of a datagram given to a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sent {
+    /// It is on its way, or waiting to be.
+    #[default]
+    Went,
+    /// It waits to go, and the oldest waiting was dropped to make room for it: the line is
+    /// slower than what it is sent.
+    Crowded,
+    /// Not taken: too large for the line's path.
+    TooLarge,
+    /// Not taken: the other end takes no datagrams.
+    Refused,
+    /// The line has gone for good.
+    Gone,
+}
 /// How long a room with nobody in it is kept.
 const EMPTY: Duration = Duration::from_secs(30);
 
@@ -27,16 +53,27 @@ pub trait Line: Send + 'static {
     /// What comes in on it.
     type Datagram: std::ops::Deref<Target = [u8]> + Send + 'static;
 
-    /// Sends one, never waiting. False only when the line has gone for good: one that can't go
-    /// now (too big for the path, no room for it) is one lost, and the next covers it.
-    fn send(&self, datagram: &[u8]) -> bool;
+    /// Sends one, never waiting. [`Sent::Gone`] only when the line has gone for good: one that
+    /// can't go now (too big for the path, no room for it) is one lost, which the room counts by
+    /// its cause, and the next covers it.
+    fn send(&self, datagram: &[u8]) -> Sent;
 }
 
 impl Line for Connection {
     type Datagram = Datagram;
 
-    fn send(&self, datagram: &[u8]) -> bool {
-        !matches!(self.send_datagram(datagram), Err(SendDatagramError::NotConnected))
+    fn send(&self, datagram: &[u8]) -> Sent {
+        // QUIC keeps only so much waiting to go out, and drops the oldest for the newest without
+        // a word: so it is asked first whether this one fits. (Eight bytes at most are put
+        // before it to say whose session it is. The same lock the send itself takes.)
+        let crowded = self.quic_connection().datagram_send_buffer_space() < datagram.len() + 8;
+        match self.send_datagram(datagram) {
+            Ok(()) if crowded => Sent::Crowded,
+            Ok(()) => Sent::Went,
+            Err(SendDatagramError::TooLarge) => Sent::TooLarge,
+            Err(SendDatagramError::UnsupportedByPeer) => Sent::Refused,
+            Err(SendDatagramError::NotConnected) => Sent::Gone,
+        }
     }
 }
 
@@ -75,12 +112,77 @@ pub struct Gauge {
     pub people: AtomicUsize,
     /// Seats promised to someone on their way in.
     coming: AtomicUsize,
-    pub ticks: AtomicU64,
-    pub bytes_out: AtomicU64,
-    /// Ticks that ended past their time, and the longest step (µs).
-    pub late: AtomicU64,
+    /// What the room has counted, by cause.
+    pub counts: RoomCounts,
+    /// The server's counts, where each of the room's is counted too.
+    all: Arc<Counts>,
+    /// The longest step since the room began (µs).
     pub longest_us: AtomicU64,
+    /// The longest step in the last whole [`WORST_OVER`], and in the one under way (µs).
+    worst_was_us: AtomicU64,
+    worst_now_us: AtomicU64,
+    /// When its thread last finished a tick ([`now_us`]).
+    ticked_us: AtomicU64,
+    /// Found stalled, and not yet seen ticking again.
+    stalled: AtomicBool,
     over: AtomicBool,
+}
+
+/// One of a room's counts.
+type Pick = fn(&RoomCounts) -> &AtomicU64;
+
+impl Gauge {
+    fn new(all: Arc<Counts>) -> Self {
+        Self { all, ticked_us: AtomicU64::new(now_us()), ..Self::default() }
+    }
+
+    /// `n` more of one of the room's counts: the room's own, and the sum over all rooms. Two
+    /// atomics, and neither a lock nor the heap.
+    fn add(&self, which: Pick, n: u64) {
+        if n > 0 {
+            which(&self.counts).fetch_add(n, Ordering::Relaxed);
+            which(&self.all.rooms).fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The longest a step took lately: over the last whole [`WORST_OVER`] and what there has
+    /// been of this one, so a slow tick shows at once and for at least that long (µs).
+    pub fn worst_us(&self) -> u64 {
+        self.worst_was_us.load(Ordering::Relaxed).max(self.worst_now_us.load(Ordering::Relaxed))
+    }
+
+    /// The room's thread finished a tick whose work took `took`, of the `period` a tick lasts;
+    /// `turn`: a [`WORST_OVER`] ends with it.
+    fn ticked(&self, took: Duration, period: Duration, turn: bool) {
+        let us = took.as_micros() as u64;
+        self.longest_us.fetch_max(us, Ordering::Relaxed);
+        let worst = self.worst_now_us.fetch_max(us, Ordering::Relaxed).max(us);
+        if turn {
+            self.worst_was_us.store(worst, Ordering::Relaxed);
+            self.worst_now_us.store(0, Ordering::Relaxed);
+        }
+        self.add(|c| &c.overran, u64::from(took > period));
+        self.ticked_us.store(now_us(), Ordering::Release);
+        if self.stalled.load(Ordering::Relaxed) && self.stalled.swap(false, Ordering::AcqRel) {
+            up(&self.all.server.rooms_recovered);
+        }
+    }
+
+    /// Whether its thread has gone `after` µs without finishing a tick, as of `now`. The first
+    /// to find it so counts it, once for each time it stalls.
+    fn stalled(&self, now: u64, after: u64) -> bool {
+        let stalled = !self.over.load(Ordering::Acquire)
+            && now.saturating_sub(self.ticked_us.load(Ordering::Acquire)) > after;
+        if stalled && !self.stalled.swap(true, Ordering::AcqRel) {
+            up(&self.all.server.rooms_stalled);
+        }
+        stalled
+    }
+
+    /// Reported stalled, and not seen to tick since.
+    pub fn is_stalled(&self) -> bool {
+        self.stalled.load(Ordering::Relaxed) && !self.over.load(Ordering::Acquire)
+    }
 }
 
 pub struct Handle<L: Line = Connection> {
@@ -110,15 +212,23 @@ impl<L: Line> Clone for Handle<L> {
 
 impl<L: Line> Handle<L> {
     /// A room's two lanes, and the room's end of them.
-    fn lanes(code: String, private: bool, by: Option<IpAddr>) -> (Self, Mail<L>) {
+    fn lanes(code: String, private: bool, by: Option<IpAddr>, all: Arc<Counts>) -> (Self, Mail<L>) {
         let ((door, at_door), (inbox, in_box)) = (channel(), sync_channel(INBOX));
-        let gauge = Arc::new(Gauge::default());
+        let gauge = Arc::new(Gauge::new(all));
         (Self { code, private, by, door, inbox, gauge }, Mail { door: at_door, inbox: in_box })
     }
 
-    /// A datagram of `from`'s, for the room. False if the room has gone.
+    /// A datagram of `from`'s, for the room. False if the room has gone. With [`INBOX`] waiting
+    /// already it is dropped, and counted.
     pub fn hear(&self, from: Seating, datagram: L::Datagram, at: Instant) -> bool {
-        !matches!(self.inbox.try_send(Heard { from, datagram, at }), Err(TrySendError::Disconnected(_)))
+        match self.inbox.try_send(Heard { from, datagram, at }) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.gauge.add(|c| &c.inbox_full, 1);
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
     }
 
     /// `who` has gone. However full the room's hands are, it hears this.
@@ -187,8 +297,12 @@ impl<L: Line> Drop for Asked<'_, L> {
 pub enum Full {
     Room,
     Server,
-    /// Their address has opened all the rooms it may, for now.
+    /// Their address has open all the rooms it may have by a code.
     Share,
+    /// Their address has opened its share of rooms for now.
+    Pace,
+    /// The room they asked for is stalled ([`STALLED`]): it answers nobody.
+    Stalled,
 }
 
 /// How many more rooms an address may open now: a bucket of its share, filled again over
@@ -224,6 +338,8 @@ pub struct Rooms<G: Game> {
     bots: bool,
     /// Where seeds and names are drawn: the operating system.
     random: Source,
+    /// What the server counts: every room adds its own to it.
+    pub counts: Arc<Counts>,
     _of: std::marker::PhantomData<fn() -> G>,
 }
 
@@ -248,6 +364,7 @@ impl<G: Game> Rooms<G> {
             loopback_excepted: limits.loopback_excepted,
             bots,
             random,
+            counts: Arc::default(),
             _of: std::marker::PhantomData,
         }
     }
@@ -284,10 +401,20 @@ impl<G: Game> Rooms<G> {
         });
         let taken =
             |r: &Handle| r.gauge.people.load(Ordering::Acquire) + r.gauge.coming.load(Ordering::Acquire);
+        // A room whose thread has stopped ticking would answer nobody: it is offered to nobody.
+        // (It still counts as one of the rooms there may be: its thread is still there.)
+        let (at, after) = (now_us(), Self::stalled_after());
+        let stalled = |r: &Handle| r.gauge.stalled(at, after);
         let room = if code.is_empty() {
-            rooms.values().filter(|r| !r.private && taken(r) < G::SEATS).max_by_key(|r| taken(r))
+            rooms
+                .values()
+                .filter(|r| !r.private && taken(r) < G::SEATS && !stalled(r))
+                .max_by_key(|r| taken(r))
         } else {
             let r = rooms.get(code);
+            if r.is_some_and(stalled) {
+                return Err(Full::Stalled);
+            }
             if r.is_some_and(|r| taken(r) >= G::SEATS) {
                 return Err(Full::Room);
             }
@@ -299,8 +426,11 @@ impl<G: Game> Rooms<G> {
             None => {
                 if let Some(by) = by {
                     let held = rooms.values().filter(|r| r.by == Some(by)).count();
-                    if held >= share || openers.get(&by).is_some_and(|o| o.opens < 1.0) {
+                    if held >= share {
                         return Err(Full::Share);
+                    }
+                    if openers.get(&by).is_some_and(|o| o.opens < 1.0) {
+                        return Err(Full::Pace);
                     }
                 }
                 // Every die of the match follows from its seed, and its name is told to anyone:
@@ -312,6 +442,7 @@ impl<G: Game> Rooms<G> {
                 let Some((seed, name)) = seed(random).and_then(|s| Some((s, name(s)?))) else {
                     // Never the clock instead: better no room than one whose dice can be worked out.
                     tracing::error!("the operating system gave no randomness: no room was opened");
+                    up(&self.counts.server.no_randomness);
                     return Err(Full::Server);
                 };
                 let r = self.start(name, !code.is_empty(), by, seed);
@@ -326,22 +457,27 @@ impl<G: Game> Rooms<G> {
     }
 
     fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
-        let (handle, mail) = Handle::lanes(code, private, by);
+        let (handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
         let (g, bots) = (handle.gauge.clone(), self.bots);
+        up(&self.counts.server.rooms_opened);
         let run = move || {
-            // Whatever ends it, a room that is over is seen to be: a panic in a game closes that
-            // room and no other.
+            // Whatever ends it, a room that is over is seen to be, and counted by how it ended: a
+            // panic in a game closes that room and no other.
             struct Over(Arc<Gauge>);
             impl Drop for Over {
                 fn drop(&mut self) {
+                    if thread::panicking() {
+                        up(&self.0.all.server.rooms_failed);
+                    }
                     self.0.over.store(true, Ordering::Release);
                 }
             }
             let _over = Over(g.clone());
-            run(Table::<G, Connection>::new(Room::new(seed, bots)), &mail, &g);
+            run(Table::<G, Connection>::new(Room::new(seed, bots)), &mail, &g, EMPTY);
         };
         if let Err(e) = thread::Builder::new().name(format!("room {}", handle.code)).spawn(run) {
             tracing::error!("no thread for a room: {e}");
+            up(&self.counts.server.rooms_failed);
             handle.gauge.over.store(true, Ordering::Release);
         }
         handle
@@ -350,6 +486,31 @@ impl<G: Game> Rooms<G> {
     pub fn list(&self) -> Vec<Handle> {
         let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         open.rooms.values().filter(|r| !r.gauge.over.load(Ordering::Acquire)).cloned().collect()
+    }
+
+    /// How long without a tick is a stall, in µs: [`STALLED`], or four ticks of a game slower
+    /// than that.
+    fn stalled_after() -> u64 {
+        let ticks = Duration::from_secs_f64(4.0 / f64::from(G::TICK_HZ.max(1)));
+        STALLED.max(ticks).as_micros() as u64
+    }
+
+    /// Looks at every room's last tick, and returns how many are stalled now. One found so for
+    /// the first time is counted and said in the log. The server looks every second; nothing is
+    /// done to the room or to anyone in it.
+    pub fn watch(&self) -> usize {
+        let (at, after) = (now_us(), Self::stalled_after());
+        let mut n = 0;
+        for r in self.list() {
+            let known = r.gauge.is_stalled();
+            if r.gauge.stalled(at, after) {
+                n += 1;
+                if !known {
+                    tracing::warn!(room = %r.code, "a room's thread has stopped ticking: nobody is put in it");
+                }
+            }
+        }
+        n
     }
 
     /// The most people there may be.
@@ -404,6 +565,8 @@ struct Table<G: Game, L: Line> {
     sittings: Vec<u32>,
     /// Seats whose lines were found gone while sending to them.
     gone: Vec<bool>,
+    /// What the room had counted when its counts were last brought up to date outside it.
+    told: Stats,
     began: Instant,
 }
 
@@ -414,6 +577,7 @@ impl<G: Game, L: Line> Table<G, L> {
             lines: (0..G::SEATS).map(|_| None).collect(),
             sittings: vec![0; G::SEATS],
             gone: vec![false; G::SEATS],
+            told: Stats::default(),
             began: Instant::now(),
         }
     }
@@ -438,15 +602,16 @@ impl<G: Game, L: Line> Table<G, L> {
                         self.lines[seat] = Some(line);
                         Seating { seat, sitting: self.sittings[seat] }
                     });
+                    gauge.add(if who.is_some() { |c| &c.seated } else { |c| &c.found_full }, 1);
                     // Counted before they are told, so the seat kept for them is never neither.
                     gauge.people.store(self.room.people(), Ordering::Release);
                     if answer.send(who).is_err()
                         && let Some(who) = who
                     {
-                        self.leave(who); // they left while they waited
+                        self.leave(who, gauge); // they left while they waited
                     }
                 }
-                Ok(Door::Leave(who)) => self.leave(who),
+                Ok(Door::Leave(who)) => self.leave(who, gauge),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return false,
             }
@@ -455,6 +620,9 @@ impl<G: Game, L: Line> Table<G, L> {
             // (A packet that isn't one is counted by the room, and is nothing worse.)
             if self.sits(from) {
                 let _ = self.room.receive(from.seat, &datagram, self.us(at));
+                gauge.add(|c| &c.datagrams_in, 1);
+            } else {
+                gauge.add(|c| &c.after_leaving, 1);
             }
         }
         gauge.people.store(self.room.people(), Ordering::Release);
@@ -463,10 +631,11 @@ impl<G: Game, L: Line> Table<G, L> {
 
     /// `who` leaves, if they are still the one in their seat: a leave that comes after the seat
     /// was freed and taken again is about someone who has already gone.
-    fn leave(&mut self, who: Seating) {
-        if self.sits(who) {
+    fn leave(&mut self, who: Seating, gauge: &Gauge) {
+        if self.sits(who) && self.lines[who.seat].is_some() {
             self.room.leave(who.seat);
             self.lines[who.seat] = None;
+            gauge.add(|c| &c.left, 1);
         }
     }
 
@@ -476,10 +645,13 @@ impl<G: Game, L: Line> Table<G, L> {
         let now = self.us(Instant::now());
         let Self { room, lines, gone, .. } = self;
         room.send(now, &mut |seat, b| {
-            if let Some(line) = &lines[seat]
-                && !line.send(b)
-            {
-                gone[seat] = true;
+            let Some(line) = &lines[seat] else { return };
+            match line.send(b) {
+                Sent::Went => {}
+                Sent::Crowded => gauge.add(|c| &c.send_crowded, 1),
+                Sent::TooLarge => gauge.add(|c| &c.send_too_large, 1),
+                Sent::Refused => gauge.add(|c| &c.send_refused, 1),
+                Sent::Gone => gone[seat] = true,
             }
         });
         // A line that has gone is a player who has: the seat is free whether or not word of their
@@ -488,36 +660,64 @@ impl<G: Game, L: Line> Table<G, L> {
             if std::mem::take(&mut gone[seat]) {
                 room.leave(seat);
                 lines[seat] = None;
+                gauge.add(|c| &c.seats_swept, 1);
             }
         }
         gauge.people.store(room.people(), Ordering::Release);
-        gauge.ticks.fetch_add(1, Ordering::Relaxed);
-        gauge.bytes_out.store(room.stats().bytes, Ordering::Relaxed);
+        gauge.add(|c| &c.ticks, 1);
+        // The room's own counts are brought up to date outside it once a tick, here.
+        tell(room.stats(), &self.told, gauge);
+        self.told = *room.stats();
     }
 }
 
-/// A room's thread: what came in, a step, what goes out, and sleep until the next.
-fn run<G: Game, L: Line>(mut table: Table<G, L>, mail: &Mail<L>, gauge: &Gauge) {
+/// Adds to the counts outside what a room has counted since it last `told`: each to its own.
+fn tell(now: &Stats, told: &Stats, gauge: &Gauge) {
+    let each: [(u64, Pick); 12] = [
+        (now.datagrams - told.datagrams, |c| &c.datagrams_out),
+        (now.bytes - told.bytes, |c| &c.bytes_out),
+        (now.malformed - told.malformed, |c| &c.malformed),
+        (now.inputs_late - told.inputs_late, |c| &c.inputs_late),
+        (now.inputs_ahead - told.inputs_ahead, |c| &c.inputs_ahead),
+        (now.acts_out_of_window - told.acts_out_of_window, |c| &c.acts_out_of_window),
+        (now.acts_deferred - told.acts_deferred, |c| &c.acts_deferred),
+        (now.events_dropped - told.events_dropped, |c| &c.events_dropped),
+        (now.event_gaps - told.event_gaps, |c| &c.event_gaps),
+        (now.retold_dropped - told.retold_dropped, |c| &c.retold_dropped),
+        (now.events_held - told.events_held, |c| &c.events_held),
+        (now.records_held - told.records_held, |c| &c.records_held),
+    ];
+    each.into_iter().for_each(|(n, which)| gauge.add(which, n));
+}
+
+/// A room's thread: what came in, a step, what goes out, and sleep until the next. It ends, and
+/// is counted by which, when nobody has been in it for `empty` or the server that kept it has gone.
+fn run<G: Game, L: Line>(mut table: Table<G, L>, mail: &Mail<L>, gauge: &Gauge, empty: Duration) {
     let period = Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ));
     let mut empty_since = Instant::now();
     let mut next = Instant::now() + period;
+    let mut window = Instant::now();
     loop {
         if !table.hear(mail, gauge) {
-            return; // the server that kept it has gone
+            return up(&gauge.all.server.rooms_closed_server_gone);
         }
         if table.room.people() > 0 {
             empty_since = Instant::now();
-        } else if empty_since.elapsed() > EMPTY && gauge.coming.load(Ordering::Acquire) == 0 {
-            return;
+        } else if empty_since.elapsed() > empty && gauge.coming.load(Ordering::Acquire) == 0 {
+            return up(&gauge.all.server.rooms_closed_empty);
         }
 
         let start = Instant::now();
         table.step(gauge);
-        gauge.longest_us.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-
         let now = Instant::now();
+        let turn = now.saturating_duration_since(window) >= WORST_OVER;
+        if turn {
+            window = now;
+        }
+        gauge.ticked(now - start, period, turn);
+
         if now > next {
-            gauge.late.fetch_add(1, Ordering::Relaxed);
+            gauge.add(|c| &c.late, 1);
             // Badly behind (a sleeping laptop): carry on from now.
             if now > next + period * 5 {
                 next = now;
@@ -564,14 +764,19 @@ mod tests {
     struct Wire {
         sent: Arc<AtomicUsize>,
         cut: Arc<AtomicBool>,
+        /// What it says became of each datagram, while it is not cut.
+        says: Arc<Mutex<Sent>>,
     }
 
     impl Line for Wire {
         type Datagram = Vec<u8>;
 
-        fn send(&self, _: &[u8]) -> bool {
+        fn send(&self, _: &[u8]) -> Sent {
             self.sent.fetch_add(1, Ordering::Relaxed);
-            !self.cut.load(Ordering::Relaxed)
+            if self.cut.load(Ordering::Relaxed) {
+                return Sent::Gone;
+            }
+            *self.says.lock().unwrap()
         }
     }
 
@@ -584,7 +789,7 @@ mod tests {
 
     impl Desk {
         fn new() -> Self {
-            let (room, mail) = Handle::lanes("desk".into(), true, None);
+            let (room, mail) = Handle::lanes("desk".into(), true, None, Arc::default());
             Self { room, mail, table: Table::new(Room::new(7, false)) }
         }
 
@@ -616,6 +821,10 @@ mod tests {
         }
         desk.room.leave(who);
         desk.hear();
+        // Every one of them is accounted for: taken up, or counted as dropped for want of room.
+        let c = &desk.room.gauge.counts;
+        assert_eq!((count(&c.datagrams_in), count(&c.inbox_full)), (INBOX as u64, 500));
+        assert_eq!(count(&desk.room.gauge.all.rooms.inbox_full), 500, "and in the server's sum");
         assert_eq!(desk.people(), 1, "the one who left is not in their seat");
         assert!(desk.table.lines[who.seat].is_none());
         // And the seat is there for the next to come.
@@ -642,6 +851,7 @@ mod tests {
         assert_eq!(desk.people(), 1, "a leave from before unseated who sits there now");
         assert!(desk.table.lines[second.seat].is_some());
         assert_eq!(desk.table.room.stats().malformed, 0, "a datagram from before was taken as theirs");
+        assert_eq!(count(&desk.room.gauge.counts.after_leaving), 1, "and it was counted as what it was");
         // Their own words are still theirs.
         desk.room.hear(second, vec![0xFF; 3], Instant::now());
         desk.hear();
@@ -673,6 +883,191 @@ mod tests {
         desk.table.step(&desk.room.gauge);
         assert_eq!(gone.sent.load(Ordering::Relaxed), sent);
         assert_eq!(desk.people(), 1);
+        // One seat swept, once, and nobody counted as having left: the quiet one cost nothing.
+        let c = desk.room.gauge.clone();
+        let c = &c.counts;
+        assert_eq!((count(&c.seats_swept), count(&c.left), count(&c.seated)), (1, 0, 2));
+        // Word of their leaving, come late, is not a second going.
+        desk.room.leave(a);
+        desk.hear();
+        assert_eq!((count(&c.seats_swept), count(&c.left)), (1, 0));
+    }
+
+    fn count(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn who_comes_and_goes_is_counted_and_adds_up_to_who_is_there() {
+        let mut desk = Desk::new();
+        let mut sat: Vec<Seating> = (0..Toy::SEATS).map(|_| desk.sit(&Wire::default()).unwrap()).collect();
+        // One more than there are seats: told no, and counted so.
+        assert_eq!(desk.sit(&Wire::default()), None);
+        for who in sat.drain(..5) {
+            desk.room.leave(who);
+        }
+        desk.hear();
+        let c = &desk.room.gauge.counts;
+        assert_eq!((count(&c.seated), count(&c.found_full), count(&c.left)), (Toy::SEATS as u64, 1, 5));
+        assert_eq!(desk.people() as u64, count(&c.seated) - count(&c.left) - count(&c.seats_swept));
+    }
+
+    #[test]
+    fn a_datagram_a_line_does_not_carry_is_counted_by_why_and_costs_nobody_their_seat() {
+        let mut desk = Desk::new();
+        let line = Wire::default();
+        desk.sit(&line).unwrap();
+        let c = desk.room.gauge.clone();
+        let read = |c: &Gauge| {
+            let c = &c.counts;
+            (count(&c.send_crowded), count(&c.send_too_large), count(&c.send_refused))
+        };
+        // A line that takes everything: ten ticks, and nothing to count.
+        (0..10).for_each(|_| desk.table.step(&c));
+        assert_eq!(read(&c), (0, 0, 0));
+        assert_eq!(count(&c.counts.datagrams_out), line.sent.load(Ordering::Relaxed) as u64);
+        assert!(count(&c.counts.bytes_out) > 0 && count(&c.counts.ticks) == 10);
+        // Then one slower than the match, one whose path is too narrow, one that takes none.
+        let wants: [(Sent, (u64, u64, u64)); 3] =
+            [(Sent::Crowded, (3, 0, 0)), (Sent::TooLarge, (3, 2, 0)), (Sent::Refused, (3, 2, 4))];
+        for (says, want) in wants {
+            *line.says.lock().unwrap() = says;
+            // (A tick of this room is one datagram: as many ticks as it takes, and no more.)
+            for _ in 0..4 {
+                if read(&c) != want {
+                    desk.table.step(&c);
+                }
+            }
+            assert_eq!(read(&c), want, "{says:?}");
+        }
+        // However long it goes on, the player is still in their seat: a datagram lost is not a
+        // line gone.
+        (0..300).for_each(|_| desk.table.step(&c));
+        assert_eq!((desk.people(), count(&c.counts.seats_swept)), (1, 0));
+    }
+
+    #[test]
+    fn each_of_a_rooms_own_counts_goes_to_its_own_count_outside() {
+        // Every count a room keeps, each a different number.
+        let now = Stats {
+            datagrams: 1,
+            bytes: 2,
+            records: 0,
+            malformed: 3,
+            inputs_late: 4,
+            inputs_ahead: 5,
+            acts_out_of_window: 6,
+            acts_deferred: 7,
+            events_dropped: 8,
+            event_gaps: 9,
+            retold_dropped: 10,
+            events_held: 11,
+            records_held: 12,
+        };
+        let gauge = Gauge::default();
+        tell(&now, &Stats::default(), &gauge);
+        // Told again with nothing new, nothing is added.
+        tell(&now, &now, &gauge);
+        for counts in [&gauge.counts, &gauge.all.rooms] {
+            let mut got = vec![];
+            counts.each(|name, n| got.push((name, n)));
+            got.retain(|(_, n)| *n > 0);
+            let want = [
+                ("malformed", 3),
+                ("inputs_late", 4),
+                ("inputs_ahead", 5),
+                ("acts_out_of_window", 6),
+                ("acts_deferred", 7),
+                ("events_dropped", 8),
+                ("event_gaps", 9),
+                ("retold_dropped", 10),
+                ("events_held", 11),
+                ("records_held", 12),
+                ("datagrams_out", 1),
+                ("bytes_out", 2),
+            ];
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn a_tick_is_timed_and_one_that_overran_is_counted_and_shows_for_a_window() {
+        let gauge = Gauge::default();
+        let (ms, period) = (Duration::from_millis, Duration::from_millis(33));
+        // Ticks that took a millisecond of their thirty-three: none overran.
+        (0..100).for_each(|_| gauge.ticked(ms(1), period, false));
+        assert_eq!((count(&gauge.counts.overran), gauge.worst_us()), (0, 1_000));
+        // One takes forty: it overran, and is the worst at once.
+        gauge.ticked(ms(40), period, false);
+        assert_eq!((count(&gauge.counts.overran), gauge.worst_us()), (1, 40_000));
+        // It is still shown when its window ends, and through the next...
+        gauge.ticked(ms(1), period, true);
+        (0..100).for_each(|_| gauge.ticked(ms(2), period, false));
+        assert_eq!(gauge.worst_us(), 40_000);
+        // ...and after that the worst is what the worst has been since: it does not mark the
+        // room for life, as the longest since it began does.
+        gauge.ticked(ms(2), period, true);
+        gauge.ticked(ms(1), period, false);
+        assert_eq!((gauge.worst_us(), gauge.longest_us.load(Ordering::Relaxed)), (2_000, 40_000));
+        assert_eq!(count(&gauge.counts.overran), 1);
+    }
+
+    #[test]
+    fn a_room_whose_thread_stops_ticking_is_found_stalled_once_and_found_again_when_it_ticks() {
+        let all = Arc::<Counts>::default();
+        let gauge = Gauge::new(all.clone());
+        let (t0, after) = (now_us(), STALLED.as_micros() as u64);
+        let read = || (count(&all.server.rooms_stalled), count(&all.server.rooms_recovered));
+        // Just under the time: not stalled, however often it is looked at.
+        assert!(!gauge.stalled(t0 + after - 1_000, after) && !gauge.is_stalled());
+        assert_eq!(read(), (0, 0));
+        // Past it: stalled, and counted once however many look.
+        assert!((0..5).all(|_| gauge.stalled(t0 + after + 100_000, after)));
+        assert!(gauge.is_stalled());
+        assert_eq!(read(), (1, 0));
+        // Its thread finishes a tick after all: it is a room again.
+        gauge.ticked(Duration::from_secs(4), Duration::from_millis(33), false);
+        assert!(!gauge.is_stalled() && !gauge.stalled(now_us(), after));
+        assert_eq!(read(), (1, 1));
+        // A room that is over is not a room stalled.
+        gauge.over.store(true, Ordering::Release);
+        assert!(!gauge.stalled(now_us() + 10 * after, after));
+        assert_eq!(read(), (1, 1));
+    }
+
+    #[test]
+    fn a_room_ends_when_it_has_been_empty_or_its_server_has_gone_and_is_counted_by_which() {
+        let Desk { room, mail, table } = Desk::new();
+        let all = room.gauge.all.clone();
+        // Nobody in it for as long as an empty room is kept (a moment, here).
+        run(table, &mail, &room.gauge, Duration::from_millis(40));
+        let read = || (count(&all.server.rooms_closed_empty), count(&all.server.rooms_closed_server_gone));
+        assert_eq!(read(), (1, 0));
+        assert!(count(&room.gauge.counts.ticks) > 0);
+        // Its server gone: it ends at its next look, long before it would for being empty.
+        let Desk { room, mail, table } = Desk::new();
+        let gauge = Arc::new(Gauge::new(all.clone()));
+        drop(room);
+        run(table, &mail, &gauge, EMPTY);
+        assert_eq!(read(), (1, 1));
+    }
+
+    #[test]
+    fn rooms_opened_are_counted_and_one_whose_game_panics_is_counted_failed() {
+        let rooms = Rooms::<Toy>::new(4, false, Limits::default());
+        let kept = [rooms.find("a", ip(1)).unwrap(), rooms.find("b", ip(2)).unwrap()];
+        assert_eq!(count(&rooms.counts.server.rooms_opened), 2);
+        assert_eq!(rooms.watch(), 0, "a room that ticks is not stalled");
+        // The server goes: both end, counted as that and not as failures.
+        let all = rooms.counts.clone();
+        drop((kept, rooms));
+        for _ in 0..200 {
+            if count(&all.server.rooms_closed_server_gone) == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((count(&all.server.rooms_closed_server_gone), count(&all.server.rooms_failed)), (2, 0));
     }
 
     /// A real line over real sockets: the server's end of it, and the player's.
@@ -699,18 +1094,24 @@ mod tests {
     async fn a_real_line_says_it_has_gone_once_it_has_and_never_before() {
         let (ours, theirs) = real_line().await;
         // Up, it takes what it is sent, and the player gets it.
-        assert!(Line::send(&ours, b"a snapshot"));
+        assert_eq!(Line::send(&ours, b"a snapshot"), Sent::Went);
         assert_eq!(&*theirs.receive_datagram().await.unwrap(), b"a snapshot");
         // What can't go is lost, and the line is no less there for it: a datagram too big for
         // the path, and far more of them at once than may wait to go out.
-        assert!(Line::send(&ours, &[0; 60_000]), "too big a datagram was taken for a line gone");
+        assert_eq!(Line::send(&ours, &[0; 60_000]), Sent::TooLarge, "too big a datagram is said to be");
+        let mut crowded = 0;
         for _ in 0..2_000 {
-            assert!(Line::send(&ours, &[0; 1_000]), "a full buffer was taken for a line gone");
+            let sent = Line::send(&ours, &[0; 1_000]);
+            assert!(matches!(sent, Sent::Went | Sent::Crowded), "a full buffer was taken for {sent:?}");
+            crowded += usize::from(sent == Sent::Crowded);
         }
+        // Two megabytes at once into the few ticks that may wait: most pushed an older one out,
+        // and each that did said so.
+        assert!(crowded > 1_000, "{crowded} of 2,000 said they crowded another out");
         // The player goes, with no word to any room: from then on it says so.
         theirs.close(0u32.into(), b"gone");
         ours.closed().await;
-        assert!(!Line::send(&ours, b"a snapshot"), "a line that has gone says it is there");
+        assert_eq!(Line::send(&ours, b"a snapshot"), Sent::Gone, "a line that has gone says it is there");
     }
 
     /// A room's table with a real player in it: the seat is freed by the step that finds their
@@ -885,7 +1286,7 @@ mod tests {
         // One ends (as a room does, half a minute after its last player left). If rooms ever end
         // sooner than that, an address still opens only its share each half minute...
         first.room.gauge.over.store(true, Ordering::Release);
-        assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Share));
+        assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Pace));
         assert_eq!(rooms.list().len(), 1);
         // ...and by then it may.
         assert_eq!(find("three", EMPTY / 2 + Duration::from_secs(1)).unwrap(), "three");
@@ -972,6 +1373,7 @@ mod tests {
         assert_eq!(rooms.find("", from).err(), Some(Full::Server));
         assert_eq!(rooms.find("ours", from).err(), Some(Full::Server));
         assert!(rooms.list().is_empty());
+        assert_eq!(count(&rooms.counts.server.no_randomness), 2, "each time, it is counted");
         assert_eq!(draw(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), None, "cut short is none, not a shorter one");
     }
 

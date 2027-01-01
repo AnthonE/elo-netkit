@@ -117,7 +117,8 @@ Players meet by a code: `?online&room=our-room`.
 
 **On [Elo Pros](https://elopros.com)** you can list it free and keep all of
 what a copy sells for. `/status.json` is already what the store counts players
-from.
+from. It also counts everything the server drops, refuses or ends, by its
+cause, and how each room's ticks are going.
 
 ## What's in it
 
