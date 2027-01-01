@@ -85,7 +85,9 @@ somewhere for events to go (its `lost()` counts any there was no room for).
    button is down, and in `step` act on the tick it wasn't down before.
 6. **An entity keeps its number for life.** If a number is used again, or a
    thing moves somewhere at once, say so in `jumped`, or it slides across the
-   map.
+   map. For the player themselves it is `me_jumped`: without it they are
+   drawn somewhere at once only when it is further than their own input
+   has ever moved them in a second, and eased there from anything nearer.
 7. **The page decides nothing.** It draws what `match.frame()` returns.
 
 ## Making it another game

@@ -41,6 +41,10 @@ const QUIET: f64 = 0.25;
 const ACTS: usize = 32;
 /// How fast a wrong prediction is eased away (1/s).
 const SETTLE: f64 = 12.0;
+/// The most a correction may leave to ease away, in seconds of the player's own fastest going:
+/// past it they were not mispredicted but put somewhere, and are drawn there at once. (A game's
+/// [`Game::me_jumped`] says so sooner, knowing its own distances.)
+const CATCH_UP: f32 = 1.0;
 
 /// One entity, as the page has it.
 #[derive(Clone)]
@@ -172,6 +176,8 @@ pub struct Client<G: Game> {
     predicted: [(u32, G::Me); HISTORY],
     /// How far what is drawn is from what is predicted, easing away since a moment.
     error: ([f32; MAX_FIELDS], f64),
+    /// The most each field of the player has moved in one predicted tick.
+    pace: [f32; MAX_FIELDS],
 
     things: Vec<Thing<G::Entity>>,
     /// What happened, in order, with its tick: waiting for what is drawn to get to it.
@@ -214,6 +220,7 @@ impl<G: Game> Client<G> {
             told: None,
             predicted: [(0, G::Me::default()); HISTORY],
             error: ([0.0; MAX_FIELDS], 0.0),
+            pace: [0.0; MAX_FIELDS],
             things: vec![Thing::new(); G::MAX_ENTITIES],
             events: VecDeque::with_capacity(256),
             early: vec![None; EVENT_WINDOW],
@@ -385,6 +392,7 @@ impl<G: Game> Client<G> {
         self.me_kept.fill((0, [0; MAX_FIELDS]));
         self.told = None;
         self.error.0 = [0.0; MAX_FIELDS];
+        self.pace = [0.0; MAX_FIELDS];
         self.things.fill(Thing::new());
         self.events.clear();
         self.early.fill(None);
@@ -431,7 +439,16 @@ impl<G: Game> Client<G> {
                 Blend::Turn => record::short_way(is[k], was[k]),
             };
             self.correction += off.abs();
-            self.error.0[k] = left[k] + off;
+            // No more is left to ease away than the player could have covered themselves in a
+            // while: a correction past that is no misprediction (a respawn, a teleport, the
+            // way back after a long stall), and a game that never said so in `me_jumped` would
+            // have it drawn as a slide across the map. Nor do corrections pile up past it.
+            let most = CATCH_UP * G::TICK_HZ as f32 * self.pace[k];
+            self.error.0[k] = match blend {
+                Blend::Line if off.abs() > most => 0.0,
+                Blend::Line => (left[k] + off).clamp(-most, most),
+                _ => left[k] + off,
+            };
         }
         self.error.1 = now;
     }
@@ -520,8 +537,12 @@ impl<G: Game> Client<G> {
             self.inputs[t as usize % HISTORY] = (t, held);
             let (at, mut me) = self.predicted[(t - 1) as usize % HISTORY];
             if at == t - 1 && t <= far {
+                let was = floats(&me);
                 G::predict(&mut me, &held);
                 self.predicted[t as usize % HISTORY] = (t, me);
+                for ((pace, is), was) in self.pace.iter_mut().zip(floats(&me)).zip(was) {
+                    *pace = pace.max((is - was).abs());
+                }
             }
         }
         let gap = self.predicted[far as usize % HISTORY].0 != far;

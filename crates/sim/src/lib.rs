@@ -139,6 +139,10 @@ pub trait Game: Sized + 'static {
     fn jumped(_from: &Self::Entity, _to: &Self::Entity) -> bool {
         false
     }
+    /// The same for the player's own state, asked of where their page had them and where the
+    /// server's word puts them. Without it the kit still draws them there at once when a field
+    /// is further off than their own input has ever moved it in a second, and eases away
+    /// anything less: say here what is a jump in your game's own distances (Tag: 4 units).
     fn me_jumped(_from: &Self::Me, _to: &Self::Me) -> bool {
         false
     }
