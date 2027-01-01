@@ -28,6 +28,9 @@ const OTHER_RULES: &str =
 const OWN_SHARE: &str = "too many rooms were opened from your address: join one by its code, play with anyone, or try again in a minute";
 
 const NO_ANSWER: &str = "that room is not answering: try another, or again in a minute";
+/// Said to someone who asked for anyone's room when every one with a seat has stalled and no
+/// more may be opened: the server is not full, and is not said to be.
+const NONE_ANSWERING: &str = "no room here is answering: try again in a minute";
 
 /// Tells the room they've gone, however this ends.
 struct Seated {
@@ -191,6 +194,7 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
                 Full::Share => (&counts.join_address_share, OWN_SHARE),
                 Full::Pace => (&counts.join_address_pace, OWN_SHARE),
                 // Said at once, as waiting for its answer would say in the end.
+                Full::Stalled if code.is_empty() => (&counts.join_room_stalled, NONE_ANSWERING),
                 Full::Stalled => (&counts.join_room_stalled, NO_ANSWER),
             };
             up(count);

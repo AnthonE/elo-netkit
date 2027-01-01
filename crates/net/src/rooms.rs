@@ -319,7 +319,8 @@ pub enum Full {
     Share,
     /// Their address has opened its share of rooms for now.
     Pace,
-    /// The room they asked for is stalled ([`STALLED`]): it answers nobody.
+    /// The room they asked for is stalled ([`STALLED`]): it answers nobody. Or they asked for
+    /// anyone's, the only seats free are in stalled rooms, and no more rooms may be opened.
     Stalled,
 }
 
@@ -440,7 +441,17 @@ impl<G: Game> Rooms<G> {
         };
         let room = match room {
             Some(r) => r.clone(),
-            None if rooms.len() >= self.most => return Err(Full::Server),
+            // No more may be opened. If a room for anyone has a seat and is only stalled, that is
+            // why they are turned away: the server is not full, and a count that said so would
+            // send whoever runs it for more machines and not to the game that hung.
+            None if rooms.len() >= self.most => {
+                let hung = |r: &Handle| !r.private && taken(r) < G::SEATS && stalled(r);
+                return Err(if code.is_empty() && rooms.values().any(hung) {
+                    Full::Stalled
+                } else {
+                    Full::Server
+                });
+            }
             None => {
                 if let Some(by) = by {
                     let held = rooms.values().filter(|r| r.by == Some(by)).count();
@@ -1067,6 +1078,20 @@ mod tests {
     }
 
     #[test]
+    fn a_room_that_never_makes_its_game_is_found_stalled_in_the_end() {
+        let all = Arc::<Counts>::default();
+        let gauge = Gauge::new(all.clone());
+        let (t0, starting) = (now_us(), STARTING.as_micros() as u64);
+        assert!(gauge.stalled(t0 + starting + 100_000, STALLED.as_micros() as u64) && gauge.is_stalled());
+        assert_eq!(count(&all.server.rooms_stalled), 1);
+        // Made after all, it is a room again at its first tick.
+        gauge.made();
+        gauge.ticked(Duration::from_millis(1), Duration::from_millis(33), false);
+        assert!(!gauge.is_stalled());
+        assert_eq!(count(&all.server.rooms_recovered), 1);
+    }
+
+    #[test]
     fn a_room_ends_when_it_has_been_empty_or_its_server_has_gone_and_is_counted_by_which() {
         let Desk { room, mail, table } = Desk::new();
         let all = room.gauge.all.clone();
@@ -1081,20 +1106,6 @@ mod tests {
         drop(room);
         run(table, &mail, &gauge, EMPTY);
         assert_eq!(read(), (1, 1));
-    }
-
-    #[test]
-    fn a_room_that_never_makes_its_game_is_found_stalled_in_the_end() {
-        let all = Arc::<Counts>::default();
-        let gauge = Gauge::new(all.clone());
-        let (t0, starting) = (now_us(), STARTING.as_micros() as u64);
-        assert!(gauge.stalled(t0 + starting + 100_000, STALLED.as_micros() as u64) && gauge.is_stalled());
-        assert_eq!(count(&all.server.rooms_stalled), 1);
-        // Made after all, it is a room again at its first tick.
-        gauge.made();
-        gauge.ticked(Duration::from_millis(1), Duration::from_millis(33), false);
-        assert!(!gauge.is_stalled());
-        assert_eq!(count(&all.server.rooms_recovered), 1);
     }
 
     #[test]

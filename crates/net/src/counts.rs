@@ -129,13 +129,14 @@ counted! {
         hello_other_rules,
         /// Joins refused: the room asked for had no seat.
         join_room_full,
-        /// Joins refused: every room was open and none had a seat for them.
+        /// Joins refused: every room there may be was open, and none was theirs to sit in.
         join_server_full,
         /// Joins refused: their address has open all the rooms it may have by a code.
         join_address_share,
         /// Joins refused: their address has opened its share of rooms this while.
         join_address_pace,
-        /// Joins refused at once: the room asked for was stalled.
+        /// Joins refused at once: the room asked for was stalled, or (asking for anyone's) every
+        /// room with a seat was and no more may be opened.
         join_room_stalled,
         /// Joins refused: the room did not answer in time.
         join_no_answer,
