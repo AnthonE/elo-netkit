@@ -270,8 +270,9 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
 /// gave its pass back but which lives on (one still closing, for three probe timeouts; or one the
 /// library keeps past its handshake's deadline for a stream left half a header, which nothing
 /// here can close) still counts against [`Limits::quic_connections`], so nothing a peer does
-/// piles connections up unseen; and the admission is told the count, so one address can't make
-/// the pile ([`admit`]'s last rule).
+/// piles connections up unseen; and the admission is told the count, so one address is held to
+/// little more than what begins a pile, and then to one every few minutes ([`admit`]'s last
+/// rule).
 async fn take_players<G: Game>(
     door: Door,
     rooms: Arc<Rooms<G>>,

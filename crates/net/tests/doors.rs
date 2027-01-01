@@ -356,12 +356,75 @@ async fn an_address_leaving_handshakes_half_done_cant_fill_quic() -> anyhow::Res
         limits.quic_connections,
         server.connections(),
     );
-    // What it left is a server's worth and its own share at most, not the ceiling...
-    assert!(most <= (limits.connections + limits.per_address) as usize, "QUIC held {most} of its");
+    // What it left is a server's worth and three times its own share at most, not the ceiling...
+    assert!(most <= (limits.connections + 3 * limits.per_address) as usize, "QUIC held {most} of its");
     assert!(refused > 0, "and it was refused as what it is");
     // ...and whoever else comes is seated.
     let player = Bot::<Toy>::join("127.0.0.1", server.udp, server.cert.as_deref(), "").await;
     assert!(player.is_ok(), "shut out by one address's half handshakes: {:?}", player.err());
+    Ok(())
+}
+
+/// The first packet of a connection to a server, as some client would send it: taken off the
+/// wire on its way to nobody.
+async fn first_packet() -> anyhow::Result<Vec<u8>> {
+    let nobody = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let client = peer(HERE, quinn::TransportConfig::default())?;
+    let _dialling = client.connect(nobody.local_addr()?, "localhost")?;
+    let mut packet = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), nobody.recv(&mut packet)).await??;
+    packet.truncate(n);
+    Ok(packet)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_someone_only_wrote_on_packets_is_let_in_all_the_same() -> anyhow::Result<()> {
+    let limits = Limits {
+        connections: 4,
+        quic_connections: 4 * QUIC_HEADROOM,
+        per_address: 2,
+        loopback_excepted: false,
+        ..Limits::default()
+    };
+    let (server, at) = server(limits).await;
+    let stalled = || server.counts().get("refused_address_stalled").unwrap_or(0);
+    // One address makes the pile, and is refused for it.
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let stingy = peer([127, 0, 0, 2], transport)?;
+    let (mut kept, began) = (vec![], Instant::now());
+    while stalled() == 0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "no pile was made");
+        if let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_secs(1), stingy.connect(at, "localhost")?).await
+            && let Ok(mut tx) = conn.open_uni().await
+        {
+            tx.write_all(&[0x40]).await?;
+            kept.push((conn, tx));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Then an address's share of first packets that say they come from someone else, who
+    // answers none of them; and time enough for a handshake begun for them to run out.
+    let (was, retried) = (stalled(), server.counts().get("connections_retried").unwrap_or(0));
+    let forger = tokio::net::UdpSocket::bind("127.0.0.3:0").await?;
+    for _ in 0..limits.per_address {
+        forger.send_to(&first_packet().await?, at).await?;
+    }
+    tokio::time::sleep(HANDSHAKE + Duration::from_secs(1)).await;
+    drop(forger);
+    let retried = server.counts().get("connections_retried").unwrap_or(0) - retried;
+    // Whoever is really at that address comes in.
+    let there = peer([127, 0, 0, 3], quinn::TransportConfig::default())?;
+    let came = tokio::time::timeout(Duration::from_secs(3), there.connect(at, "localhost")?).await;
+    println!(
+        "{} packets naming an address, none answered: sent a Retry {retried}, then its own came {}; refused for them {}",
+        limits.per_address,
+        if matches!(came, Ok(Ok(_))) { "in" } else { "to nothing" },
+        stalled() - was,
+    );
+    assert!(matches!(came, Ok(Ok(_))), "refused for handshakes it never began: {came:?}");
+    assert_eq!(stalled(), was, "and counted as having left them");
     Ok(())
 }
 
