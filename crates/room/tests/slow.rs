@@ -208,6 +208,67 @@ fn a_far_line_an_uneven_one_and_a_slow_page_are_sent_every_tick() {
     }
 }
 
+/// The way up is not the way down: what the room sends waits nowhere for a way up that is slow,
+/// long or full, and the room has nothing to send less of. Each is a minute after ten seconds on
+/// a near line, and held to no tick held. (With the whole of an ack's lateness taken for a wait
+/// on the way down, these were sent one tick in four: 1,305 of 1,800 ticks held on the first.)
+#[test]
+fn a_way_up_that_grew_longer_or_is_full_is_sent_every_tick() {
+    println!("way up: ticks held of 1,800, datagrams a second, stood in for, age (ms) half and most");
+    type Does = fn(&mut rig::Page<Herd<20>>, f64);
+    let rows: [(&str, Does); 5] = [
+        ("700 ms longer", |p, _| p.up.shape = Shape::clean(730.0)),
+        ("700 ms longer, ±100, 2% lost", |p, _| p.up.shape = Shape::lossy(730.0, 100.0, 0.02)),
+        ("a second longer for 5 s of every 20", |p, t| {
+            p.up.shape = Shape::clean(if t % 20.0 < 5.0 { 1_030.0 } else { 30.0 });
+        }),
+        ("carries 8 kb/s, 8 KB waiting", |p, t| {
+            if t == 0.0 {
+                p.up.slow(1_000.0, 8_000);
+            }
+        }),
+        ("and down, 300 ms longer each", |p, _| {
+            (p.up.shape, p.down.shape) = (Shape::clean(330.0), Shape::clean(330.0));
+        }),
+    ];
+    for (name, does) in rows {
+        let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+        let p = rig.join(NEAR);
+        play(&mut rig, 10.0);
+        let (from, sent, stood) = (rig.now, rig.pages[p].down.offered, rig.pages[p].stood_in());
+        let mut had = Had::default();
+        while rig.now < from + 60.0 {
+            does(&mut rig.pages[p], ((rig.now - from) * 10.0).round() / 10.0);
+            had.age.extend(play(&mut rig, 0.1).remove(p).age);
+        }
+        let (page, held) = (&rig.pages[p], rig.room.stats().ticks_held);
+        println!(
+            "{name:<36} {held:4} {:5.1} {:4} {:5.0} {:5.0}",
+            (page.down.offered - sent) as f64 / 60.0,
+            page.stood_in() - stood,
+            had.age(0.5),
+            had.age(1.0)
+        );
+        assert_eq!(held, 0, "{name}");
+    }
+}
+
+/// Whoever takes a seat is measured on their own line: after a player 60 ms away, one a second
+/// away is sent every tick.
+#[test]
+fn a_seat_taken_after_a_near_player_by_a_far_one_is_sent_every_tick() {
+    let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+    let near = rig.join(NEAR);
+    play(&mut rig, 5.0);
+    let seat = rig.pages[near].seat;
+    rig.room.leave(seat);
+    rig.pages.clear();
+    let far = rig.join(Shape::clean(500.0));
+    assert_eq!(rig.pages[far].seat, seat);
+    play(&mut rig, 20.0);
+    assert_eq!(rig.room.stats().ticks_held, 0);
+}
+
 /// A line slow for a while is sent less for that while and no longer: once it carries everything
 /// again the player has the match as new as before within a second or so, and is sent every tick.
 #[test]
@@ -273,11 +334,14 @@ fn a_tick_held_back_costs_the_room_next_to_nothing() {
             for t in 1..=1_200u32 {
                 // Every input in time, every datagram confirmed: at once for the first hundred
                 // ticks, and from then on a second after it was sent.
+                // (The second is the way down's: the page says it at once.)
                 let now = u64::from(t) * 33_333;
-                let p = InputPacket::<(), ()> { ack, tick: t, n_inputs: 1, ..Default::default() };
+                let heard = now + if t > 100 { 1_000_000 } else { 0 };
+                let time_ms = (heard / 1000) as u16;
+                let p = InputPacket::<(), ()> { ack, time_ms, tick: t, n_inputs: 1, ..Default::default() };
                 let mut buf = [0; 64];
                 let n = p.encode(&mut buf).unwrap();
-                room.receive(seat, &buf[..n], now + if t > 100 { 1_000_000 } else { 0 }).unwrap();
+                room.receive(seat, &buf[..n], heard).unwrap();
                 room.step();
                 let (from, mut went) = (Instant::now(), false);
                 room.send(now, &mut |_, b| {

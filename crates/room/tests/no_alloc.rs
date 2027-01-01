@@ -41,10 +41,10 @@ fn a_step_and_its_datagrams_allocate_nothing() {
             let held = wander(n, *seat);
             let mut buf = [0; 1200];
             if c.update(now, held) {
-                let len = c.packet(now, &mut buf).unwrap();
-                // The last of them is heard a second late for ten seconds: as one whose line has
-                // more on it than it carries, who is sent one tick in four.
+                // The last of them says what they have a second late for ten seconds: as one
+                // whose line has more on it than it carries, who is sent one tick in four.
                 let late = if *seat == seats[5] && (300..600).contains(&n) { 1.0 } else { 0.0 };
+                let len = c.packet(now + late, &mut buf).unwrap();
                 let (r, heap) = count(|| room.receive(*seat, &buf[..len], ((now + late) * 1e6) as u64));
                 r.unwrap();
                 assert_eq!(heap, 0);

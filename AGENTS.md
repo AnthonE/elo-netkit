@@ -166,10 +166,12 @@ needs changing.
   round trip) and sends them one tick in four until it has gone: they see
   the match a moment ago, less smoothly, events come with the tick that is
   sent, and nobody else is sent less. `ticks_held` in `/status.json` counts
-  those ticks. A line that is far, fades or goes for a while, and a tab out
-  of view, are not that, and are sent every tick. A line that carries less
-  than a third of the match is still seconds behind: send less (fewer
-  entities in `view`, fewer bits in `Entity`).
+  those ticks. A line that is far, fades or goes for a while, a slow way up
+  and a tab out of view are not that, and are sent every tick. A way down
+  that grew half a second longer at once reads the same, and is sent less
+  for as long as it is so. A line that carries less than about half of the
+  match (more at 60 ticks a second) is still seconds behind: send less
+  (fewer entities in `view`, fewer bits in `Entity`).
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0

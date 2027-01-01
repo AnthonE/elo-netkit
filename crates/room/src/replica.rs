@@ -16,7 +16,8 @@
 //!
 //! A line that carries less than it is sent keeps the rest waiting somewhere along it, and the
 //! player sees the match as late as that wait is long. Only the acks show it: each confirms a
-//! datagram sent longer ago than the line's own round trip. Such a player is
+//! datagram sent longer ago than the line's own round trip, by more than its packet was longer
+//! on its way up. Such a player is
 //! [`behind`](Replica::behind), and the room sends them fewer ticks until the wait has gone.
 //! (No rate is worked out and nothing is paced: a line's bytes a second are not the room's to
 //! guess.)
@@ -132,6 +133,9 @@ pub struct Replica<G: Game> {
     /// The least time from a datagram's sending to word that it arrived (µs): the line's round
     /// trip, with nothing waiting on it.
     trip: u64,
+    /// The least the room's clock has been ahead of the page's when a packet of theirs came
+    /// (ms, wrapping): how far one is over it is how much longer its way up was.
+    up: Option<u16>,
     /// The last confirmed took that much longer than it; and the player is behind.
     late: bool,
     behind: bool,
@@ -176,6 +180,7 @@ impl<G: Game> Replica<G> {
             held: vec![0; SENT * Self::HELD],
             acked: 0,
             trip: u64::MAX,
+            up: None,
             late: false,
             behind: false,
             told: vec![Told::default(); G::MAX_ENTITIES],
@@ -198,7 +203,7 @@ impl<G: Game> Replica<G> {
     pub fn reset(&mut self) {
         self.stream = ack::next_stream(self.stream);
         (self.seq, self.acked, self.me_base) = (0, 0, 0);
-        (self.trip, self.late, self.behind) = (u64::MAX, false, false);
+        (self.trip, self.up, self.late, self.behind) = (u64::MAX, None, false, false);
         self.sent.fill(Sent::default());
         self.told.fill(Told::default());
         self.open.fill(0);
@@ -308,17 +313,26 @@ impl<G: Game> Replica<G> {
     /// confirmed later than the line alone would make it. Only an ack says so, and only the
     /// next unsays it: a line or a page that says nothing for a while (a tunnel, a fade, a tab
     /// the browser froze) is not behind for that, since silence is no queue, and is sent all
-    /// it was. (A way down that grew half a second longer at once reads the same as a queue
-    /// from here, and is sent less while it is so.)
+    /// it was; nor is one whose way up is slow, long or full, where nothing of the room's waits.
+    /// (A way down that grew half a second longer at once reads the same as a queue from here,
+    /// and is sent less for as long as it is so.)
     pub fn behind(&self) -> bool {
         self.behind
     }
 
-    /// What the player says they have, heard at `now_us`.
-    pub fn on_ack(&mut self, (stream, seq, bits): (u8, u16, u32), now_us: u64) {
+    /// What the player says they have, in a packet their page stamped `time_ms` by its own
+    /// clock and the room heard at `now_us`.
+    pub fn on_ack(&mut self, (stream, seq, bits): (u8, u16, u32), time_ms: u16, now_us: u64) {
         if stream != self.stream || self.seq == 0 {
             return;
         }
+        // How much longer this packet was on its way up than the quickest: that much of its
+        // ack's lateness is the way up's, where nothing the room sends waits. (A page whose
+        // clock loses time reads as a way up growing longer, and is only held back the later.)
+        let ahead = ((now_us / 1000) as u16).wrapping_sub(time_ms);
+        let least = self.up.map_or(ahead, |l| if (ahead.wrapping_sub(l) as i16) < 0 { ahead } else { l });
+        self.up = Some(least);
+        let up_us = u64::from(ahead.wrapping_sub(least)) * 1000;
         let newest = ack::expand(seq, self.seq - 1);
         if newest >= self.seq || newest < self.acked {
             return;
@@ -328,7 +342,7 @@ impl<G: Game> Replica<G> {
         // tick: both are in the quickest too.)
         let sent = self.sent[newest as usize % SENT];
         if sent.waiting && sent.seq == newest {
-            let took = now_us.saturating_sub(sent.at);
+            let took = now_us.saturating_sub(sent.at).saturating_sub(up_us);
             self.trip = self.trip.min(took);
             // One so late may be the word of an old one, said into a gap on the way up and
             // again after it: two running is a wait.

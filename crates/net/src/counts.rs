@@ -75,7 +75,8 @@ counted! {
         records_held,
         /// Ticks a player was sent nothing of because their line held more than it had carried:
         /// they are sent one in four until it has. A line slower than the match, for as long
-        /// as it is: pressure, and nobody's fault.
+        /// as it is, or one whose way down grew half a second longer at once: pressure, and
+        /// nobody's fault.
         ticks_held,
         /// Datagrams the room made for its players, and their bytes.
         datagrams_out,

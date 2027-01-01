@@ -79,7 +79,9 @@ pub struct Stats {
     /// Ticks a player was sent nothing of because their line already held more than it had
     /// carried ([`Replica::behind`]): they are sent one tick in four until it has, and see the
     /// match a moment ago where they would see it seconds ago. Nothing is lost by it (events
-    /// wait for the tick that is sent), and it is the line's doing and no fault of theirs.
+    /// wait for the tick that is sent), and it is the line's doing and no fault of theirs. (A
+    /// way down that grew half a second longer at once counts here too: sending less mends a
+    /// line that is slow, not one that is long.)
     pub ticks_held: u64,
 }
 
@@ -318,7 +320,7 @@ impl<G: Game> Room<G> {
             return Ok(());
         }
         let p = InputPacket::<G::Input, G::Act>::decode(bytes).inspect_err(|_| self.stats.malformed += 1)?;
-        s.replica.on_ack(p.ack, now_us);
+        s.replica.on_ack(p.ack, p.time_ms, now_us);
         let took = s.inputs.take(&p, now_us, self.tick + 1);
         self.stats.inputs_late += u64::from(took.late);
         self.stats.inputs_ahead += u64::from(took.ahead);
