@@ -80,7 +80,10 @@ impl<G: Game> Bot<G> {
             let Some(n) = rx.read(&mut buf).await? else { break };
             said.extend_from_slice(&buf[..n]);
         }
-        let answer: Value = serde_json::from_slice(&said)?;
+        // The answer is the first line. More may have come with it (a server that is stopping
+        // says so straight after): that is kept for `play` to hear.
+        let end = said.iter().position(|b| *b == b'\n').unwrap_or(said.len());
+        let answer: Value = serde_json::from_slice(&said[..end])?;
         if let Some(why) = answer["error"].as_str() {
             anyhow::bail!("{why}");
         }
@@ -96,7 +99,7 @@ impl<G: Game> Bot<G> {
             bye: None,
             line,
             said: (tx, rx),
-            heard: said.split_off(said.iter().position(|b| *b == b'\n').map_or(said.len(), |at| at + 1)),
+            heard: said.split_off((end + 1).min(said.len())),
             began: Instant::now(),
         })
     }

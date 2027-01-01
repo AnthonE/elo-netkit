@@ -120,10 +120,12 @@ async fn after_the_hold_the_seat_is_free_and_whoever_says_they_leave_is_not_kept
     assert_eq!((n("left"), n("seats_kept")), (1, 1));
 }
 
-/// Someone back for their seat whose line goes again before they hear they have it: the seat is
-/// kept again, for the token they still hold. It is not given up as a newcomer's would be.
+/// Someone back for their seat on a line that cannot be told it has it (nothing written to it
+/// is taken, though it answers pings): the answer is given up on, as any is, but the seat is kept
+/// again for the token they still hold. It is not given up as a newcomer's would be, who never
+/// heard they had one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_seat_taken_back_by_someone_who_goes_before_the_answer_is_still_theirs() {
+async fn a_seat_taken_back_on_a_line_that_takes_no_answer_is_kept_again_and_not_given_up() {
     use wtransport::tls::Sha256Digest;
     let s = server(Some(HOLD)).await;
     let n = |name: &str| s.counts().get(name).expect(name);
@@ -132,31 +134,68 @@ async fn a_seat_taken_back_by_someone_who_goes_before_the_answer_is_still_theirs
     play(&mut player, 200).await;
     player.cut().await;
     assert!(until(Duration::from_secs(1), || n("seats_kept") == 1).await);
-    // Ten times they dial, say who they are, and are gone at once (a line that will not stay up).
+    // They dial and say who they are, on a line whose stream takes sixteen bytes unread: less
+    // than the answer. The room gives the seat back to them; they are never told.
     let cert = s.cert.clone().unwrap();
     let hash: Vec<u8> = (0..32).map(|k| u8::from_str_radix(&cert[2 * k..2 * k + 2], 16).unwrap()).collect();
+    let mut config = wtransport::ClientConfig::builder()
+        .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
+        .with_server_certificate_hashes([Sha256Digest::new(hash.try_into().unwrap())])
+        .build();
+    let mut transport = wtransport::quinn::TransportConfig::default();
+    transport.stream_receive_window(16u32.into());
+    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    config.quic_config_mut().transport_config(std::sync::Arc::new(transport));
+    let url = format!("https://127.0.0.1:{}/play", s.udp);
+    let line = wtransport::Endpoint::client(config).unwrap().connect(url).await.unwrap();
+    let (mut tx, rx) = line.open_bi().await.unwrap().await.unwrap();
     let rules = netkit_room::rules::<Toy>();
-    for _ in 0..10 {
-        let config = wtransport::ClientConfig::builder()
-            .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
-            .with_server_certificate_hashes([Sha256Digest::new(hash.clone().try_into().unwrap())])
-            .build();
-        let url = format!("https://127.0.0.1:{}/play", s.udp);
-        let line = wtransport::Endpoint::client(config).unwrap().connect(url).await.unwrap();
-        let (mut tx, _rx) = line.open_bi().await.unwrap().await.unwrap();
-        let hello = format!(
-            "{{\"rules\":\"{rules:016x}\",\"room\":\"{room}\",\"seat\":{seat},\"token\":\"{token}\"}}\n"
-        );
-        tx.write_all(hello.as_bytes()).await.unwrap();
-        line.close(0u32.into(), b"");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // Whatever became of each of those, the seat is theirs yet, and nobody left the game.
+    let hello =
+        format!("{{\"rules\":\"{rules:016x}\",\"room\":\"{room}\",\"seat\":{seat},\"token\":\"{token}\"}}\n");
+    tx.write_all(hello.as_bytes()).await.unwrap();
+    assert!(until(Duration::from_secs(2), || n("seats_taken_back") == 1).await, "the seat was not given");
+    // The server gives up on the answer, and closes that line. The seat is not given up with
+    // it: it is kept again, from then, and nobody left the game.
+    let closed = tokio::time::timeout(Duration::from_secs(8), line.closed()).await;
+    assert!(closed.is_ok(), "a line that never took its answer was kept");
+    drop((tx, rx));
+    assert!(until(Duration::from_secs(1), || n("seats_kept") == 2).await, "the seat was not kept again");
     assert_eq!((s.players(), n("left"), n("seats_swept"), n("seats_given_up")), (1, 0, 0, 0));
+    assert_eq!(n("join_answer_unsent"), 1);
+    // And it is theirs: on a line that works, inside the new hold, they have it.
     let mut again = back(&s, &room, seat, &token).await.expect("their seat was given up under them");
     play(&mut again, 300).await;
-    assert_eq!((again.seat, s.players()), (seat, 1));
+    assert_eq!((again.seat, s.players(), n("seats_taken_back")), (seat, 1, 2));
+}
+
+/// Someone whose line went comes back for their seat while the server only waits to stop: they
+/// are one of those it waits for. They have the seat, and are told of the stop straight after,
+/// in the same breath as the answer or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seat_is_taken_back_while_the_server_waits_to_stop_and_its_player_told_of_the_stop() {
+    let s = server(Some(Duration::from_secs(20))).await;
+    let n = |name: &str| s.counts().get(name).expect(name);
+    // A few, so that the answer and the word after it come together for one at least.
+    let mut gone = vec![];
+    for _ in 0..4 {
+        let mut player = join(&s, "").await;
+        gone.push((player.room.clone(), player.seat, player.token.clone().unwrap()));
+        play(&mut player, 200).await;
+        player.cut().await;
+    }
+    assert!(until(Duration::from_secs(1), || n("seats_kept") == 4).await);
+    s.drain(Duration::from_secs(10));
+    for (room, seat, token) in &gone {
+        let mut again = back(&s, room, *seat, token).await.expect("back during the grace was refused");
+        assert_eq!(again.seat, *seat);
+        play(&mut again, 300).await;
+        assert_eq!((again.stopping, &again.bye), (Some(10), &None));
+        assert!(again.client.me_now().is_some(), "nothing reached them");
+        again.leave().await;
+    }
+    assert_eq!((n("seats_taken_back"), n("join_seat_gone")), (4, 0));
+    // Nobody new is seated meanwhile, as ever.
+    assert!(Bot::<Toy>::join("127.0.0.1", s.udp, s.cert.as_deref(), "").await.is_err());
 }
 
 /// The twin: keeping seats puts nobody away. A player whose page says nothing for several holds
