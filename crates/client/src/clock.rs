@@ -67,9 +67,11 @@ const LATE_MOST: f64 = 0.05;
 const RTT_RISE: f64 = 0.1;
 /// How the unevenness of snapshots is smoothed (1/s).
 const UNEVEN: f64 = 1.5;
-/// The most everyone else is drawn behind the newest snapshot for its unevenness (ticks): a page
-/// keeps only so many records to draw between.
-const BEHIND_MOST: f64 = 24.0;
+/// The most everyone else is drawn behind the newest snapshot for its unevenness (s), whatever
+/// the tick rate: a slow page reads them in bursts, and drawing later draws no more of them. And
+/// in ticks, as a page keeps only so many records to draw between.
+const BEHIND_MOST: f64 = 0.25;
+const BEHIND_MOST_TICKS: f64 = 24.0;
 /// How far past the newest snapshot the view runs before it waits (s): there is nothing there to
 /// draw, and a view that stood still has less to come back from if the server's time went back.
 const HOLD: f64 = 0.2;
@@ -316,7 +318,7 @@ impl Clock {
         self.lead = self.lead.clamp(half + 0.5, half + (LEAD_MOST * hz).min(LEAD_MOST_TICKS));
         // The newest snapshot in hand is half a round trip old; stay two ticks behind that, so one
         // lost leaves two to draw between, and more when they come unevenly.
-        let margin = (1.5 + 2.0 * self.jitter).clamp(2.0, BEHIND_MOST);
+        let margin = (1.5 + 2.0 * self.jitter).clamp(2.0, (BEHIND_MOST * hz).clamp(2.0, BEHIND_MOST_TICKS));
         self.behind = half + margin;
 
         // Both go where they are put at the bounded pace, so neither ever goes back.

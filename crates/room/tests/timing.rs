@@ -525,3 +525,31 @@ fn what_a_slow_page_knows_of_is_drawn_at_any_rate() {
     println!("four frames a second at 240 ticks: things missing from {short} of {frames} frames");
     assert_eq!(short, 0, "of {frames} frames");
 }
+
+/// Nor are they drawn further behind in time for a page's pace: a page at four frames a second
+/// reads snapshots seven or eight at once, which is unevenness of its own making, and at 30
+/// ticks a second on a clean line of 40 ms everyone else is a third of a second behind the
+/// server, as events are. (Bounded in records alone, they were half a second behind, and no
+/// more of them drawn for it.)
+#[test]
+fn a_slow_page_draws_everyone_else_no_later_for_its_pace() {
+    let mut rig = Rig::new(Room::<Walkers<30>>::new(7, true), 1);
+    let me = rig.join(Shape::clean(40.0));
+    (rig.pages[me].stamp_read, rig.pages[me].every) = (true, 0.25);
+    rig.held = Box::new(|seat, newest| wander(newest, seat));
+    rig.ticks(10 * 30);
+    let (went, mut frames, mut short, mut behind) = (rig.now, 0, 0, 0.0);
+    while rig.now < went + 60.0 {
+        if rig.step() == Did::Frame(me) {
+            let c = &rig.pages[me].client;
+            frames += 1;
+            short += u32::from(c.things(rig.now).count() + 2 < c.newest_things().count());
+            behind += (rig.server_now() - c.clock().view_tick(rig.now)) / 30.0 * 1000.0;
+        }
+    }
+    let behind = behind / f64::from(frames);
+    println!(
+        "four frames a second at 30 ticks: others drawn {behind:.0} ms behind the server, things missing from {short} of {frames} frames"
+    );
+    assert!(behind <= 400.0 && short == 0, "{behind} ms, {short} of {frames} frames");
+}
