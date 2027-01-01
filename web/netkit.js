@@ -63,13 +63,37 @@ export async function local(kit, { seed = Date.now(), bots = true, ping = 0, los
   return match;
 }
 
+/** How long a server has to answer when it is dialled, in seconds. */
+const DIAL = 10;
+
+/** `what`, or an error saying `late` if it hasn't come by `until` (in `now()`'s seconds). */
+function by(until, what, late) {
+  let timer;
+  const over = new Promise((_, no) => {
+    timer = setTimeout(() => no(new Error(late)), Math.max(0, until - now()) * 1000);
+  });
+  return Promise.race([what, over]).finally(() => clearTimeout(timer));
+}
+
 /**
- * A match on a server. `url` is where `netkit.json` is served; `room` a code to play together
- * (without one, you're put with whoever is there).
+ * Dials a server and says hello: its transport and its answer (`seat`, `room`), or an error that
+ * says what went wrong. Nothing here waits on the server for longer than `timeout` seconds in
+ * all: a UDP port that is blocked, or a server that is up and stuck, answers nothing, and a
+ * browser left to itself waits on that for as long as it likes.
  */
-export async function connect(kit, url = "/", { room = "" } = {}) {
+export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
   if (!("WebTransport" in globalThis)) throw new Error("this browser can't play online (no WebTransport)");
-  const res = await fetch(new URL("netkit.json", new URL(url, location.href)), { cache: "no-store" });
+  const until = now() + timeout;
+  const asking = new AbortController();
+  const where = new URL("netkit.json", new URL(url, location.href));
+  const res = await by(
+    until,
+    fetch(where, { cache: "no-store", signal: asking.signal }),
+    `no answer from ${where.host} in ${timeout} seconds: is the server up?`,
+  ).catch((e) => {
+    asking.abort();
+    throw e;
+  });
   if (!res.ok) throw new Error(`no server there (${res.status})`);
   const at = await res.json();
   if (at.rules !== kit.rules) {
@@ -79,15 +103,42 @@ export async function connect(kit, url = "/", { room = "" } = {}) {
   const options = { requireUnreliable: true, congestionControl: "low-latency" };
   if (at.cert) options.serverCertificateHashes = [{ algorithm: "sha-256", value: unhex(at.cert) }];
   const wt = new WebTransport(`https://${host.includes(":") ? `[${host}]` : host}:${at.port}/play`, options);
-  await wt.ready;
-  const hello = await wt.createBidirectionalStream();
-  const w = hello.writable.getWriter();
-  await w.write(new TextEncoder().encode(JSON.stringify({ rules: kit.rules, room }) + "\n"));
-  const answer = JSON.parse(await firstLine(hello.readable));
-  if (answer.error) {
-    wt.close();
-    throw new Error(answer.error);
+  // However it ends, it is told through the match, or thrown from here.
+  wt.closed.catch(() => {});
+  try {
+    await by(
+      until,
+      wt.ready,
+      `no answer from the server on UDP port ${at.port} in ${timeout} seconds: the port may be blocked, on this network or at the server`,
+    );
+    const hello = await by(until, wt.createBidirectionalStream(), "the server didn't open a stream in time");
+    const w = hello.writable.getWriter();
+    // (Not waited on: a server that takes nothing is the deadline's to find, below.)
+    w.write(new TextEncoder().encode(JSON.stringify({ rules: kit.rules, room }) + "\n")).catch(() => {});
+    const answer = JSON.parse(
+      await by(
+        until,
+        firstLine(hello.readable),
+        `the server took the connection and gave no seat in ${timeout} seconds: try again in a moment`,
+      ),
+    );
+    if (answer.error) throw new Error(answer.error);
+    return { wt, answer };
+  } catch (e) {
+    try {
+      wt.close();
+    } catch {}
+    throw e;
   }
+}
+
+/**
+ * A match on a server. `url` is where `netkit.json` is served; `room` a code to play together
+ * (without one, you're put with whoever is there). It is connected within `timeout` seconds
+ * (ten, unless you say), or this throws an error that says why not.
+ */
+export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}) {
+  const { wt, answer } = await dial(kit, url, { room, timeout });
   const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
   const line = {
     // Never waits: a datagram there is no room for is one the next will cover.
