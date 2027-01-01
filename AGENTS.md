@@ -108,6 +108,13 @@ needs changing.
 - The player is pulled about: rule 2 or 3. `game.match.health().correction`
   should stay at 0.
 - To try it on a bad line in one tab: `?ping=150&loss=0.1`.
+- A player stands still on their own page though they push: the server has
+  said nothing of them for about three seconds (a line down one way, a long
+  tunnel), and the page moves them no further on its own guess.
+  `match.health()` has `silent` (ms since the server's last word on them) and
+  `stale` (true from then on): draw "reconnecting" from them if you like. Their
+  input goes up all the while, nobody is removed for it, and when word comes
+  they are where the server has them. A shorter outage is walked through.
 - A match online ended, or never began: the page is told why, in the
   server's words. `match.onend(why, code)` has a sentence for the player and
   a code for the page (`stopping`, `closed`, or `lost` for a line that went

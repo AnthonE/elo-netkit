@@ -1,6 +1,6 @@
-//! What a page is told of time, and what it does when the server's moves: the round trip it
-//! reads in a room that has only just been made, and input that goes on whatever the server's
-//! time does.
+//! What a page is told of time, and what it does when it is told nothing: the round trip it
+//! reads in a room that has only just been made, the player's own prediction when no word of
+//! them comes for a long while, and input that goes on whatever the server's time does.
 
 mod rig;
 
@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use netkit_client::Client;
 use netkit_room::Room;
 use netkit_room::toy::{Push, Toy, wander};
-use netkit_sim::Record;
+use netkit_sim::{Record, Who};
 use rig::{Did, Rig, Shape};
 
 /// A page whose clock has run `age` seconds joins a room that is made as it does (the room's own
@@ -60,6 +60,111 @@ fn a_new_room_times_no_round_trip_before_it_has_a_packet_to_time_by() {
         println!("a page {age} s old, 160 ms there and back: read {least:.0} to {most:.0} ms");
         assert!(read.len() > 200, "{age}: it is timed within the second");
         assert!(least > 155.0 && most < 170.0, "{age}: read {least} to {most} ms");
+    }
+}
+
+/// Where a page's player is drawn, frame by frame, while the way down is cut for `secs` from ten
+/// seconds in and the way up carries on: how far they were moved on their own page after the cut
+/// began and after it ended, the longest the page said they were stale for, the most it said it
+/// had heard nothing for (ms), and whether anyone was stood in for or unseated.
+struct Cut {
+    walked: f32,
+    stood_from: Option<f64>,
+    stale: f64,
+    silent: f32,
+    stood_in: usize,
+    seated: bool,
+    /// How far from where the server has them they are drawn, a second after word is back.
+    off: f32,
+}
+
+fn cut_down(secs: f64) -> Cut {
+    let mut rig = Rig::new(Room::<Toy>::new(7, true), 5);
+    let me = rig.join(Shape::clean(50.0));
+    // Always the same way: a walk that a wall does not stop inside the test.
+    rig.held = Box::new(|_, _| Push { x: 0.3, y: 0.1 }.crossed());
+    rig.ticks(300);
+    let (went, stood) = (rig.now, rig.pages[me].stood_in());
+    rig.pages[me].down.cut(went, secs);
+    let mut c =
+        Cut { walked: 0.0, stood_from: None, stale: 0.0, silent: 0.0, stood_in: 0, seated: true, off: 0.0 };
+    let (mut last, mut stale_since) = (None::<(f32, f32)>, None::<f64>);
+    while rig.now < went + secs + 1.0 {
+        if rig.step() != Did::Frame(me) {
+            continue;
+        }
+        let (now, p) = (rig.now, &rig.pages[me]);
+        let (is, h) = (p.client.me(now).unwrap(), p.client.health());
+        c.silent = c.silent.max(h.silent_ms);
+        if now < went + secs {
+            if let Some((x, y)) = last {
+                let step = (is.x - x).hypot(is.y - y);
+                c.walked += step;
+                if step == 0.0 {
+                    c.stood_from.get_or_insert(now - went);
+                } else {
+                    assert!(c.stood_from.is_none(), "{secs} s: moved on again with no word");
+                }
+            }
+            last = Some((is.x, is.y));
+        }
+        match (h.stale, stale_since) {
+            (true, None) => stale_since = Some(now),
+            (false, Some(since)) => (c.stale, stale_since) = (c.stale.max(now - since), None),
+            _ => {}
+        }
+        c.seated &= rig.room.who(p.seat) == Some(Who::Person);
+    }
+    assert!(stale_since.is_none(), "{secs} s: still stale a second after word came back");
+    let (p, at) = (&rig.pages[me], rig.room.game().at[rig.pages[me].seat]);
+    let is = p.client.me(rig.now).unwrap();
+    // (They are drawn where their input of a moment on has them: a few ticks' walk ahead.)
+    c.off = (is.x - at.x).hypot(is.y - at.y);
+    c.stood_in = p.stood_in() - stood;
+    c
+}
+
+/// With no word of them for longer than a line's outage is, a player is not walked on and on by
+/// their own page: it stops where the last word and three seconds of their input have them, and
+/// says it is stale. Their input goes up as ever, nobody is stood in for or unseated, and when
+/// word comes they are where the server has them.
+#[test]
+fn a_player_is_not_predicted_on_without_end_when_no_word_of_them_comes() {
+    for secs in [5.0, 8.0] {
+        let c = cut_down(secs);
+        println!(
+            "the way down cut {secs} s: walked {:.1} on their own page, stopped {:.2} s in, stale {:.2} s, silent {:.0} ms at most, {} ticks stood in, {:.2} from the server's place a second after",
+            c.walked,
+            c.stood_from.unwrap_or(f64::NAN),
+            c.stale,
+            c.silent,
+            c.stood_in,
+            c.off
+        );
+        // The toy walks 6 a second at full stick: this one 0.32 of that, for three seconds.
+        let stopped = c.stood_from.expect("they are stopped");
+        assert!((2.8..3.3).contains(&stopped), "{secs} s: stopped {stopped} s in");
+        assert!(c.walked < 6.0 * 0.32 * 3.3, "{secs} s: walked {}", c.walked);
+        assert!((c.stale - (secs - stopped)).abs() < 0.3, "{secs} s: stale for {} s", c.stale);
+        assert!(f64::from(c.silent) > secs * 1000.0 - 100.0, "{secs} s: silent {} ms", c.silent);
+        assert!(c.seated && c.stood_in == 0, "{secs} s: {} ticks stood in", c.stood_in);
+        assert!(c.off < 1.0, "{secs} s: {} from where the server has them", c.off);
+    }
+}
+
+/// The twin: an outage a line comes back from is walked through as before. Nothing is said to
+/// be stale, and the player is moved on their own page for all of it.
+#[test]
+fn an_outage_of_two_seconds_is_walked_through_and_nothing_is_stale() {
+    for secs in [0.5, 1.0, 2.0, 2.5] {
+        let c = cut_down(secs);
+        println!(
+            "the way down cut {secs} s: walked {:.1}, stale {:.2} s, silent {:.0} ms at most",
+            c.walked, c.stale, c.silent
+        );
+        assert!(c.stood_from.is_none() && c.stale == 0.0, "{secs} s: stopped at {:?}", c.stood_from);
+        assert!(c.walked > 6.0 * 0.31 * (secs as f32 - 0.1), "{secs} s: walked {}", c.walked);
+        assert!(c.seated && c.stood_in == 0 && c.off < 1.0, "{secs} s: {} off", c.off);
     }
 }
 

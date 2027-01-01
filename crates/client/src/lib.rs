@@ -29,6 +29,11 @@ const HISTORY: usize = 512;
 const TRACK: usize = 32;
 /// How long an entity that lay still takes to be drawn into its next record (s), a tick at least.
 const BLEND: f64 = 0.1;
+/// How long the player is predicted on from the server's last word on them (s), and no further
+/// than is kept. Past it they are drawn where that word and their input since had them by then,
+/// and [`Health::stale`] says so: the server may have them anywhere. Longer than an outage a
+/// line comes back from, so that one is walked through as the line's player would have it.
+const PREDICT: f64 = 3.0;
 /// Acts unconfirmed at once.
 const ACTS: usize = 32;
 /// How fast a wrong prediction is eased away (1/s).
@@ -127,6 +132,11 @@ pub struct Health {
     /// ([`Heard::Missed`]). Both stay at 0 on any line whose page keeps answering.
     pub events_missed: u32,
     pub event_gaps: u32,
+    /// How long since the server last said where the player is, as of their last frame (ms).
+    pub silent_ms: f32,
+    /// That word is too old to go on predicting from: the player is drawn no further on until
+    /// there is a newer one. Nobody is removed for it; a page may say the line is bad.
+    pub stale: bool,
 }
 
 pub struct Client<G: Game> {
@@ -362,10 +372,13 @@ impl<G: Game> Client<G> {
         let before = self.predicted[self.newest as usize % HISTORY];
         self.told = Some((tick, me));
         self.replay();
-        let after = self.predicted[self.newest as usize % HISTORY].1;
-        if before.0 != self.newest || self.newest <= tick {
+        let after = self.predicted[self.newest as usize % HISTORY];
+        // (Not predicted as far as the newest input, before or now: there is nothing to compare,
+        // and they are drawn where they are found to be.)
+        if before.0 != self.newest || after.0 != self.newest || self.newest <= tick {
             return;
         }
+        let after = after.1;
         if G::me_jumped(&before.1, &after) {
             self.error.0 = [0.0; MAX_FIELDS];
             return;
@@ -390,12 +403,22 @@ impl<G: Game> Client<G> {
         self.error.0.map(|e| e * fade)
     }
 
-    /// Every tick from the server's last word to the newest.
+    /// Ticks the player is predicted on past the server's last word on them.
+    fn horizon() -> u32 {
+        ((PREDICT * f64::from(G::TICK_HZ)) as u32).clamp(1, HISTORY as u32 - 2)
+    }
+
+    /// The newest tick there is a prediction for: the newest input's, or as far as is predicted.
+    fn foreseen(&self) -> u32 {
+        self.told.map_or(self.newest, |(told, _)| self.newest.min(told.saturating_add(Self::horizon())))
+    }
+
+    /// Every tick from the server's last word to the newest, or as far as is predicted.
     fn replay(&mut self) {
         let Some((tick, mut me)) = self.told else { return };
         self.predicted[tick as usize % HISTORY] = (tick, me);
         let (mut last, mut missed) = (self.input_at(tick).unwrap_or_default(), 0);
-        for t in tick + 1..=self.newest.min(tick + HISTORY as u32 - 1) {
+        for t in tick + 1..=self.foreseen() {
             let i = match self.input_at(t) {
                 Some(i) => {
                     (last, missed) = (i, 0);
@@ -442,15 +465,18 @@ impl<G: Game> Client<G> {
             return false;
         }
         let held = held.crossed();
+        // No further than the server's last word is good for: past that the input is made and
+        // sent as ever, and the player is not moved on their own page until there is a newer.
+        let far = self.told.map_or(target, |(told, _)| target.min(told.saturating_add(Self::horizon())));
         for t in self.newest + 1..=target {
             self.inputs[t as usize % HISTORY] = (t, held);
             let (at, mut me) = self.predicted[(t - 1) as usize % HISTORY];
-            if at == t - 1 {
+            if at == t - 1 && t <= far {
                 G::predict(&mut me, &held);
                 self.predicted[t as usize % HISTORY] = (t, me);
             }
         }
-        let gap = self.predicted[target as usize % HISTORY].0 != target;
+        let gap = self.predicted[far as usize % HISTORY].0 != far;
         self.newest = target;
         if gap {
             self.replay();
@@ -495,7 +521,8 @@ impl<G: Game> Client<G> {
     /// The player, as they are drawn at `now`.
     pub fn me(&self, now: f64) -> Option<G::Me> {
         let (told, me) = self.told?;
-        let at = self.clock.own_tick(now).clamp(f64::from(told), f64::from(self.newest.max(told)));
+        let newest = self.foreseen();
+        let at = self.clock.own_tick(now).clamp(f64::from(told), f64::from(newest.max(told)));
         let t = at.floor() as u32;
         let get = |t: u32| {
             let (at, m) = self.predicted[t as usize % HISTORY];
@@ -503,7 +530,7 @@ impl<G: Game> Client<G> {
         };
         let a = get(t).unwrap_or(me);
         let drawn = match get(t + 1) {
-            Some(b) if t < self.newest && !G::me_jumped(&a, &b) => a.between(&b, at.fract() as f32),
+            Some(b) if t < newest && !G::me_jumped(&a, &b) => a.between(&b, at.fract() as f32),
             _ => a,
         };
         let mut f = floats(&drawn);
@@ -513,10 +540,12 @@ impl<G: Game> Client<G> {
         Some(G::Me::from_floats(&f))
     }
 
-    /// The player as predicted at the newest tick, not smoothed: what a rule on the page asks.
+    /// The player as predicted at the newest tick (or as far as they are predicted), not smoothed:
+    /// what a rule on the page asks.
     pub fn me_now(&self) -> Option<G::Me> {
-        let (at, me) = self.predicted[self.newest as usize % HISTORY];
-        if at == self.newest && at != 0 { Some(me) } else { self.told.map(|t| t.1) }
+        let newest = self.foreseen();
+        let (at, me) = self.predicted[newest as usize % HISTORY];
+        if at == newest && at != 0 { Some(me) } else { self.told.map(|t| t.1) }
     }
 
     /// Everything else, as it is drawn at `now`.
@@ -574,6 +603,8 @@ impl<G: Game> Client<G> {
             correction: self.correction,
             events_missed: self.events_missed,
             event_gaps: self.event_gaps,
+            silent_ms: if self.told.is_some() { (self.clock.silent(self.seen) * 1000.0) as f32 } else { 0.0 },
+            stale: self.told.is_some_and(|(told, _)| self.newest > told.saturating_add(Self::horizon())),
         }
     }
 }

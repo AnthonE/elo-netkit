@@ -14,6 +14,11 @@
 // (a `flag` is 0 or 1); a name none of them has is an error. `kit.facts` has the numbers the game
 // shares with the page (`PAGE`).
 //
+// `match.health()` says how the line is: among the rest, `silent` (ms since the server last said
+// where this player is) and `stale` (that word is about three seconds old or more: `me` is then
+// moved no further by the page itself until word comes, and a page may say the line is bad;
+// nobody is removed for it).
+//
 // If the server ever had more events for this player than it keeps for one (the tab was hidden for
 // a long while, say), the ones it had no room for are not sent and the page is told how many:
 // `frame()`'s `missed` is that count for the frame it is learnt in (0 otherwise), `match.onmissed`
@@ -400,13 +405,17 @@ class Match {
   /** How the connection is doing. */
   health() {
     this.nk.nk_health();
-    const [rtt, ahead, behind, missed, correction, snapshot, input, eventsMissed, eventGaps] = this.floats();
+    const [rtt, ahead, behind, missed, correction, snapshot, input, eventsMissed, eventGaps, silent, stale] =
+      this.floats();
     const s = this.stats;
     const secs = Math.max(now() - s.since, 0.001);
     return {
       rtt, ahead, behind, missed, correction, snapshot, input,
       // Events the server never sent this player, and the times it said so: 0 on any line that answers.
       eventsMissed, eventGaps,
+      // How long since the server last said where the player is (ms, as of the last frame), and
+      // whether that is too old to go on from: `me` is then moved no further until word comes.
+      silent, stale: !!stale,
       kbIn: s.bytesIn / secs / 1000, kbOut: s.bytesOut / secs / 1000,
     };
   }
