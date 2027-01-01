@@ -14,12 +14,15 @@ const kit = { rules: "00000000000000aa" };
 const site = { rules: kit.rules, port: 4433, host: null, cert: null };
 
 /** A server, as the page meets it: each step answers after so many ms, or never (`null`). */
-function server({ json = 0, ready = 0, answer = 0, says = { seat: 3, room: "abcd" } }) {
+function server({ json = 0, body = 0, status = 200, ready = 0, answer = 0, says = { seat: 3, room: "abcd" } }) {
   const made = [];
   globalThis.location = { href: "http://127.0.0.1:8080/" };
   globalThis.fetch = async (_, { signal }) => {
-    await Promise.race([json === null ? never : wait(json), new Promise((_, no) => (signal.onabort = () => no(new Error("aborted"))))]);
-    return { ok: true, json: async () => site };
+    const aborted = new Promise((_, no) => (signal.onabort = () => (made.aborted = true, no(new Error("aborted")))));
+    await Promise.race([json === null ? never : wait(json), aborted]);
+    // (The body comes after the headers, in its own time; an abort ends the wait for it too.)
+    const read = async () => (await Promise.race([body === null ? never : wait(body), aborted]), site);
+    return { ok: status === 200, status, json: read };
   };
   globalThis.WebTransport = class {
     constructor(url) {
@@ -76,13 +79,27 @@ async function dialled(how, timeout = 0.4) {
   assert.match(error?.message ?? "it never gave up", /no answer from 127\.0\.0\.1:8080/);
   assert.ok(took < 2000 && made.length === 0);
 }
+// The headers of netkit.json come and its body never does: that is no answer too, and the request
+// is not left open behind it.
+{
+  const { error, took, made } = await dialled({ body: null });
+  assert.match(error?.message ?? "it never gave up", /no answer from 127\.0\.0\.1:8080/);
+  assert.ok(took >= 350 && took < 2000, `gave up after ${took} ms of 400`);
+  assert.ok(made.aborted && made.length === 0, "the request was left open");
+}
+// Nothing of ours at that address is said as that, at once.
+{
+  const { error, took } = await dialled({ status: 404 });
+  assert.equal(error?.message, "no server there (404)");
+  assert.ok(took < 300);
+}
 // The deadline is for the whole of it: three slow steps that each fit, and together do not.
 {
   const { error, took } = await dialled({ json: 250, ready: 250, answer: 250 }, 0.6);
   assert.ok(error && took < 2000, "each step was given the whole time again");
 }
 // A server that answers is never given up on: at once, or slowly inside the time.
-for (const how of [{}, { json: 60, ready: 120, answer: 120 }]) {
+for (const how of [{}, { json: 40, body: 40, ready: 100, answer: 100 }]) {
   const { ok, error, made } = await dialled(how);
   assert.equal(error, undefined, `an honest server was given up on: ${error?.message}`);
   assert.deepEqual(ok.answer, { seat: 3, room: "abcd" });

@@ -86,16 +86,19 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
   const until = now() + timeout;
   const asking = new AbortController();
   const where = new URL("netkit.json", new URL(url, location.href));
-  const res = await by(
+  // The headers and the body both: `fetch` is done at the headers, and a body that stalls after
+  // them (a proxy, a phone's line going) is as much no answer as none at all.
+  const at = await by(
     until,
-    fetch(where, { cache: "no-store", signal: asking.signal }),
+    fetch(where, { cache: "no-store", signal: asking.signal }).then((res) => {
+      if (!res.ok) throw new Error(`no server there (${res.status})`);
+      return res.json();
+    }),
     `no answer from ${where.host} in ${timeout} seconds: is the server up?`,
   ).catch((e) => {
     asking.abort();
     throw e;
   });
-  if (!res.ok) throw new Error(`no server there (${res.status})`);
-  const at = await res.json();
   if (at.rules !== kit.rules) {
     throw new Error("this page and the server are different versions of the game: reload, or build both again");
   }
