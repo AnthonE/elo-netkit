@@ -1,16 +1,17 @@
 //! One player's connection: a hello on a stream, then datagrams both ways until either hangs up.
 
-use std::sync::atomic::AtomicU64;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use netkit_sim::Game;
 use netkit_sim::wire::MAX_DATAGRAM;
 use serde_json::{Value, json};
 use wtransport::error::ConnectionError;
-use wtransport::{Connection, VarInt};
+use wtransport::{Connection, SendStream, VarInt};
 
 use crate::counts::{ServerCounts, up};
-use crate::rooms::{Full, Handle, Rooms, Seating};
+use crate::rooms::{Full, Handle, Rooms, Seating, Tide};
 
 /// How long someone has to say hello, and how much they may say.
 const HELLO: Duration = Duration::from_secs(5);
@@ -32,6 +33,30 @@ const NO_ANSWER: &str = "that room is not answering: try another, or again in a 
 /// more may be opened: the server is not full, and is not said to be.
 const NONE_ANSWERING: &str = "no room here is answering: try again in a minute";
 
+/// Said to whoever is playing when the server is asked to stop, and to whoever asks to after.
+const STOPPING: &str = "the server is stopping";
+/// How long a last word has to be written and taken, and then how long whoever it was for has to
+/// hang up before they are hung up on. A page of ours hangs up as it reads it.
+pub(crate) const LINGER: Duration = Duration::from_secs(1);
+
+/// Why someone was not seated: words for a person, a code for their page to tell the reasons
+/// apart by, and, where it is known, how many seconds until it is worth asking again.
+struct Refused {
+    why: Cow<'static, str>,
+    code: &'static str,
+    retry: Option<u32>,
+}
+
+impl Refused {
+    fn new(why: &'static str, code: &'static str) -> Self {
+        Self { why: why.into(), code, retry: None }
+    }
+
+    fn retry(self, secs: u32) -> Self {
+        Self { retry: Some(secs), ..self }
+    }
+}
+
 /// Tells the room they've gone, however this ends.
 struct Seated {
     room: Handle,
@@ -41,6 +66,22 @@ struct Seated {
 impl Drop for Seated {
     fn drop(&mut self) {
         self.room.leave(self.who);
+    }
+}
+
+/// One more playing, until it is dropped ([`Rooms::playing`]).
+struct Playing<'a>(&'a AtomicUsize);
+
+impl<'a> Playing<'a> {
+    fn one(of: &'a AtomicUsize) -> Self {
+        of.fetch_add(1, Ordering::AcqRel);
+        Self(of)
+    }
+}
+
+impl Drop for Playing<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -97,11 +138,14 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     // are told, as they would never be by waiting.
     let seated = tokio::time::timeout(HELLO, seat(&hello, line, rooms)).await.unwrap_or_else(|_| {
         up(&counts.join_no_answer);
-        Err(NO_ANSWER)
+        Err(Refused::new(NO_ANSWER, "not_answering").retry(60))
     });
+    // A refusal is told in words, for the player, and by a code, for their page; and with how
+    // long to wait where that is known. (A page reads all three: `web/netkit.js`.)
     let answer = match &seated {
         Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
-        Err(why) => json!({ "error": why }),
+        Err(Refused { why, code, retry: Some(secs) }) => json!({ "error": why, "code": code, "retry": secs }),
+        Err(Refused { why, code, retry: None }) => json!({ "error": why, "code": code }),
     };
     // Their seat is taken by now, and a line that lets nothing be written to it (no credit on the
     // stream, while it answers pings) would hold it without playing: the answer goes in time, or
@@ -132,11 +176,43 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     };
 
     up(&counts.sessions_seated);
+    let _playing = Playing::one(&rooms.playing);
     let (mut allowed, mut last) = (BURST, Instant::now());
+    // Whether the server is stopping, looked at before the first wait as after every change: one
+    // seated as it began to is told like everyone else.
+    let mut tide = rooms.tide.subscribe();
+    let mut known = Tide::Up;
     let ended = loop {
-        let datagram = match line.receive_datagram().await {
-            Ok(datagram) => datagram,
-            Err(why) => break ended(counts, &why),
+        let now = *tide.borrow_and_update();
+        if now != known {
+            known = now;
+            match now {
+                Tide::Up => {}
+                // Told on the stream their hello came on, which a page can read (the reason a
+                // QUIC connection is closed with, it cannot): the match goes on for `secs`.
+                Tide::Going { secs } => {
+                    let word = json!({ "stopping": STOPPING, "in": secs });
+                    let _ = tokio::time::timeout(LINGER, tx.write_all(format!("{word}\n").as_bytes())).await;
+                }
+                Tide::Gone => {
+                    bye(&mut tx, line, "stopping", STOPPING).await;
+                    break &counts.ended_by_server;
+                }
+            }
+        }
+        let datagram = tokio::select! {
+            heard = line.receive_datagram() => match heard {
+                Ok(datagram) => datagram,
+                Err(why) => break ended(counts, &why),
+            },
+            changed = tide.changed() => {
+                // (The server itself gone, with no word: the same to whoever is playing.)
+                if changed.is_err() {
+                    bye(&mut tx, line, "stopping", STOPPING).await;
+                    break &counts.ended_by_server;
+                }
+                continue;
+            }
         };
         up(&counts.datagrams_heard);
         let at = Instant::now();
@@ -153,12 +229,29 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
         }
         allowed -= 1.0;
         if !seated.room.hear(seated.who, datagram, at) {
-            line.close(VarInt::from_u32(1), b"the match closed");
+            bye(&mut tx, line, "closed", "the match closed").await;
             break &counts.ended_room_closed;
         }
     };
     up(ended);
     Ok(())
+}
+
+/// The last thing a player is told, and then their line is closed: `{"bye": why, "code": code}`
+/// on the stream their hello came on, finished, and a moment for them to hang up first. A browser
+/// shows a page nothing of why a QUIC connection was closed, so said only there, every ending
+/// would read as a line that was lost; the line is closed with the same words all the same, for
+/// whoever can read them.
+async fn bye(tx: &mut SendStream, line: &Connection, code: &'static str, why: &'static str) {
+    let word = format!("{}\n", json!({ "bye": why, "code": code }));
+    let said = tokio::time::timeout(LINGER, async {
+        tx.write_all(word.as_bytes()).await?;
+        tx.finish().await
+    });
+    if matches!(said.await, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(LINGER, line.closed()).await;
+    }
+    line.close(VarInt::from_u32(1), why.as_bytes());
 }
 
 /// Which count a seated session that ended with `why` is one of.
@@ -173,39 +266,62 @@ fn ended<'a>(counts: &'a ServerCounts, why: &ConnectionError) -> &'a AtomicU64 {
     }
 }
 
-async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Result<Seated, &'static str> {
+async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Result<Seated, Refused> {
     let counts = &rooms.counts.server;
     if hello["rules"].as_str() != Some(&rooms.rules()) {
         // What has no rules to compare is no page at all; one with other rules is an old page.
-        up(if hello["rules"].is_string() { &counts.hello_other_rules } else { &counts.hello_bad });
-        return Err(OTHER_RULES);
+        let old = hello["rules"].is_string();
+        up(if old { &counts.hello_other_rules } else { &counts.hello_bad });
+        return Err(Refused::new(OTHER_RULES, if old { "other_rules" } else { "bad_hello" }));
+    }
+    // A server on its way out seats nobody new, and says so: the one thing a page can do about
+    // it is ask again once it is back.
+    if *rooms.tide.borrow() != Tide::Up {
+        up(&counts.join_stopping);
+        return Err(Refused::new("the server is stopping: try again in a moment", "stopping").retry(5));
     }
     let code = hello["room"].as_str().unwrap_or("").to_ascii_lowercase();
     if code.len() > 24 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         up(&counts.hello_bad);
-        return Err("a room's code is letters, digits and dashes, 24 at most");
+        return Err(Refused::new("a room's code is letters, digits and dashes, 24 at most", "bad_hello"));
     }
     // One may fill or close between being found and being joined: look again.
     for _ in 0..3 {
         let room = rooms.find(&code, line.remote_address().ip()).map_err(|f| {
-            let (count, why) = match f {
-                Full::Room => (&counts.join_room_full, "that room is full"),
-                Full::Server => (&counts.join_server_full, "the server is full"),
-                Full::Share => (&counts.join_address_share, OWN_SHARE),
-                Full::Pace => (&counts.join_address_pace, OWN_SHARE),
+            let (count, refused) = match f {
+                Full::Room => (&counts.join_room_full, Refused::new("that room is full", "room_full")),
+                Full::Server => (&counts.join_server_full, Refused::new("the server is full", "server_full")),
+                Full::Share => (&counts.join_address_share, Refused::new(OWN_SHARE, "address_rooms")),
+                // When it may open another is known, so it is said.
+                Full::Pace(secs) => (
+                    &counts.join_address_pace,
+                    Refused { why: own_pace(secs).into(), code: "address_rooms", retry: Some(secs) },
+                ),
                 // Said at once, as waiting for its answer would say in the end.
-                Full::Stalled if code.is_empty() => (&counts.join_room_stalled, NONE_ANSWERING),
-                Full::Stalled => (&counts.join_room_stalled, NO_ANSWER),
+                Full::Stalled if code.is_empty() => {
+                    (&counts.join_room_stalled, Refused::new(NONE_ANSWERING, "not_answering").retry(60))
+                }
+                Full::Stalled => {
+                    (&counts.join_room_stalled, Refused::new(NO_ANSWER, "not_answering").retry(60))
+                }
             };
             up(count);
-            why
+            refused
         })?;
         if let Some((room, who)) = room.join(line.clone()).await {
             return Ok(Seated { room, who });
         }
     }
     up(&counts.join_room_full);
-    Err("that room is full")
+    Err(Refused::new("that room is full", "room_full"))
+}
+
+/// [`OWN_SHARE`], for an address that may open a room again in `secs`.
+fn own_pace(secs: u32) -> String {
+    format!(
+        "too many rooms were opened from your address: join one by its code, play with anyone, or try \
+         again in {secs} seconds"
+    )
 }
 
 #[cfg(test)]

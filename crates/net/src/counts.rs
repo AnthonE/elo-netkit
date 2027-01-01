@@ -138,6 +138,8 @@ counted! {
         /// Joins refused at once: the room asked for was stalled, or (asking for anyone's) every
         /// room with a seat was and no more may be opened.
         join_room_stalled,
+        /// Joins refused: the server had been asked to stop.
+        join_stopping,
         /// Joins refused: the room did not answer in time.
         join_no_answer,
         /// Joins given a seat whose answer could not be written to the line in time: the seat was

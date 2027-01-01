@@ -96,6 +96,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "join_address_share",
     "join_address_pace",
     "join_room_stalled",
+    "join_stopping",
     "join_no_answer",
     "join_answer_unsent",
     "join_line_gone",
@@ -219,7 +220,7 @@ async fn each_refusal_and_each_drop_moves_the_count_of_its_cause() {
     let (seated, said) = say(&s, &hello::<Toy>("ours")).await;
     assert!(said.contains("\"seat\""), "{said}");
     let (_l, said) = say(&s, &hello::<Toy>("another")).await;
-    assert!(said.contains("too many rooms"), "{said}");
+    assert!(said.contains("too many rooms") && said.contains("\"code\":\"address_rooms\""), "{said}");
     assert_eq!(n("join_address_share"), 1);
     // The room filled, and one more asks for it.
     let mut others = vec![];
@@ -227,7 +228,8 @@ async fn each_refusal_and_each_drop_moves_the_count_of_its_cause() {
         others.push(Bot::<Toy>::join("127.0.0.1", s.udp, s.cert.as_deref(), "ours").await.unwrap());
     }
     let (_l, said) = say(&s, &hello::<Toy>("ours")).await;
-    assert!(said.contains("that room is full"), "{said}");
+    // (In words for the player, and by a code their page can tell from the others.)
+    assert!(said.contains("that room is full") && said.contains("\"code\":\"room_full\""), "{said}");
     assert_eq!((n("join_room_full"), n("sessions_seated")), (1, SEATS as u64));
     // (Someone who asks for anyone's room is not turned away for any of that: one is opened.)
     let _anyone = Bot::<Toy>::join("127.0.0.1", s.udp, s.cert.as_deref(), "").await.unwrap();

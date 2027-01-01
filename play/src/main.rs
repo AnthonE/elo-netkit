@@ -28,6 +28,8 @@ options
   --rooms N          the most rooms at once (16)
   --per-address N    the most players from one address (8; this machine is let off)
   --rooms-per-address N   the most rooms opened from one address (2, and never over half)
+  --grace SECS       asked to stop (Ctrl-C, SIGTERM) with players in: how long their matches go
+                     on, told and with nobody new seated (5; 0 closes every line at once)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -75,6 +77,11 @@ fn play(args: &[String]) -> anyhow::Result<()> {
             "--rooms-per-address" => {
                 c.limits.rooms_per_address = value()?.parse().context("--rooms-per-address is a number")?
             }
+            "--grace" => {
+                let secs: f64 = value()?.parse().context("--grace is a number of seconds")?;
+                ensure!(secs.is_finite() && (0.0..=86_400.0).contains(&secs), "--grace is 0 to 86400");
+                c.grace = Duration::from_secs_f64(secs);
+            }
             "--no-bots" => c.bots = false,
             "--no-build" => build = false,
             other => bail!("{other}? \n\n{HELP}"),
@@ -92,7 +99,7 @@ fn play(args: &[String]) -> anyhow::Result<()> {
     run::<Mine>(c, |s| {
         let at = format!("http://{}/", s.http);
         println!("{} is up: {at}  (players connect on UDP {})", Mine::NAME, s.udp);
-        println!("open it in two windows and press Play online. Ctrl-C stops it.");
+        println!("open it in two windows and press Play online. Ctrl-C stops it (twice: now).");
         if open {
             open_browser(&at);
         }

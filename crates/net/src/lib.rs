@@ -6,6 +6,10 @@
 //!   It also says how the server is doing: every drop, refusal and ending counted by its cause
 //!   ([`counts`]), each room's ticks and how long they take, and any room that has stalled. The
 //!   log gets a `status:` line every ten seconds in which any of it moved.
+//!
+//! Asked to stop ([`run`]: SIGTERM, or Ctrl-C), it seats nobody new, tells whoever is playing,
+//! lets their matches go on for [`Config::grace`], and then tells each line why it is closed, in
+//! words a page can read.
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +34,7 @@ use axum::{Json, Router};
 use counts::{Counts, Reading, up};
 use endpoint::{CertHash, TlsSource};
 use netkit_sim::Game;
-use rooms::Rooms;
+use rooms::{Rooms, Tide};
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
@@ -58,6 +62,10 @@ pub struct Config {
     /// How often the log is given a `status:` line, if anything moved since the last
     /// ([`counts::line`]).
     pub journal: Duration,
+    /// How long matches go on once [`run`] is asked to stop, if anyone is playing. Nobody new is
+    /// seated meanwhile, and whoever is playing is told at once. Nothing: every line is told and
+    /// closed there and then.
+    pub grace: Duration,
 }
 
 impl Default for Config {
@@ -73,6 +81,7 @@ impl Default for Config {
             bots: true,
             limits: Limits::default(),
             journal: Duration::from_secs(10),
+            grace: Duration::from_secs(5),
         }
     }
 }
@@ -86,9 +95,17 @@ pub struct Server {
     door: Door,
     counts: Arc<Counts>,
     stop: tokio::sync::watch::Sender<bool>,
+    tide: Arc<tokio::sync::watch::Sender<Tide>>,
+    /// Sessions seated and playing now.
+    playing: Arc<std::sync::atomic::AtomicUsize>,
+    players: Box<dyn Fn() -> usize + Send + Sync>,
 }
 
 type Door = Arc<wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>>;
+
+/// The longest every session's last word can take: written, and hung up on ([`session::LINGER`]
+/// for each), and a little over.
+const GOODBYES: Duration = Duration::from_millis(2_500);
 
 impl Server {
     /// Connections QUIC holds now: players, handshakes, and those still closing.
@@ -101,9 +118,45 @@ impl Server {
         &self.counts
     }
 
-    /// Stops taking players and closes every line.
+    /// People in its rooms now.
+    pub fn players(&self) -> usize {
+        (self.players)()
+    }
+
+    /// Whether it has been asked to stop, by [`drain`](Self::drain) or [`stop`](Self::stop).
+    pub fn stopping(&self) -> bool {
+        *self.tide.borrow() != Tide::Up
+    }
+
+    /// Begins to stop: from now nobody new is seated (they are told why), and everyone playing
+    /// is told that the server stops in `grace`. Their matches go on; [`stop`](Self::stop) ends
+    /// them, when the caller sees fit ([`run`] does after `grace`, or once nobody is left).
+    pub fn drain(&self, grace: Duration) {
+        let secs = grace.as_secs_f64().ceil() as u32;
+        self.tide.send_if_modified(|t| {
+            let up = *t == Tide::Up;
+            if up {
+                *t = Tide::Going { secs };
+            }
+            up
+        });
+    }
+
+    /// Stops taking players, tells every line why, and closes it.
     pub fn stop(&self) {
+        self.tide.send_replace(Tide::Gone);
         let _ = self.stop.send(true);
+    }
+
+    /// Done once every player has been told and has hung up, or been hung up on: after
+    /// [`stop`](Self::stop), a moment; never long, whatever a line does.
+    pub async fn stopped(&self) {
+        let end = tokio::time::Instant::now() + GOODBYES;
+        while self.playing.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // (And for the last of it to leave this machine.)
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -167,6 +220,11 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
     tokio::spawn(take_players(door.clone(), rooms.clone(), Admission::new(config.limits), stopped.clone()));
     tokio::spawn(keep_watch(door.clone(), rooms.clone(), config.journal, stopped.clone()));
     let counts = rooms.counts.clone();
+    let (tide, playing) = (rooms.tide.clone(), rooms.playing.clone());
+    let players: Box<dyn Fn() -> usize + Send + Sync> = {
+        let rooms = rooms.clone();
+        Box::new(move || rooms.list().iter().map(|r| r.gauge.people.load(Ordering::Relaxed)).sum())
+    };
 
     let pinned = cert.read().ok().and_then(|c| c.clone());
     let site = Arc::new(Site { rooms, door: door.clone(), cert, udp, host: config.host });
@@ -195,7 +253,7 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
             tracing::error!("the page's server stopped: {e}");
         }
     });
-    Ok(Server { http, udp, cert: pinned, door, counts, stop })
+    Ok(Server { http, udp, cert: pinned, door, counts, stop, tide, playing, players })
 }
 
 /// Takes connections as `admission` allows, each to its session, until the server stops.
@@ -283,6 +341,14 @@ async fn take_players<G: Game>(
             drop(pass);
         });
     }
+    // Each session says its own goodbye, on its stream, where a page can read it; closed here
+    // first, none would be heard. They are given the time that takes, and then the door closes on
+    // whoever is left: lines that never said hello, and any that would not be told.
+    rooms.tide.send_replace(Tide::Gone);
+    let end = tokio::time::Instant::now() + GOODBYES;
+    while rooms.playing.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     door.close(0u32.into(), b"the server is stopping");
 }
 
@@ -349,6 +415,8 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
     Json(json!({
         "players": rooms.iter().map(people).sum::<usize>(),
         "max_players": s.rooms.seats(),
+        // Asked to stop: nobody new is seated.
+        "stopping": *s.rooms.tide.borrow() != Tide::Up,
         // What QUIC holds: players, handshakes under way, and connections still closing.
         "connections": s.door.open_connections(),
         // Rooms whose threads have stopped ticking: nobody is put in one.
@@ -376,37 +444,78 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
 }
 
 /// Runs `serve` until it is asked to stop: Ctrl-C, or SIGTERM, which is how systemd, Docker and
-/// `kill` ask. Either way it stops seating players and closes every line with its reason, so a
-/// page learns at once what a deploy would otherwise leave it ten seconds of silence to work out.
+/// `kill` ask. From then nobody new is seated, and everyone playing is told at once. If anyone
+/// is, their matches go on for [`Config::grace`] (or until they have all gone, if that is
+/// sooner), and then every line is told why it is closed and closed: a page shows its player that
+/// the server stopped, and not a line that was lost. Asked a second time, it stops there and
+/// then; and once more, without waiting for anyone to be told.
 pub fn run<G: Game>(config: Config, up: impl FnOnce(&Server)) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+        let grace = config.grace;
         let server = serve::<G>(config).await?;
         // Listened for before anyone is told it is up: whoever hears that may ask it to stop.
-        let asked = asked_to_stop()?;
+        let mut asked = Asked::listen()?;
         up(&server);
-        asked.await;
+        asked.again().await;
+        if !grace.is_zero() && server.players() > 0 {
+            server.drain(grace);
+            eprintln!(
+                "stopping in {} s: {} playing have been told, and nobody new is seated. Ask again to stop now.",
+                grace.as_secs_f64().ceil(),
+                server.players()
+            );
+            let end = tokio::time::sleep(grace);
+            tokio::pin!(end);
+            let mut look = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    _ = &mut end => break,
+                    _ = asked.again() => break,
+                    // Nobody left to wait for.
+                    _ = look.tick() => if server.players() == 0 { break },
+                }
+            }
+        }
         server.stop();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            _ = server.stopped() => {}
+            _ = asked.again() => {}
+        }
         Ok(())
     })
 }
 
-/// Done when the process is asked to stop. The signals are taken from when this is called, not
-/// from when it is waited on.
-fn asked_to_stop() -> std::io::Result<impl Future<Output = ()>> {
+/// The signals that ask the process to stop, taken from when this is made, not from when it is
+/// waited on.
+struct Asked {
     #[cfg(unix)]
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    term: tokio::signal::unix::Signal,
     #[cfg(unix)]
-    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    Ok(async move {
+    int: tokio::signal::unix::Signal,
+}
+
+impl Asked {
+    fn listen() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            #[cfg(unix)]
+            term: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
+            int: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    /// Done the next time the process is asked.
+    async fn again(&mut self) {
         #[cfg(unix)]
         tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
         }
         #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
-    })
+    }
 }
 
 /// `ring` rather than rustls' newer default, which wants CMake (and NASM on Windows) to build.

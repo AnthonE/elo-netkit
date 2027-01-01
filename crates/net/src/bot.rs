@@ -9,14 +9,22 @@ use netkit_sim::Game;
 use serde_json::{Value, json};
 use wtransport::config::IpBindConfig;
 use wtransport::tls::Sha256Digest;
-use wtransport::{ClientConfig, Connection, Endpoint};
+use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream};
 
 /// A seat on a server, held by a program.
 pub struct Bot<G: Game> {
     pub client: Client<G>,
     pub seat: usize,
     pub room: String,
+    /// Set once the server has said it is stopping: in how many seconds.
+    pub stopping: Option<u32>,
+    /// The server's last word, once it has said it: its code and its reason.
+    pub bye: Option<(String, String)>,
     line: Connection,
+    /// The stream the hello went on, kept: the server's words come on it.
+    said: (SendStream, RecvStream),
+    /// What has come on it since the last whole line.
+    heard: Vec<u8>,
     began: Instant,
 }
 
@@ -55,7 +63,24 @@ impl<G: Game> Bot<G> {
         }
         let seat = answer["seat"].as_u64().ok_or_else(|| anyhow::anyhow!("no seat in {answer}"))? as usize;
         let room = answer["room"].as_str().unwrap_or("").to_string();
-        Ok(Self { client: Client::new(), seat, room, line, began: Instant::now() })
+        Ok(Self {
+            client: Client::new(),
+            seat,
+            room,
+            stopping: None,
+            bye: None,
+            line,
+            said: (tx, rx),
+            heard: said.split_off(said.iter().position(|b| *b == b'\n').map_or(said.len(), |at| at + 1)),
+            began: Instant::now(),
+        })
+    }
+
+    /// Leaves, as a player who closes the page: the line is closed, and the server hears of it.
+    pub async fn leave(self) {
+        self.line.close(0u32.into(), b"");
+        // (Its closing is sent by the connection's own task: a moment for that.)
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// Seconds on this bot's clock.
@@ -63,7 +88,8 @@ impl<G: Game> Bot<G> {
         self.began.elapsed().as_secs_f64() + 1.0
     }
 
-    /// Plays for `time`, holding what `hold` says each tick.
+    /// Plays for `time`, holding what `hold` says each tick. It ends early, with the server's
+    /// reason, when the server says goodbye ([`bye`](Self::bye) has it by its code too).
     pub async fn play(
         &mut self,
         time: Duration,
@@ -71,8 +97,27 @@ impl<G: Game> Bot<G> {
     ) -> anyhow::Result<()> {
         let end = Instant::now() + time;
         let mut frames = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ)));
+        let (mut buf, mut listening) = ([0u8; 256], true);
         while Instant::now() < end {
+            while let Some(at) = self.heard.iter().position(|b| *b == b'\n') {
+                let word: Value = serde_json::from_slice(&self.heard[..at]).unwrap_or(Value::Null);
+                self.heard.drain(..=at);
+                if word["stopping"].is_string() {
+                    self.stopping = Some(word["in"].as_u64().unwrap_or(0) as u32);
+                }
+                if let Some(why) = word["bye"].as_str() {
+                    self.bye = Some((word["code"].as_str().unwrap_or("").to_string(), why.to_string()));
+                    // Heard: hanging up now spares the server its wait for us.
+                    self.line.close(0u32.into(), b"");
+                    anyhow::bail!("{why}");
+                }
+            }
             tokio::select! {
+                // What the server says, as a page hears it: on the stream, a line at a time.
+                said = self.said.1.read(&mut buf), if listening => match said {
+                    Ok(Some(n)) => self.heard.extend_from_slice(&buf[..n]),
+                    _ => listening = false,
+                },
                 d = self.line.receive_datagram() => {
                     let now = self.now();
                     // Not one of ours, or too late to use: the next will do.

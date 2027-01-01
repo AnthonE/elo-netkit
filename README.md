@@ -115,6 +115,12 @@ Upload a new page whenever you update the server: they check that they play by
 the same rules, and a page that doesn't is told so.
 Players meet by a code: `?online&room=our-room`.
 
+**To update it**, ask it to stop as your tools do (SIGTERM from systemd, Docker
+or `kill`; Ctrl-C in a terminal). Nobody new is seated from then, everyone
+playing is told at once, their matches go on for `--grace` seconds (5; or until
+they have all gone), and then each page is told why its line closed. Ask twice
+and it stops there and then. A match is not carried over to the new server.
+
 **On [Elo Pros](https://elopros.com)** you can list it free and keep all of
 what a copy sells for. `/status.json` is already what the store counts players
 from. It also counts everything the server drops, refuses or ends, by its

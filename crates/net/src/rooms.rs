@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use netkit_room::{Room, Stats, rules};
 use netkit_sim::Game;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
 use wtransport::error::SendDatagramError;
@@ -51,6 +51,19 @@ pub enum Sent {
 }
 /// How long a room with nobody in it is kept.
 const EMPTY: Duration = Duration::from_secs(30);
+
+/// Whether the server is taking players, or has been asked to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tide {
+    Up,
+    /// Nobody new is seated, and whoever is playing has been told: their matches go on for
+    /// `secs` more.
+    Going {
+        secs: u32,
+    },
+    /// Every line is told why, and closed.
+    Gone,
+}
 
 /// A player's line, as a room needs it: somewhere to send. (A test has its own.)
 pub trait Line: Send + 'static {
@@ -317,8 +330,9 @@ pub enum Full {
     Server,
     /// Their address has open all the rooms it may have by a code.
     Share,
-    /// Their address has opened its share of rooms for now.
-    Pace,
+    /// Their address has opened its share of rooms for now: it may open one again in this
+    /// many seconds.
+    Pace(u32),
     /// The room they asked for is stalled ([`STALLED`]): it answers nobody. Or they asked for
     /// anyone's, the only seats free are in stalled rooms, and no more rooms may be opened.
     Stalled,
@@ -359,6 +373,10 @@ pub struct Rooms<G: Game> {
     random: Source,
     /// What the server counts: every room adds its own to it.
     pub counts: Arc<Counts>,
+    /// Whether the server is stopping: every seated session watches it.
+    pub tide: Arc<watch::Sender<Tide>>,
+    /// Sessions seated and playing now.
+    pub playing: Arc<AtomicUsize>,
     _of: std::marker::PhantomData<fn() -> G>,
 }
 
@@ -384,6 +402,8 @@ impl<G: Game> Rooms<G> {
             bots,
             random,
             counts: Arc::default(),
+            tide: Arc::new(watch::channel(Tide::Up).0),
+            playing: Arc::default(),
             _of: std::marker::PhantomData,
         }
     }
@@ -458,8 +478,10 @@ impl<G: Game> Rooms<G> {
                     if held >= share {
                         return Err(Full::Share);
                     }
-                    if openers.get(&by).is_some_and(|o| o.opens < 1.0) {
-                        return Err(Full::Pace);
+                    if let Some(o) = openers.get(&by).filter(|o| o.opens < 1.0) {
+                        let wait = (1.0 - o.opens) * EMPTY.as_secs_f64() / share as f64;
+                        // (In whole seconds, and not one more for a hair's breadth over.)
+                        return Err(Full::Pace((((wait * 1e3).round() / 1e3).ceil() as u32).max(1)));
                     }
                 }
                 // Every die of the match follows from its seed, and its name is told to anyone:
@@ -1342,7 +1364,9 @@ mod tests {
         // One ends (as a room does, half a minute after its last player left). If rooms ever end
         // sooner than that, an address still opens only its share each half minute...
         first.room.gauge.over.store(true, Ordering::Release);
-        assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Pace));
+        // (Its share is two a half minute: one more in fifteen seconds, and it is told so.)
+        assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Pace(15)));
+        assert_eq!(find("three", Duration::from_secs(10)).err(), Some(Full::Pace(5)));
         assert_eq!(rooms.list().len(), 1);
         // ...and by then it may.
         assert_eq!(find("three", EMPTY / 2 + Duration::from_secs(1)).unwrap(), "three");
