@@ -137,11 +137,12 @@ impl<G: Game> Door<G> {
 
     /// Round trip (ms), ticks ahead, ticks behind, ticks missed of 30, the last correction, the
     /// newest snapshot's tick, the newest input's, the events the server never sent and the
-    /// times it said so, how long since the server's last word on the player (ms), and whether
-    /// that is too old to predict on from.
+    /// times it said so, how long since the server's last word on the player (ms), whether
+    /// that is too old to predict on from, and the datagrams not taken: late, against a record
+    /// not kept, and not a server's.
     pub fn health(&mut self) {
         let (h, (snapshot, input)) = (self.client.health(), self.client.ticks());
-        self.floats[..11].copy_from_slice(&[
+        self.floats[..14].copy_from_slice(&[
             h.rtt_ms,
             h.lead,
             h.behind,
@@ -153,6 +154,9 @@ impl<G: Game> Door<G> {
             h.event_gaps as f32,
             h.silent_ms,
             f32::from(u8::from(h.stale)),
+            h.late as f32,
+            h.no_baseline as f32,
+            h.refused as f32,
         ]);
     }
 

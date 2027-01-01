@@ -414,6 +414,7 @@ class Match {
     this.nk.nk_health();
     const [rtt, ahead, behind, missed, correction, snapshot, input, eventsMissed, eventGaps, silent, stale] =
       this.floats();
+    const [late, noBaseline, refused] = this.floats().subarray(11, 14);
     const s = this.stats;
     const secs = Math.max(now() - s.since, 0.001);
     return {
@@ -423,6 +424,9 @@ class Match {
       // How long since the server last said where the player is (ms, as of the last frame), and
       // whether that is too old to go on from: `me` is then moved no further until word comes.
       silent, stale: !!stale,
+      // Datagrams not taken: a newer one had been (overtaken on the line, or doubled), a change
+      // against a record not kept here (0 on any line), and not a server's (0 too).
+      late, noBaseline, refused,
       kbIn: s.bytesIn / secs / 1000, kbOut: s.bytesOut / secs / 1000,
     };
   }

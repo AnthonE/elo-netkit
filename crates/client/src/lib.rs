@@ -139,6 +139,14 @@ pub struct Health {
     /// That word is too old to go on predicting from: the player is drawn no further on until
     /// there is a newer one. Nobody is removed for it; a page may say the line is bad.
     pub stale: bool,
+    /// Datagrams passed over because a newer one had been taken: overtaken on the line, or
+    /// doubled. Each is sent again by the server if nothing newer said the same.
+    pub late: u32,
+    /// Datagrams refused whole because a change in them was against a record not kept here:
+    /// 0 on any line, or the two sides keep records by different rules.
+    pub no_baseline: u32,
+    /// Datagrams refused because they were cut short or not a server's.
+    pub refused: u32,
 }
 
 pub struct Client<G: Game> {
@@ -173,6 +181,8 @@ pub struct Client<G: Game> {
     scratch: Scratch,
     missed: u8,
     correction: f32,
+    /// Datagrams not taken, by why: [`Health::late`], [`Health::no_baseline`], [`Health::refused`].
+    passed: [u32; 3],
 }
 
 impl<G: Game> Default for Client<G> {
@@ -206,17 +216,31 @@ impl<G: Game> Client<G> {
             scratch: Scratch { things: Vec::with_capacity(G::MAX_ENTITIES), events: Vec::with_capacity(256) },
             missed: 0,
             correction: 0.0,
+            passed: [0; 3],
         }
     }
 
     /// Takes a datagram that came at `now`. An error means it wasn't one of ours, and nothing of it
     /// was taken.
     pub fn receive(&mut self, bytes: &[u8], now: f64) -> Result<(), DecodeError> {
+        let took = self.take(bytes, now);
+        let why = match took {
+            Ok(true) => return Ok(()),
+            Ok(false) => 0,
+            Err(DecodeError::NoBaseline) => 1,
+            Err(_) => 2,
+        };
+        self.passed[why] = self.passed[why].saturating_add(1);
+        took.map(|_| ())
+    }
+
+    /// Whether it was taken: not if a newer one had been.
+    fn take(&mut self, bytes: &[u8], now: f64) -> Result<bool, DecodeError> {
         let mut r = BitReader::new(bytes);
         let h = Header::read(&mut r)?;
         let verdict = self.ack.check(h.stream, h.seq, h.tick);
         let fresh = match verdict {
-            Verdict::Stale => return Ok(()),
+            Verdict::Stale => return Ok(false),
             Verdict::NewStream(_) => true,
             Verdict::Next(_) | Verdict::Unsequenced => false,
         };
@@ -273,7 +297,7 @@ impl<G: Game> Client<G> {
             self.me_kept[(h.tick % ME_KEPT) as usize] = (h.tick, w);
             self.correct(h.tick, G::Me::from_words(&w), now);
         }
-        Ok(())
+        Ok(true)
     }
 
     fn read_me(&mut self, r: &mut BitReader<'_>, tick: u32, fresh: bool) -> Result<Words, DecodeError> {
@@ -617,6 +641,9 @@ impl<G: Game> Client<G> {
             event_gaps: self.event_gaps,
             silent_ms: if self.told.is_some() { (self.clock.silent(self.seen) * 1000.0) as f32 } else { 0.0 },
             stale: self.told.is_some_and(|(told, _)| self.newest > told.saturating_add(Self::horizon())),
+            late: self.passed[0],
+            no_baseline: self.passed[1],
+            refused: self.passed[2],
         }
     }
 }

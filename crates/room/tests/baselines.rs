@@ -178,3 +178,37 @@ fn a_far_line_that_fades_is_sent_changes_not_whole_records() {
     println!("30 Hz, a good wire: {near:.3} {bytes:.1}");
     assert!(near < 0.01, "{near}");
 }
+
+#[test]
+fn what_a_page_passes_over_it_counts_by_why() {
+    let mut room = Room::<Herd<30>>::new(1, false);
+    let seat = room.join().unwrap();
+    let (mut page, mut other) = (Client::<Herd<30>>::new(), Client::<Herd<30>>::new());
+    let mut mail: Vec<Vec<u8>> = Vec::new();
+    let mut now = 1.0;
+    for _ in 0..20 {
+        room.step();
+        mail.clear();
+        room.send((now * 1e6) as u64, &mut |_, b| mail.push(b.to_vec()));
+        for b in &mail {
+            page.receive(b, now).unwrap();
+        }
+        let mut buf = [0; 1200];
+        if page.update(now, ()) {
+            let len = page.packet(now, &mut buf).unwrap();
+            room.receive(seat, &buf[..len], (now * 1e6) as u64).unwrap();
+        }
+        now += 1.0 / 30.0;
+    }
+    assert_eq!((page.health().late, page.health().no_baseline, page.health().refused), (0, 0, 0));
+    // The same one again: passed over, and no error.
+    page.receive(&mail[0], now).unwrap();
+    // Cut short, and not a server's at all.
+    assert!(page.receive(&mail[0][..5], now).is_err());
+    assert!(page.receive(&[0xff; 40], now).is_err());
+    assert_eq!((page.health().late, page.health().no_baseline, page.health().refused), (1, 0, 2));
+    // A page that took the stream's first datagram and none since has nothing of what this one
+    // is a change against.
+    assert!(other.receive(&mail[0], now).is_err());
+    assert_eq!((other.health().late, other.health().no_baseline, other.health().refused), (0, 1, 0));
+}
