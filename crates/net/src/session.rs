@@ -38,7 +38,18 @@ impl Drop for Seated {
     }
 }
 
+/// A player's session, from their hello to the end of their line. However it ends, the line is
+/// closed here and not left to close when the last of its handles is dropped: a room asked for a
+/// seat holds one too, and a room that is stuck would hold it, and the connection with it, for
+/// good, outside every count (the server's own pings keep it alive).
 pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<()> {
+    let ended = play(&line, rooms).await;
+    // (Nothing to a line already closed, by them or with a reason of its own.)
+    line.close(VarInt::from_u32(0), b"");
+    ended
+}
+
+async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()> {
     let (mut tx, mut rx) = tokio::time::timeout(HELLO, line.accept_bi()).await??;
     let hello = tokio::time::timeout(HELLO, async {
         let mut said = Vec::new();
@@ -53,7 +64,7 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
     let hello: Value = serde_json::from_slice(&hello).unwrap_or(Value::Null);
     // A room whose thread is stuck answers nobody: the seat kept for them is given back, and they
     // are told, as they would never be by waiting.
-    let seated = tokio::time::timeout(HELLO, seat(&hello, &line, rooms)).await.unwrap_or(Err(NO_ANSWER));
+    let seated = tokio::time::timeout(HELLO, seat(&hello, line, rooms)).await.unwrap_or(Err(NO_ANSWER));
     let answer = match &seated {
         Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
         Err(why) => json!({ "error": why }),
@@ -69,7 +80,7 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
         }
     }
     let Ok(seated) = seated else {
-        // Give the answer time to arrive before the line goes.
+        // Give the answer time to arrive before the line goes, and them time to hang up first.
         let _ = tokio::time::timeout(HELLO, line.closed()).await;
         return Ok(());
     };
