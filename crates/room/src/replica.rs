@@ -349,20 +349,22 @@ impl<G: Game> Replica<G> {
             let over = took - self.trip;
             (self.behind, self.late) = (over > BEHIND_US && (self.behind || self.late), over > BEHIND_US);
         }
-        for back in (0..=32).rev() {
-            if (back == 0 || bits & (1 << (back - 1)) != 0)
-                && let Some(s) = newest.checked_sub(back)
-            {
-                self.arrived(s);
+        // Those not spoken for by an earlier ack, and still remembered: each has arrived if they
+        // say so, and is otherwise lost if it still waits, since the page takes nothing older
+        // than what it has. (One whose place a later one has taken was lost when it was taken.)
+        for seq in self.acked.max(newest.saturating_sub(SENT as u32 - 1))..=newest {
+            let back = newest - seq;
+            if back == 0 || back <= 32 && bits & (1 << (back - 1)) != 0 {
+                self.arrived(seq);
+            } else {
+                let k = seq as usize % SENT;
+                if self.sent[k].waiting && self.sent[k].seq == seq {
+                    self.lose(k);
+                }
             }
         }
         self.acked = newest + 1;
-        // The page takes nothing older than what it has, so an older one still waiting is lost.
-        for k in 0..SENT {
-            if self.sent[k].waiting && self.sent[k].seq < newest {
-                self.lose(k);
-            }
-        }
+        debug_assert!(!self.sent.iter().any(|s| s.waiting && s.seq < newest));
     }
 
     fn arrived(&mut self, seq: u32) {
