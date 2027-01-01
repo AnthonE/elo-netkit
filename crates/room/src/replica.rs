@@ -451,9 +451,17 @@ impl<G: Game> Replica<G> {
     /// that record, and nothing sent since is kept there, or it would be here too.
     fn against(&self, i: usize) -> Option<usize> {
         let t = &self.told[i];
-        let slot = (0..KEPT as usize)
-            .filter(|slot| t.got & (1 << slot) != 0)
-            .max_by_key(|slot| kept_number(t.count, *slot))?;
+        // (Of two with nothing to tell them apart, the later slot.)
+        let (mut slot, mut best, mut got) = (None, 0, t.got);
+        while got != 0 {
+            let k = got.trailing_zeros() as usize;
+            got &= got - 1;
+            let n = kept_number(t.count, k).map_or(0, |n| n + 1);
+            if n >= best {
+                (slot, best) = (Some(k), n);
+            }
+        }
+        let slot = slot?;
         (t.there & (1 << slot) != 0).then_some(slot)
     }
 
