@@ -120,8 +120,8 @@ fn played(seed: u64) -> (u64, Vec<[u64; 5]>) {
     rig.pages[2].up.cut(now, 1.0);
     rig.pages[2].down.stall(now, 0.4);
     rig.ticks(300);
-    // Every datagram a page was handed was one it could read, whatever was done to the line.
-    assert!(rig.pages.iter().all(|p| p.refused == 0));
+    // Every datagram a page was handed was one it could read, whatever was done to the line: the
+    // rig fails on one that was not.
     assert_eq!(rig.room.stats().malformed, 0);
     let pages = rig.pages.iter().map(|p| {
         let (snapshot, input) = p.client.ticks();
@@ -198,4 +198,16 @@ fn a_server_tick_that_comes_late_is_not_made_up() {
     rig.ticks(30);
     assert_eq!(rig.room.tick(), 91, "and then a tick a tick");
     assert!((rig.now - 3.5).abs() < 0.04);
+}
+
+/// The rig is no place for a page to refuse what it was sent and the test to pass all the same.
+#[test]
+#[should_panic(expected = "a page reads every datagram the room sent it")]
+fn a_datagram_a_page_refuses_fails_the_test() {
+    let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
+    rig.join(Shape::clean(20.0));
+    rig.ticks(30);
+    let now = rig.now;
+    rig.pages[0].down.send(now, &[]);
+    rig.ticks(3);
 }

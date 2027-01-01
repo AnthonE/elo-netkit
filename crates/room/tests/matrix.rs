@@ -139,7 +139,6 @@ struct Measured {
     biggest: usize,
     stats: Stats,
     seated: bool,
-    refused: u64,
 }
 
 fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured {
@@ -169,7 +168,6 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
         biggest: 0,
         stats: Stats::default(),
         seated: false,
-        refused: 0,
     };
     // When each pick was told, by its number; and the time of each tick stepped.
     let (mut told, mut picks, mut stepped) = (vec![], 0u32, vec![0.0]);
@@ -251,7 +249,6 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
     m.biggest = p.down.biggest.max(p.up.biggest);
     m.stats = *rig.room.stats();
     m.seated = rig.room.who(p.seat) == Some(Who::Person) && rig.room.game().here[p.seat];
-    m.refused = p.refused;
     assert_eq!(rig.room.game().picks, picks, "each act of the witness's once");
     m
 }
@@ -419,7 +416,7 @@ impl Measured {
     fn holds(&self, b: &Bounds, seed: u64) {
         let n = format!("{}, seed {seed}", self.name);
         // Nobody is removed, refused or kept from anything for their line or their page.
-        assert!(self.seated && self.refused == 0, "{n}: still seated, and every datagram read");
+        assert!(self.seated, "{n}: still seated");
         assert_eq!(self.unheard + self.missed, 0, "{n}: every event heard");
         assert!(self.down < 1_300.0 && self.up < 600.0 && self.biggest < 200, "{n}: {} B/s down", self.down);
         assert_eq!(at(&self.corrections, 0.99), 0.0, "{n}: 99 of 100 snapshots change nothing");
@@ -535,7 +532,7 @@ fn a_fault_on_one_line_is_nobody_elses() {
             }
         }
         let p = &rig.pages[other];
-        assert_eq!((p.stood_in(), corrected, p.refused), (0, 0.0, 0), "{}: the other player", l.name);
+        assert_eq!((p.stood_in(), corrected), (0, 0.0), "{}: the other player", l.name);
         assert_eq!(rig.room.who(rig.pages[me].seat), Some(Who::Person), "{}: still seated", l.name);
         assert_eq!(rig.room.people(), 2);
     }

@@ -106,7 +106,7 @@ impl Link {
     }
 
     /// Nothing lands for `secs` from `now`: what is on its way and what is sent meanwhile waits,
-    /// and lands together when it is over, in the order it would have.
+    /// and lands together when it is over, in the order it was sent.
     pub fn stall(&mut self, now: f64, secs: f64) {
         self.stalled = now + secs;
         for g in &mut self.going {
@@ -153,6 +153,10 @@ impl Link {
     }
 }
 
+/// Whatever was done to its line, a page is handed only what the room sent it: one it refuses
+/// fails the test it is in, as a packet of a page's that the room refuses does.
+const READS: &str = "a page reads every datagram the room sent it";
+
 /// How a page is not running.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asleep {
@@ -177,9 +181,8 @@ pub struct Page<G: Game> {
     /// For every tick stepped since this page's first input landed: how long before the step its
     /// input was there (ms), or `None` where the server had to stand in for it.
     pub early: Vec<Option<f32>>,
-    /// Frames made, and the datagrams the page would not read (none, ever, on any line).
+    /// Frames made.
     pub frames: u64,
-    pub refused: u64,
 }
 
 impl<G: Game> Page<G> {
@@ -268,7 +271,6 @@ impl<G: Game> Rig<G> {
             landed: vec![],
             early: vec![],
             frames: 0,
-            refused: 0,
         });
         k
     }
@@ -377,7 +379,7 @@ impl<G: Game> Rig<G> {
             Some((until, how)) if now < until - 1e-9 => {
                 if how == Asleep::Hidden {
                     while let Some((at, b)) = p.down.take(now) {
-                        p.refused += u64::from(p.client.receive(&b, at).is_err());
+                        p.client.receive(&b, at).expect(READS);
                     }
                 }
                 return;
@@ -386,14 +388,13 @@ impl<G: Game> Rig<G> {
             None => {}
         }
         while let Some((at, b)) = p.down.take(now) {
-            p.refused += u64::from(p.client.receive(&b, if read_late { now } else { at }).is_err());
+            p.client.receive(&b, if read_late { now } else { at }).expect(READS);
         }
         let held = (self.held)(p.seat, p.client.ticks().1);
         if p.client.update(now, held) {
             let mut buf = [0; 1200];
-            if let Some(n) = p.client.packet(now, &mut buf) {
-                p.up.send(now, &buf[..n]);
-            }
+            let n = p.client.packet(now, &mut buf).expect("a page with input to send writes its packet");
+            p.up.send(now, &buf[..n]);
         }
     }
 }
