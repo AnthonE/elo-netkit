@@ -196,6 +196,11 @@ impl<G: Game> Page<G> {
         self.asleep = Some((now + secs, Asleep::Frozen));
     }
 
+    /// Its frames come `secs` later from here on: where in a tick they fall.
+    pub fn shift(&mut self, secs: f64) {
+        self.next += secs;
+    }
+
     /// Back at its next frame.
     pub fn wake(&mut self) {
         if let Some(a) = &mut self.asleep {
