@@ -253,6 +253,37 @@ fn a_way_up_that_grew_longer_or_is_full_is_sent_every_tick() {
     }
 }
 
+/// Not put right: a way down that grew half a second longer at once, and stays so, reads from
+/// the acks as a wait does, and is sent one tick in four for as long as it is so, which shortens
+/// nothing. What would be right is every tick again within seconds, which this holds the line to.
+/// (Taking a wait that sending less has not moved in five seconds for the line's new length does
+/// that, and was not kept: a line that carries just what one tick in four is, and one that is
+/// full whatever is sent, hold their waits as steady, were sent every tick again, and heard
+/// their events far later for it.)
+#[test]
+#[ignore = "a way down that grew half a second longer for good is sent one tick in four for good"]
+fn a_way_down_that_grew_longer_for_good_is_sent_every_tick_again_in_seconds() {
+    println!("way down: ticks held of 1,800, of the last 1,500, and age (ms) half and most");
+    let mut worst = 0;
+    for (name, shape) in [
+        ("600 ms longer", Shape::clean(630.0)),
+        ("600 ms longer, ±100, 3% lost", Shape::lossy(630.0, 100.0, 0.03)),
+        ("2 s longer", Shape::clean(2_030.0)),
+    ] {
+        let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+        let p = rig.join(NEAR);
+        play(&mut rig, 10.0);
+        rig.pages[p].down.shape = shape;
+        play(&mut rig, 10.0);
+        let soon = rig.room.stats().ticks_held;
+        let had = play(&mut rig, 50.0).remove(p);
+        let held = rig.room.stats().ticks_held;
+        println!("{name:<30} {held:4} {:4} {:5.0} {:5.0}", held - soon, had.age(0.5), had.age(1.0));
+        worst = worst.max(held - soon);
+    }
+    assert_eq!(worst, 0, "ticks held after ten seconds");
+}
+
 /// Whoever takes a seat is measured on their own line: after a player 60 ms away, one a second
 /// away is sent every tick.
 #[test]

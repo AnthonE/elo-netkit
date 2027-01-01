@@ -314,7 +314,8 @@ impl<G: Game> Replica<G> {
     /// the browser froze) is not behind for that, since silence is no queue, and is sent all
     /// it was; nor is one whose way up is slow, long or full, where nothing of the room's waits.
     /// (A way down that grew half a second longer at once reads the same as a queue from here,
-    /// and is sent less for as long as it is so.)
+    /// and is sent less for as long as it is so, to the end of the match if it is: the least
+    /// round trip is never learned again.)
     pub fn behind(&self) -> bool {
         self.behind
     }

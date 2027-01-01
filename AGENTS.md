@@ -169,7 +169,7 @@ needs changing.
   those ticks. A line that is far, fades or goes for a while, a slow way up
   and a tab out of view are not that, and are sent every tick. A way down
   that grew half a second longer at once reads the same, and is sent less
-  for as long as it is so. A line that carries less than about half of the
+  for as long as it is so, to the end of the match if it stays. A line that carries less than about half of the
   match (more at 60 ticks a second) is still seconds behind: send less
   (fewer entities in `view`, fewer bits in `Entity`).
 - Something was dropped, refused or cut off, and you want to know what:
