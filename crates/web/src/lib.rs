@@ -91,6 +91,11 @@ impl<G: Game> Door<G> {
         self.client.act(G::Act::from_floats(&self.floats))
     }
 
+    /// The same seat is being taken back on a new line: the acts still held are kept for it.
+    pub fn resume(&mut self) {
+        self.client.resume();
+    }
+
     pub fn packet(&mut self, now: f64) -> usize {
         self.client.packet(now, &mut self.bytes).unwrap_or(0)
     }
@@ -244,6 +249,10 @@ macro_rules! export {
             #[unsafe(no_mangle)]
             pub extern "C" fn nk_act() -> i32 {
                 with(|d| d.act() as i32)
+            }
+            #[unsafe(no_mangle)]
+            pub extern "C" fn nk_resume() {
+                with(|d| d.resume())
             }
             #[unsafe(no_mangle)]
             pub extern "C" fn nk_packet(now: f64) -> u32 {

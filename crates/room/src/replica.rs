@@ -173,6 +173,33 @@ impl<G: Game> Replica<G> {
         (self.event_first, self.event_next, self.missed, self.gap_room) = (0, 0, 0, GAP_ROOM);
     }
 
+    /// What this player is not known to have heard, as their line is given up for a new one:
+    /// the events waiting that are not known to have arrived, and then what is already counted
+    /// as missed (a count not yet told, or told in a word of a gap that never arrived). The
+    /// first is not yet in any count of the dropped; the second is.
+    pub fn unheard(&self) -> (u32, u32) {
+        let (mut events, mut counted) = (0u32, self.missed);
+        let mut n = self.event_first;
+        while n != self.event_next {
+            let e = &self.events[usize::from(n) % OUTBOX];
+            if e.post != Post::Got {
+                if e.gap > 0 {
+                    counted = counted.saturating_add(e.gap);
+                } else {
+                    events += 1;
+                }
+            }
+            n = n.wrapping_add(1);
+        }
+        (events, counted)
+    }
+
+    /// `n` events already counted as dropped are owed to the player again as a gap: the word
+    /// of them went on a line that has gone.
+    pub fn owe(&mut self, n: u32) {
+        self.missed = self.missed.saturating_add(n);
+    }
+
     /// Events waiting.
     pub fn waiting(&self) -> usize {
         usize::from(self.event_next.wrapping_sub(self.event_first))

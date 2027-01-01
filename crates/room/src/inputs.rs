@@ -88,6 +88,15 @@ impl<G: Game> Inputs<G> {
         acts.saturating_mul(Self::ACT_COST)
     };
 
+    /// The player is on a new line: the inputs held were the old one's, and so was its clock.
+    /// Their acts are as they were: those done stay done, those waiting wait, the next is
+    /// numbered after them and the seat's pace goes on, so a page that sends again what it
+    /// still holds has each done once, and a new line is no way past the pace.
+    pub fn new_line(&mut self) {
+        self.held = [(0, G::Input::default()); SLOTS as usize];
+        (self.last, self.missed_run, self.missed, self.echo) = (G::Input::default(), 0, 0, (0, 0));
+    }
+
     /// A packet that came at `now_us`, with tick `next` about to be stepped (1 or later).
     ///
     /// What it could not use is said, for the room to count: nothing here is dropped unseen.

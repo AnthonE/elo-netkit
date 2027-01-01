@@ -263,19 +263,26 @@ impl<G: Game> Room<G> {
 
     /// The player in `seat` is on a new line (whether or not the seat was on
     /// [`hold`](Self::hold)): everything is told again from the start, as to a page that knows
-    /// nothing, and the count of what they did not hear while away goes first
-    /// ([`Game::retell`] follows it). What they are in the game is as they left it. False if
-    /// nobody holds that seat.
+    /// nothing, and the count of what they are not known to have heard goes first ([`Game::retell`]
+    /// follows it): what was told while they were away, and what was waiting for them when the
+    /// old line was given up, whether or not that line had been found gone by then. (An event
+    /// that did arrive on the old line's last moments and was never acked is in the count too:
+    /// counted once too often, never passed over.) What they are in the game is as they left
+    /// it, and so is the count of their acts: one their page still holds is done once, whichever
+    /// line it comes on. False if nobody holds that seat.
     pub fn back(&mut self, seat: usize) -> bool {
         let s = &mut self.seats[seat];
         if s.who != Some(Who::Person) {
             return false;
         }
-        // A new page counts its acts from the start, and acks nothing of the old one's.
-        s.inputs = Inputs::default();
+        // What they held on the old line is not held on the new; their acts go on as numbered.
+        s.inputs.new_line();
+        let (waiting, counted) = s.replica.unheard();
         s.replica.reset();
-        if s.unheard > 0 {
-            s.replica.miss(s.unheard, &mut self.stats);
+        s.replica.owe(counted);
+        let unheard = s.unheard.saturating_add(waiting);
+        if unheard > 0 {
+            s.replica.miss(unheard, &mut self.stats);
         }
         (s.away, s.unheard) = (false, 0);
         true

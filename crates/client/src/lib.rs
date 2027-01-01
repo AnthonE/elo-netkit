@@ -137,6 +137,8 @@ pub struct Client<G: Game> {
     newest: u32,
     acts: VecDeque<Stamped<G::Act>>,
     act_seq: u16,
+    /// The next new stream is the same seat on a new line ([`resume`](Self::resume)).
+    resuming: bool,
 
     me_kept: [(u32, Words); ME_KEPT as usize],
     /// The server's last word on the player, and the tick it was for.
@@ -173,6 +175,7 @@ impl<G: Game> Client<G> {
             newest: 0,
             acts: VecDeque::with_capacity(ACTS),
             act_seq: 0,
+            resuming: false,
             me_kept: [(0, [0; MAX_FIELDS]); ME_KEPT as usize],
             told: None,
             predicted: [(0, G::Me::default()); HISTORY],
@@ -209,7 +212,19 @@ impl<G: Game> Client<G> {
 
         // All of it is good.
         if fresh {
+            // Acts still held are for the seat this client had, and are let go with it, unless
+            // it is the same seat on a new line ([`resume`](Self::resume)): then those the
+            // server has not done are sent again, under the numbers they have.
             self.start_over();
+            if !std::mem::take(&mut self.resuming) {
+                self.acts.clear();
+            }
+            while self.acts.front().is_some_and(|a| h.act_next.wrapping_sub(a.seq) as i16 > 0) {
+                self.acts.pop_front();
+            }
+            // The next act is numbered as the server counts them: from the start in a new seat,
+            // and on from those done in one taken back.
+            self.act_seq = self.acts.back().map_or(h.act_next, |a| a.seq.wrapping_add(1));
         }
         self.ack.commit(h.stream, verdict, h.tick);
         // One that came before an earlier one is kept, whatever its number past the next, so
@@ -307,7 +322,7 @@ impl<G: Game> Client<G> {
         if r.overflowed() { Err(DecodeError::Truncated) } else { Ok(()) }
     }
 
-    /// A new seat: nothing held is of this match.
+    /// A new seat: nothing held is of this match. (But the acts: the caller's to keep or not.)
     fn start_over(&mut self) {
         self.clock = Clock::new(G::TICK_HZ);
         self.newest = 0;
@@ -320,8 +335,20 @@ impl<G: Game> Client<G> {
         self.events.clear();
         self.early.fill(None);
         self.event_next = 0;
-        self.acts.clear();
-        self.act_seq = 0;
+    }
+
+    /// The line has gone and the same seat is being taken back on another (the server keeps it:
+    /// [`Game::HOLD_SECS`]). When the new line's first datagram comes, everything is learnt
+    /// again from it as for any new seat, but the acts this client still holds are kept, and go
+    /// on being sent until the server says they are done: each is done once, though the line it
+    /// was first sent on is gone. Without this they are let go, as for a seat in another match.
+    pub fn resume(&mut self) {
+        self.resuming = true;
+    }
+
+    /// Acts made and not yet known to be done.
+    pub fn acts_waiting(&self) -> usize {
+        self.acts.len()
     }
 
     /// The server's word on the player at `tick`: what they've done since is done again from there.
