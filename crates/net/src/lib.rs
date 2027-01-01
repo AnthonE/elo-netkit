@@ -74,10 +74,18 @@ pub struct Server {
     pub udp: u16,
     /// Its own certificate's hash, as pages are given it.
     pub cert: Option<String>,
+    door: Door,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
+type Door = Arc<wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>>;
+
 impl Server {
+    /// Connections QUIC holds now: players, handshakes, and those still closing.
+    pub fn connections(&self) -> usize {
+        self.door.open_connections()
+    }
+
     /// Stops taking players and closes every line.
     pub fn stop(&self) {
         let _ = self.stop.send(true);
@@ -86,6 +94,7 @@ impl Server {
 
 struct Site<G: Game> {
     rooms: Arc<Rooms<G>>,
+    door: Door,
     cert: CertHash,
     udp: u16,
     host: Option<String>,
@@ -140,10 +149,10 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
     ));
 
     let rooms = Arc::new(Rooms::<G>::new(config.rooms.max(1), config.bots, config.limits));
-    tokio::spawn(take_players(door, rooms.clone(), Admission::new(config.limits), stopped.clone()));
+    tokio::spawn(take_players(door.clone(), rooms.clone(), Admission::new(config.limits), stopped.clone()));
 
     let pinned = cert.read().ok().and_then(|c| c.clone());
-    let site = Arc::new(Site { rooms, cert, udp, host: config.host });
+    let site = Arc::new(Site { rooms, door: door.clone(), cert, udp, host: config.host });
     let mut app = Router::new()
         .route("/netkit.json", get(netkit_json::<G>))
         .route("/status.json", get(status_json::<G>))
@@ -169,20 +178,31 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
             tracing::error!("the page's server stopped: {e}");
         }
     });
-    Ok(Server { http, udp, cert: pinned, stop })
+    Ok(Server { http, udp, cert: pinned, door, stop })
 }
 
+/// Takes connections as `admission` allows, each to its session, until the server stops.
+///
+/// What QUIC really holds is counted apart from the admission's passes: a connection whose task
+/// gave its pass back but which lives on (one still closing, for three probe timeouts; or a driver
+/// stuck in its handshake, as wtransport's was before the revision `Cargo.toml` pins) still counts
+/// against [`Limits::quic_connections`], so nothing a peer does piles connections up unseen.
 async fn take_players<G: Game>(
-    door: Arc<wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>>,
+    door: Door,
     rooms: Arc<Rooms<G>>,
     admission: Arc<Admission>,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
+    let ceiling = admission.limits().quic_connections as usize;
     loop {
         let incoming = tokio::select! {
             i = door.accept() => i,
             _ = stopped.changed() => break,
         };
+        if door.open_connections() >= ceiling {
+            incoming.refuse();
+            continue;
+        }
         let mut pass =
             match admission.admit(incoming.remote_address().ip(), incoming.remote_address_validated()) {
                 Verdict::Admit(pass) => pass,
@@ -232,6 +252,8 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
     Json(json!({
         "players": rooms.iter().map(people).sum::<usize>(),
         "max_players": s.rooms.seats(),
+        // What QUIC holds: players, handshakes under way, and connections still closing.
+        "connections": s.door.open_connections(),
         // A room asked for by its code is its players' business: it is counted and not named.
         "rooms": rooms.iter().map(|r| json!({
             "room": (!r.private).then_some(&r.code),
