@@ -266,15 +266,37 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
     }))
 }
 
-/// Runs `serve` until Ctrl-C.
+/// Runs `serve` until it is asked to stop: Ctrl-C, or SIGTERM, which is how systemd, Docker and
+/// `kill` ask. Either way it stops seating players and closes every line with its reason, so a
+/// page learns at once what a deploy would otherwise leave it ten seconds of silence to work out.
 pub fn run<G: Game>(config: Config, up: impl FnOnce(&Server)) -> anyhow::Result<()> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
         let server = serve::<G>(config).await?;
+        // Listened for before anyone is told it is up: whoever hears that may ask it to stop.
+        let asked = asked_to_stop()?;
         up(&server);
-        tokio::signal::ctrl_c().await?;
+        asked.await;
         server.stop();
         tokio::time::sleep(Duration::from_millis(200)).await;
         Ok(())
+    })
+}
+
+/// Done when the process is asked to stop. The signals are taken from when this is called, not
+/// from when it is waited on.
+fn asked_to_stop() -> std::io::Result<impl Future<Output = ()>> {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
     })
 }
 
