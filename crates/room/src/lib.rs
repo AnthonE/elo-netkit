@@ -34,6 +34,9 @@ pub struct Stats {
     /// or no record they are known to have is still kept to go against (their acks take longer
     /// than the 64 to 128 records the oldest kept one is behind).
     pub records_whole: u64,
+    /// Ticks a player's own state went whole with one sent before it: no state they are known
+    /// to have was within the 64 ticks kept (their acks take two seconds at 30 Hz).
+    pub own_whole: u64,
     /// Events there was no room to keep: for a player with [`OUTBOX`] waiting already (one who
     /// has answered nothing for a long while), past what one step may tell, or while their seat
     /// was kept for them with no line to hear on ([`Room::hold`]). Each is counted for every

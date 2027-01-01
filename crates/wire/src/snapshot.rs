@@ -77,8 +77,8 @@ pub const fn kept_number(count: u32, slot: usize) -> Option<u32> {
 }
 
 /// Ticks of the player's own states kept, and the bits that say which one a change is against.
-pub const ME_KEPT: u32 = 32;
-pub const ME_BACK_BITS: u32 = 5;
+pub const ME_KEPT: u32 = 64;
+pub const ME_BACK_BITS: u32 = 6;
 /// Events are numbered as they are told to a player, and go in runs: a count, the first one's
 /// number, then each one's age in ticks, whether it is a gap, and the gap's size or the event. A
 /// count of zero ends the runs.

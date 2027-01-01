@@ -440,7 +440,7 @@ impl<G: Game> Replica<G> {
             let mut events = (self.event_first, self.event_first);
             let mut again = events;
             if part == 0 {
-                self.write_me(&mut w, now, me);
+                self.write_me(&mut w, now, me, stats);
                 (events, again) = self.write_events(&mut w, now, self.queue.is_empty(), stats);
             }
             self.held[k * Self::HELD..][..Self::HELD].fill(0);
@@ -487,7 +487,7 @@ impl<G: Game> Replica<G> {
         }
     }
 
-    fn write_me(&mut self, w: &mut BitWriter<'_>, now: u32, me: &G::Me) {
+    fn write_me(&mut self, w: &mut BitWriter<'_>, now: u32, me: &G::Me, stats: &mut Stats) {
         let cur = record::pack(me);
         let base = self.me[(self.me_base % ME_KEPT) as usize];
         let back = now - self.me_base;
@@ -498,6 +498,7 @@ impl<G: Game> Replica<G> {
             record::write::<G::Me>(w, &cur, &base.1);
         } else {
             record::write::<G::Me>(w, &cur, &[0; MAX_FIELDS]);
+            stats.own_whole += u64::from(self.seq > 0);
         }
         self.me[(now % ME_KEPT) as usize] = (now, cur);
     }

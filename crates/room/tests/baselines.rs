@@ -14,6 +14,8 @@ use rig::{Rig, Shape};
 
 record! { struct Mover { x: range(-50.0, 50.0, 14), y: range(-50.0, 50.0, 14), facing: angle(8), hue: bits(5), score: int(12) } }
 
+record! { struct Own { x: float, y: float } }
+
 /// Forty things that all move every tick, in everyone's sight; a score of theirs changes now and
 /// then. At `HZ` ticks a second.
 struct Herd<const HZ: u32>(u32);
@@ -40,7 +42,7 @@ impl<const HZ: u32> Game for Herd<HZ> {
     const MAX_ENTITIES: usize = 64;
     type Input = ();
     type Act = ();
-    type Me = ();
+    type Me = Own;
     type Entity = Mover;
     type Event = ();
 
@@ -53,7 +55,9 @@ impl<const HZ: u32> Game for Herd<HZ> {
     fn view(&self, _: usize, see: &mut View<'_, Mover>) {
         (0..HERD).for_each(|k| see.put(k, &self.mover(k)));
     }
-    fn me(&self, _: usize) {}
+    fn me(&self, _: usize) -> Own {
+        Own { x: self.0 as f32 * 0.1, y: 1.0 }
+    }
     fn hash(&self) -> u64 {
         u64::from(self.0)
     }
@@ -63,7 +67,7 @@ impl<const HZ: u32> Game for Herd<HZ> {
 /// carries it (their input is on time: only what the server knows they have is late). Bytes a
 /// tick and bits a record (a datagram's, over the records in it) once the match has settled,
 /// and whether the page has every mover as the server had it at the end.
-fn cost<const HZ: u32>(lag: usize, secs: u32) -> (f64, f64, f64) {
+fn cost<const HZ: u32>(lag: usize, secs: u32) -> (f64, f64, f64, u64) {
     let mut room = Room::<Herd<HZ>>::new(11, false);
     let seat = room.join().unwrap();
     let mut client = Client::<Herd<HZ>>::new();
@@ -104,6 +108,7 @@ fn cost<const HZ: u32>(lag: usize, secs: u32) -> (f64, f64, f64) {
         bytes / f64::from(secs * HZ),
         bytes * 8.0 / records,
         (s.records_whole - from.records_whole) as f64 / records,
+        s.own_whole - from.own_whole,
     )
 }
 
@@ -112,7 +117,7 @@ fn bytes_a_tick_against_ack_lag() {
     println!(
         "ack lag in ticks (ms at 30 Hz, at 60): bytes a tick, bits a record, share whole at 30 Hz; at 60 Hz"
     );
-    let mut last: Option<[(f64, f64, f64); 2]> = None;
+    let mut last: Option<[(f64, f64, f64, u64); 2]> = None;
     for lag in [0, 2, 4, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 72, 80, 96, 112, 128, 160] {
         let at = [cost::<30>(lag, 30), cost::<60>(lag, 30)];
         let ms = |hz: f64| lag as f64 * 1000.0 / hz;
@@ -130,6 +135,8 @@ fn bytes_a_tick_against_ack_lag() {
         for (k, now) in at.iter().enumerate() {
             // While the ack is back within 64 records nothing goes whole: two seconds at 30 Hz.
             assert!(lag > 64 || now.2 == 0.0, "lag {lag}: {:.2} of the records went whole", now.2);
+            // Nor the player's own state, while it is back within the 64 ticks kept of that.
+            assert!(lag > 48 || now.3 == 0, "lag {lag}: their own state went whole {} times", now.3);
             // And no step along the curve is a cliff: the next lag costs a few bytes more.
             if let Some(last) = last {
                 assert!(
