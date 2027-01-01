@@ -4,9 +4,7 @@
 //! [`count`] to prove that a region performs zero heap operations. This works in release builds too,
 //! unlike debug-only guards.
 //!
-//! The server installs it as well and marks each match tick as a hot region with [`set_hot`]. Any
-//! heap operation inside a hot region increments [`violations`], which `/status` reports. It does
-//! not panic, because panicking inside an allocator would abort the process.
+//! Only tests install it: the server runs on the system's allocator, and counts nothing.
 //!
 //! Tracking is per thread. A const-initialised thread-local `Cell` never allocates, so checking the
 //! flag is free when tracking is off.
@@ -16,10 +14,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Wraps the system allocator and counts allocations, reallocations and frees made while the
-/// current thread is inside a hot region.
+/// current thread is inside a hot region ([`count`]).
 pub struct CountingAlloc;
 
 thread_local! {
@@ -27,20 +24,16 @@ thread_local! {
     static COUNT: Cell<u64> = const { Cell::new(0) };
 }
 
-static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
-
 #[inline]
 fn note() {
     // `try_with`: the allocator may run while thread-locals are being torn down.
-    let hot = HOT.try_with(Cell::get).unwrap_or(false);
-    if hot {
+    if HOT.try_with(Cell::get).unwrap_or(false) {
         let _ = COUNT.try_with(|c| c.set(c.get() + 1));
-        VIOLATIONS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 // SAFETY: every method forwards to `System` with the caller's arguments unchanged; the only extra
-// work is bumping thread-local and atomic counters, which never allocate.
+// work is bumping a thread-local counter, which never allocates.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         note();
@@ -76,19 +69,6 @@ pub fn count<R>(f: impl FnOnce() -> R) -> (R, u64) {
     let after = COUNT.with(Cell::get);
     HOT.with(|h| h.set(was_hot));
     (out, after - before)
-}
-
-/// Marks the current thread as inside (`true`) or outside (`false`) a hot region. The shard runtime
-/// calls this around every tick.
-#[inline]
-pub fn set_hot(on: bool) {
-    let _ = HOT.try_with(|h| h.set(on));
-}
-
-/// Total heap operations seen inside hot regions, on any thread, since process start.
-#[inline]
-pub fn violations() -> u64 {
-    VIOLATIONS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
