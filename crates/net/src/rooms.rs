@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use netkit_room::{Room, rules};
 use netkit_sim::Game;
-use netkit_sim::rng::splitmix64;
 use tokio::sync::oneshot;
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
@@ -75,16 +74,25 @@ pub struct Rooms<G: Game> {
     open: Mutex<BTreeMap<String, Handle>>,
     most: usize,
     bots: bool,
-    made: AtomicU64,
-    seed: u64,
+    /// Where seeds and names are drawn: the operating system.
+    random: Source,
     _of: std::marker::PhantomData<fn() -> G>,
+}
+
+/// Fills a buffer with bytes nobody could have guessed, or says it can't.
+type Source = fn(&mut [u8]) -> bool;
+
+fn os(buf: &mut [u8]) -> bool {
+    getrandom::fill(buf).is_ok()
 }
 
 impl<G: Game> Rooms<G> {
     pub fn new(most: usize, bots: bool) -> Self {
-        let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.as_nanos() as u64);
-        let open = Mutex::new(BTreeMap::new());
-        Self { open, most, bots, made: AtomicU64::new(0), seed, _of: std::marker::PhantomData }
+        Self::drawing(most, bots, os)
+    }
+
+    fn drawing(most: usize, bots: bool, random: Source) -> Self {
+        Self { open: Mutex::new(BTreeMap::new()), most, bots, random, _of: std::marker::PhantomData }
     }
 
     /// A room for a player who asked for `code`, or for anyone's (an empty code): the fullest with
@@ -107,8 +115,17 @@ impl<G: Game> Rooms<G> {
             Some(r) => r.clone(),
             None if open.len() >= self.most => return Err(Full::Server),
             None => {
-                let seed = splitmix64(self.seed ^ self.made.fetch_add(1, Ordering::Relaxed));
-                let name = if code.is_empty() { name(seed, &open) } else { code.to_string() };
+                // Every die of the match follows from its seed, and its name is told to anyone:
+                // so each is drawn from the operating system, and neither from the other. Nothing
+                // a player can learn (when the server started, how many rooms it has made, what
+                // they are called) says how a match will roll.
+                let random = self.random;
+                let name = |_| if code.is_empty() { name(random, &open) } else { Some(code.to_string()) };
+                let Some((seed, name)) = seed(random).and_then(|s| Some((s, name(s)?))) else {
+                    // Never the clock instead: better no room than one whose dice can be worked out.
+                    tracing::error!("the operating system gave no randomness: no room was opened");
+                    return Err(Full::Server);
+                };
                 let r = self.start(name, !code.is_empty(), seed);
                 open.insert(r.code.clone(), r.clone());
                 r
@@ -157,16 +174,37 @@ impl<G: Game> Rooms<G> {
     }
 }
 
-/// Four letters nobody has, easy to read out.
-fn name(mut seed: u64, open: &BTreeMap<String, Handle>) -> String {
-    loop {
-        seed = splitmix64(seed);
-        let s: String =
-            (0..4).map(|k| b"abcdefghjkmnpqrstuvwxyz"[(seed >> (k * 8)) as usize % 23] as char).collect();
-        if !open.contains_key(&s) {
-            return s;
+/// A match's seed: eight bytes of `random`, and nothing else.
+fn seed(random: Source) -> Option<u64> {
+    let mut b = [0; 8];
+    random(&mut b).then(|| u64::from_le_bytes(b))
+}
+
+const LETTERS: &[u8; 23] = b"abcdefghjkmnpqrstuvwxyz";
+
+/// Four letters nobody has, easy to read out: drawn on their own, so a room's name says nothing of
+/// its seed. `None` if `random` fails.
+fn name<T>(random: Source, open: &BTreeMap<String, T>) -> Option<String> {
+    // The most a byte may be and still give each letter the same chance.
+    const FAIR: u8 = (256 / LETTERS.len() * LETTERS.len()) as u8;
+    let mut s = String::with_capacity(4);
+    // (A byte is unfair once in 85, and a name taken far less often than that.)
+    for _ in 0..10_000 {
+        let mut b = [0; 1];
+        if !random(&mut b) {
+            return None;
+        }
+        if b[0] < FAIR {
+            s.push(LETTERS[usize::from(b[0]) % LETTERS.len()] as char);
+        }
+        if s.len() == 4 {
+            if !open.contains_key(&s) {
+                return Some(s);
+            }
+            s.clear();
         }
     }
+    None
 }
 
 /// A room's thread: what came in, a step, what goes out, and sleep until the next.
@@ -232,5 +270,106 @@ fn run<G: Game>(mut room: Room<G>, mail: &Receiver<ToRoom>, gauge: &Gauge) {
             thread::sleep(next - now);
         }
         next += period;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    use netkit_room::toy::Toy;
+
+    use super::*;
+
+    thread_local! {
+        /// Bytes for a test's source to hand out, in order, and how many it has.
+        static SCRIPT: RefCell<(Vec<u8>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    }
+
+    fn scripted(buf: &mut [u8]) -> bool {
+        SCRIPT.with_borrow_mut(|(bytes, at)| {
+            let Some(next) = bytes.get(*at..*at + buf.len()) else { return false };
+            buf.copy_from_slice(next);
+            *at += buf.len();
+            true
+        })
+    }
+
+    /// A seed and then a name, as a new room draws them, from these bytes.
+    fn draw(bytes: &[u8]) -> Option<(u64, String)> {
+        SCRIPT.set((bytes.to_vec(), 0));
+        let s = seed(scripted)?;
+        Some((s, name(scripted, &BTreeMap::<String, ()>::new())?))
+    }
+
+    #[test]
+    fn a_rooms_name_is_drawn_apart_from_its_seed() {
+        let bytes: Vec<u8> = (0..40).map(|k| k * 5 + 1).collect();
+        let (s, n) = draw(&bytes).unwrap();
+        assert_eq!(
+            s,
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            "the seed is the bytes drawn for it"
+        );
+        // Another seed under the same name, and another name over the same seed.
+        let mut other = bytes.clone();
+        other[..8].fill(0xEE);
+        assert_eq!(draw(&other).unwrap().1, n);
+        other = bytes.clone();
+        other[8..].iter_mut().for_each(|b| *b ^= 0x55);
+        let (s2, n2) = draw(&other).unwrap();
+        assert_eq!(s2, s);
+        assert_ne!(n2, n);
+        // And the name is not what the seed used to make of itself.
+        let mut old = s;
+        let was: String = {
+            old = netkit_sim::rng::splitmix64(old);
+            (0..4).map(|k| LETTERS[(old >> (k * 8)) as usize % 23] as char).collect()
+        };
+        assert_ne!(n, was);
+    }
+
+    #[test]
+    fn a_name_is_four_of_the_letters_each_as_likely_and_nobody_elses() {
+        // Every byte there is, in turn: the three that would favour a letter are passed over.
+        SCRIPT.set(((0..=255).rev().collect(), 0));
+        let mut count = [0u32; 23];
+        for _ in 0..63 {
+            let n = name(scripted, &BTreeMap::<String, ()>::new()).unwrap();
+            assert_eq!(n.len(), 4);
+            n.bytes().for_each(|b| count[LETTERS.iter().position(|l| *l == b).expect("a letter")] += 1);
+        }
+        assert!(count.iter().all(|c| c.abs_diff(count[0]) <= 1), "{count:?}");
+        // One that is taken is passed over for the next.
+        SCRIPT.set((vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7], 0));
+        let taken = BTreeMap::from([("abcd".to_string(), ())]);
+        assert_eq!(name(scripted, &taken).unwrap(), "efgh");
+    }
+
+    #[test]
+    fn with_no_randomness_there_is_no_room_and_never_the_clock_instead() {
+        fn none(_: &mut [u8]) -> bool {
+            false
+        }
+        let rooms = Rooms::<Toy>::drawing(4, false, none);
+        assert_eq!(rooms.find("").err(), Some(Full::Server));
+        assert_eq!(rooms.find("ours").err(), Some(Full::Server));
+        assert!(rooms.list().is_empty());
+        assert_eq!(draw(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), None, "cut short is none, not a shorter one");
+    }
+
+    #[test]
+    fn the_operating_system_is_asked_and_no_two_draws_are_alike() {
+        let seeds: BTreeSet<u64> = (0..256).map(|_| seed(os).unwrap()).collect();
+        assert_eq!(seeds.len(), 256);
+        // Not a count, a clock or a hash of one: every bit is set in about half of them.
+        for bit in 0..64 {
+            let set = seeds.iter().filter(|s| *s >> bit & 1 == 1).count();
+            assert!((64..=192).contains(&set), "bit {bit} is set in {set} of 256");
+        }
+        let names: BTreeSet<String> =
+            (0..64).map(|_| name(os, &BTreeMap::<String, ()>::new()).unwrap()).collect();
+        assert!(names.len() > 60, "{} of 64 differ", names.len());
     }
 }

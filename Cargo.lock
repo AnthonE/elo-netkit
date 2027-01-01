@@ -675,6 +675,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "getrandom 0.4.4",
  "netkit-client",
  "netkit-room",
  "netkit-sim",
