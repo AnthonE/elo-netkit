@@ -123,9 +123,20 @@ needs changing.
   dials again by itself and takes the seat back (`match.away`, `onaway`,
   `onback`), and after the hold the seat is given up as before. `cargo play
   --hold 20` tries it without changing the game. Only a line that has gone
-  starts a hold: a slow or silent one is never touched. `match.close()`
-  leaves at once. A page that is reloaded or closed is a new player, and its
-  old seat stays taken until the hold is over.
+  starts a hold: a slow or silent one is never touched. While the line is
+  down and for a moment after, nothing is taken out of `match.things` (the
+  same objects stay), and an act made then, or just before, is done once
+  when the seat is back. Events told meanwhile are not sent: the page is
+  told how many (`missed`), and `retell` says what still holds.
+  `match.close()` leaves at once (with the line down, as soon as the page
+  can say so). A page that is reloaded or closed is a new player; it says it
+  is leaving as it goes, and if that is not heard its old seat stays taken
+  until the hold is over. An address with 8 seats kept for lines that went
+  (`--per-address`; this machine is let off) is seated nowhere new until one
+  is free: `connect` throws with `error.code` `address_seats` and the
+  seconds in `error.retry`. Taking a seat back is never refused for it.
+  `node e2e/hold.mjs URL` tries all this in a real browser against `cargo
+  play --hold 20`.
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0

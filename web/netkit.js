@@ -26,15 +26,21 @@
 // with no word). Before a server stops it says so: `match.onstopping(why, seconds)`, and
 // `match.stopping` after. `connect` throws an Error whose message is the reason, in the server's
 // words when it refused ("that room is full"); `error.code` is then its code ("room_full",
-// "server_full", "address_rooms", "not_answering", "stopping", "other_rules") and `error.retry`
-// the seconds to wait before asking again, when the server knows.
+// "server_full", "address_rooms", "address_seats", "not_answering", "stopping", "other_rules")
+// and `error.retry` the seconds to wait before asking again, when the server knows.
 //
 // A game that keeps seats (`HOLD_SECS` in its `impl Game`) gets its player back after a line
 // that dropped: the page dials again by itself, for as long as the seat is kept, and takes the
 // seat back with the token it was given. The match object is the same one throughout, and what
 // `frame()` returns goes on from where the server has it: `match.away` is true meanwhile,
-// `match.onaway(seconds)` and `match.onback()` say when. `onend` comes only if the seat could not
-// be had back in time. `match.close()` leaves for good: that seat is not kept.
+// `match.onaway(seconds)` and `match.onback()` say when. Nothing is taken out of `things` while
+// the line is down or for a moment after (the new line tells everything again, which takes a
+// round trip): what was drawn stays, as the same objects. An act made just before the line went,
+// or while it is down, is kept and done once when the seat is back. `onend` comes only if the
+// seat could not be had back in time. `match.close()` leaves for good: that seat is not kept
+// (called while the line is down, the page says so to the server as soon as it can be reached,
+// or the hold runs out, whichever is first). A page that is closed or reloaded says it is
+// leaving too, as it goes.
 
 const now = () => performance.now() / 1000;
 
@@ -84,6 +90,9 @@ export async function local(kit, { seed = Date.now(), bots = true, ping = 0, los
   worker.onerror = (e) => match.ended(`the match stopped: ${e.message}`);
   return match;
 }
+
+/** How long a line taken back has to show its things before those it doesn't are taken away. */
+const SETTLE = 0.5;
 
 /** How long a server has to answer when it is dialled, in seconds. */
 const DIAL = 10;
@@ -178,6 +187,25 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
   const { seat, room: code, token, hold = 0 } = first.answer;
   const match = await Match.on(kit, null, { seat, room: code, where: "online" });
 
+  // Leaving on purpose is said first, so the seat is not kept for someone who won't be back;
+  // then the line is closed, heard or not. Whether it was heard: the server hangs up when it
+  // hears, so a line that closed before this end closed it (and was not lost) was.
+  const leave = ({ wt, say, done }) => {
+    let hung = false;
+    const hang = () => {
+      hung = true;
+      try {
+        wt.close();
+      } catch {}
+    };
+    say({ leave: true }).then(done).catch(() => {});
+    setTimeout(hang, 250);
+    return wt.closed.then(
+      () => !hung,
+      () => false,
+    );
+  };
+
   /** Puts the match on a line that has just been dialled. */
   const take = ({ wt, said, say, done }) => {
     const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
@@ -185,17 +213,9 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
     const line = {
       // Never waits: a datagram there is no room for is one the next will cover.
       send: (b) => void (out.desiredSize > 0 && out.write(b).catch(() => {})),
-      // Leaving on purpose is said first, so the seat is not kept for someone who won't be
-      // back; then the line is closed, heard or not.
-      close: () => {
-        const hang = () => {
-          try {
-            wt.close();
-          } catch {}
-        };
-        say({ leave: true }).then(done).catch(() => {});
-        setTimeout(hang, 250);
-      },
+      // (Not heard, where the seat is kept: the line was already gone, or too slow. The seat
+      // would be kept for nobody, so the page dials once more to say it.)
+      close: () => void leave({ wt, say, done }).then((heard) => !heard && token && hold > 0 && again()),
     };
     match.line = line;
     (async () => {
@@ -241,20 +261,39 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
     );
   };
 
-  /** Dials again for the seat that is kept, until it is had or the hold is over. */
+  /**
+   * Dials again for the seat that is kept, until it is had or the hold is over. If the page
+   * leaves meanwhile (`match.close()`), it goes on only to say so: the seat is the page's until
+   * the server hears otherwise, and would be kept for nobody for the rest of the hold.
+   */
   const again = async () => {
+    if (dialling) return;
+    dialling = true;
+    try {
+      await back();
+    } finally {
+      dialling = false;
+    }
+  };
+  let dialling = false;
+  const back = async () => {
     const until = now() + hold;
-    match.away = true;
-    match.onaway?.(hold);
-    for (let pause = 0.25; match.open && now() < until; pause = Math.min(pause * 2, 2)) {
+    if (match.open) {
+      match.away = true;
+      match.onaway?.(hold);
+    }
+    for (let pause = 0.25; now() < until; pause = Math.min(pause * 2, 2)) {
       try {
         const next = await dial(kit, url, { room: code, seat, token, timeout: Math.min(DIAL, until - now()) });
-        if (!match.open) return void next.wt.close();
-        // The server tells it all again from the start, to a client that knows nothing: so
-        // that is what it is given. What was drawn stays up until the new one has caught up.
-        await match.renew(kit);
+        // (Nothing is waited on between the dial and here: the match is as it was found.)
+        if (!match.open) return void leave(next);
+        // The server tells it all again from the start, as to a client that knows nothing,
+        // and the client takes it so; but for the acts it still holds, which it is told to
+        // keep. What was drawn stays up until the new line has caught up (`frame`).
+        match.nk.nk_resume?.();
         take(next);
         match.away = false;
+        match.settling = { since: now(), seen: 0 };
         match.onback?.();
         return;
       } catch (e) {
@@ -269,6 +308,13 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
     match.ended("the connection was lost", "lost");
   };
 
+  // A page that is going (closed, reloaded, gone elsewhere) says so, as `close()` does: the
+  // server cannot tell a closed page from a lost line, and would keep the seat for it. (Not a
+  // page only put aside to come back to, nor a tab in the background: those are still here.)
+  globalThis.addEventListener?.("pagehide", (e) => {
+    if (!e.persisted && match.open) match.close();
+  });
+
   take(first);
   return match;
 }
@@ -279,6 +325,9 @@ class Match {
     const m = new Match();
     Object.assign(m, await open(kit.module), about, { line, open: true, onend: null, onmissed: null });
     Object.assign(m, { onstopping: null, stopping: null, away: false, onaway: null, onback: null });
+    // Set when the seat has just been taken back on a new line: since when, and when things
+    // were first shown on it.
+    m.settling = null;
     m.eventsMissed = 0;
     m.things = new Map();
     m.me = null;
@@ -317,7 +366,17 @@ class Match {
       this.#read(schema.entity, f, k + 1, thing);
       k += 1 + schema.entity.length;
     }
-    for (const id of gone) this.things.delete(id);
+    // While the line is down nothing new is known, and a line just taken up learns everything
+    // again over its first moments: until it has (half a second of things shown, or two with
+    // none to show), what was drawn is left as it was, not taken away to be made again.
+    let settled = !this.away;
+    if (settled && this.settling) {
+      const s = this.settling;
+      if (count && !s.seen) s.seen = t;
+      settled = s.seen ? t - s.seen > SETTLE : t - s.since > 4 * SETTLE;
+      if (settled) this.settling = null;
+    }
+    if (settled) for (const id of gone) this.things.delete(id);
     const events = [];
     while (nk.nk_event(t)) events.push(this.#read(schema.event, this.floats(), 0, {}));
     // What the server had no room to keep for this player it says so of, among the events.
@@ -330,17 +389,12 @@ class Match {
 
   /**
    * Does something once (the game's `Act`): it arrives once, in order. False if it wasn't taken,
-   * because the match hasn't begun or 32 are still on their way: ask again.
+   * because the match hasn't begun or 32 are still on their way: ask again. One taken while the
+   * line is down (`match.away`) waits, and is done when the seat is back.
    */
   act(what) {
     this.#write(this.schema.act, what);
     return !!this.nk.nk_act();
-  }
-
-  /** A new client for the same match: for a seat taken back on a new line. */
-  async renew(kit) {
-    Object.assign(this, await open(kit.module));
-    this.eventsMissed = 0;
   }
 
   /** How the connection is doing. */

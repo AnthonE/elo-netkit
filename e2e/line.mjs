@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { connect } from "../web/netkit.js";
 
-setTimeout(() => (console.error("the page's line: a test never finished"), process.exit(1)), 30_000);
+setTimeout(() => (console.error("the page's line: a test never finished"), process.exit(1)), 60_000);
 
 const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
 const text = (b) => new TextDecoder().decode(b);
@@ -16,8 +16,9 @@ const kit = { rules: "00000000000000aa", module: {} };
 const site = { rules: kit.rules, port: 4433, host: null, cert: null };
 
 // The game's module, as far as a match's line needs one: it takes what it is given and says
-// nothing. (`made` counts the instances: a match taken up again is on a new one.)
-const wasm = { made: 0, received: 0 };
+// nothing. (`made` counts the instances: a match taken up again is on the one it had, told to
+// keep its acts, `resumed`. `things` are the numbers `nk_frame` shows, each with x = its number.)
+const wasm = { made: 0, received: 0, resumed: 0, things: [] };
 globalThis.WebAssembly = {
   instantiate: async () => {
     wasm.made++;
@@ -28,6 +29,13 @@ globalThis.WebAssembly = {
     const exports = { memory, nk_bytes: none, nk_floats: () => 1 << 17, nk_schema: () => schema.length };
     for (const f of ["nk_update", "nk_packet", "nk_frame", "nk_event", "nk_health", "nk_act"]) exports[f] = none;
     exports.nk_receive = () => void wasm.received++;
+    exports.nk_resume = () => void wasm.resumed++;
+    // As the game's own does: whether there is a player, the player, how many, then each thing.
+    exports.nk_frame = () => {
+      const f = new Float32Array(memory.buffer, 1 << 17);
+      f.set([1, 0, wasm.things.length, ...wasm.things.flatMap((id) => [id, id])]);
+      return wasm.things.length;
+    };
     return { exports };
   },
 };
@@ -67,6 +75,8 @@ function server(answers, refuses = () => false) {
               const said = JSON.parse(line);
               wt.heard.push(said);
               if (said.rules) wt.tell(answers(said, wt.n));
+              // (As the server does: it hangs up on whoever says they are leaving.)
+              if (said.leave && !wt.deaf) wt.hung({ closeCode: 0, reason: "" });
             }
           },
         }),
@@ -145,6 +155,7 @@ for (const refusal of [
   { error: "that room is full", code: "room_full" },
   { error: "the server is full", code: "server_full" },
   { error: "too many rooms were opened from your address: join one by its code, play with anyone, or try again in 12 seconds", code: "address_rooms", retry: 12 },
+  { error: "too many players from your address lost their connection just now, and their seats are being kept for them: try again in 20 seconds", code: "address_seats", retry: 20 },
   { error: "the server is stopping: try again in a moment", code: "stopping", retry: 5 },
 ]) {
   const made = server(() => refusal);
@@ -169,18 +180,19 @@ const token = "00112233445566778899aabbccddeeff";
 const kept = (hold) => ({ seat: 2, room: "abcd", token, hold });
 
 // The line drops; the page dials again with its token and is back in its seat, in the same
-// match, on a client that starts afresh (the server tells it everything again).
+// match, on the client it had, which is told to keep the acts it holds (the server tells it
+// everything else again, and it takes that as any client takes a new seat).
 {
   const made = server(() => kept(5));
   const { match, seen } = await playing({ room: "" });
-  const [instances, received] = [wasm.made, wasm.received];
+  const [instances, received, resumed] = [wasm.made, wasm.received, wasm.resumed];
   made[0].cut();
   await wait(600);
   assert.equal(made.length, 2, "the page did not dial again");
   assert.deepEqual(made[1].heard[0], { rules: kit.rules, room: "abcd", seat: 2, token });
   assert.ok(match.open && !match.away && !made[1].shut);
   assert.deepEqual([seen.away, seen.back, seen.ended], [1, 1, []]);
-  assert.equal(wasm.made, instances + 1, "the old client was kept for a line that starts again");
+  assert.deepEqual([wasm.made, wasm.resumed], [instances, resumed + 1], "the client, and the acts it held, were let go");
   // It hears the match on the new line, and nothing more from the old.
   made[1].datagram(new Uint8Array(3));
   made[0].datagram(new Uint8Array(3));
@@ -240,6 +252,95 @@ const kept = (hold) => ({ seat: 2, room: "abcd", token, hold });
   assert.deepEqual(made[0].heard[1], { leave: true });
   assert.ok(made[0].shut && made.length === 1 && seen.away === 0);
   assert.deepEqual(seen.ended, []);
+}
+// Left on purpose while the line is down: the page goes on dialling only to say so, on the
+// first line that answers, so the seat is not kept for the rest of the hold for someone who
+// will not be back; and it is never taken up again as a match.
+{
+  const made = server(() => kept(5), (n) => n === 1);
+  const { match, seen } = await playing();
+  made[0].cut();
+  await wait(100);
+  assert.ok(match.away && made.length === 2, "not yet dialling again");
+  match.close();
+  await wait(900);
+  assert.equal(made.length, 3);
+  assert.deepEqual(made[2].heard.slice(1), [{ leave: true }], "the seat was taken back and never given up");
+  assert.ok(made[2].shut && match.away, "the line taken to say so was left open");
+  assert.deepEqual([seen.back, seen.ended], [0, []]);
+  await wait(600);
+  assert.equal(made.length, 3, "it went on dialling after it had left");
+}
+// Left on purpose on a line that is already dead, though nothing has said so yet: the word of
+// leaving goes nowhere. Where the seat is kept the page dials once more to say it, and that is
+// all it does there.
+{
+  const made = server(() => kept(5));
+  const { match, seen } = await playing();
+  made[0].deaf = true;
+  match.close();
+  await wait(900);
+  assert.equal(made.length, 2, "a leave nobody heard was left at that");
+  assert.deepEqual(made[1].heard, [{ rules: kit.rules, room: "abcd", seat: 2, token }, { leave: true }]);
+  assert.deepEqual([seen.away, seen.back, seen.ended, match.away], [0, 0, [], false]);
+  await wait(600);
+  assert.equal(made.length, 2);
+}
+// (Where no seat is kept, there is nothing to dial for.)
+{
+  const made = server(() => ({ seat: 2, room: "abcd" }));
+  const { match } = await playing();
+  made[0].deaf = true;
+  match.close();
+  await wait(600);
+  assert.equal(made.length, 1);
+}
+// What is drawn stays drawn across a line that drops: nothing is taken out of `things` while
+// it is down, nor while the new line is still telling everything again, and each thing is the
+// object it was. Once the new line has shown its things for a moment, what it doesn't show goes.
+{
+  const made = server(() => kept(5), (n) => n === 1);
+  const { match, seen } = await playing();
+  wasm.things = [4, 9];
+  const drawn = match.frame({}).things.get(9);
+  assert.deepEqual([[...match.things.keys()], drawn], [[4, 9], { id: 9, x: 9 }]);
+  made[0].cut();
+  wasm.things = [];
+  await wait(20);
+  assert.ok(match.away && match.frame({}).things.size === 2, "the world went with the line");
+  await wait(500);
+  assert.deepEqual([seen.back, match.away], [1, false]);
+  assert.equal(match.frame({}).things.size, 2, "the world went blank while the new line caught up");
+  wasm.things = [9];
+  assert.ok(match.frame({}).things.get(9) === drawn && match.things.size === 2, "a thing was made again");
+  // Caught up: from here the line is believed about what is not there, as on any other frame.
+  await wait(600);
+  assert.deepEqual([...match.frame({}).things.keys()], [9]);
+  assert.ok(match.things.get(9) === drawn);
+  // (And a line with nothing to show is believed too, a little later.)
+  made[2].cut();
+  wasm.things = [];
+  await wait(500);
+  assert.equal(match.frame({}).things.size, 1);
+  await wait(2100);
+  assert.equal(match.frame({}).things.size, 0);
+  match.close();
+}
+// A page that is closed or reloaded says it is leaving as it goes; one only put aside does not.
+{
+  const hides = [];
+  globalThis.addEventListener = (what, f) => what === "pagehide" && hides.push(f);
+  const made = server(() => kept(5));
+  const { match } = await playing();
+  hides.forEach((f) => f({ persisted: true }));
+  await wait(20);
+  assert.ok(match.open && made[0].heard.length === 1, "a page put aside left its seat");
+  hides.forEach((f) => f({ persisted: false }));
+  await wait(20);
+  assert.deepEqual(made[0].heard[1], { leave: true });
+  await wait(600);
+  assert.equal(made.length, 1, "a page that left dialled for its seat");
+  delete globalThis.addEventListener;
 }
 console.log("the page's line: ok");
 process.exit(0);
