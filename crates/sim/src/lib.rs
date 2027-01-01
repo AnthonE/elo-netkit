@@ -80,7 +80,9 @@ pub trait Game: Sized + 'static {
     /// shot heard and not placed), or `None`. Asked for each player an event is for, on the tick
     /// it happened, whether it was told to all or to one: so one rule says who may know, and
     /// [`Events::all`] of something a hidden player did gives nobody away. Like
-    /// [`view`](Self::view), what is left out here never leaves the server.
+    /// [`view`](Self::view), what is left out here never leaves the server. (One thing does: past
+    /// the 1,024 events a step may tell, an event told to all is not kept to ask this of, and
+    /// everyone is told they missed one. One told to a seat is counted for that seat alone.)
     fn hears(&self, _seat: usize, event: &Self::Event) -> Option<Self::Event> {
         Some(*event)
     }
@@ -89,8 +91,11 @@ pub trait Game: Sized + 'static {
     /// long while, or a step told more than there is room for), so some were never sent. Their
     /// page has been told how many, in their place; nobody is removed for it. Tell here, again,
     /// what those events carried that is still so (the score, whose turn it is): it goes to that
-    /// seat alone, after the gap, whoever it is addressed to, and there is room for 63. The game
-    /// can't be changed from here, so it plays the same whatever the line did.
+    /// seat alone, after the gap, whoever it is addressed to. Keep it short: the gap and all of
+    /// this go together, so the more is told here the emptier the player's outbox must be first
+    /// (this may be asked more than once before it is), and past 1,023 the rest is not told
+    /// (`Stats::retold_dropped` counts them; it opens no new gap). The game can't be changed from
+    /// here, so it plays the same whatever the line did.
     fn retell(&self, _seat: usize, _events: &mut Events<Self::Event>) {}
 
     /// What `seat` may see now. **What isn't put here never leaves the server**, so hidden things
@@ -141,11 +146,21 @@ pub struct Events<E> {
     list: Vec<(Option<usize>, E)>,
     room: usize,
     lost: u32,
+    /// Of those lost, the ones told to one seat, by seat; and the ones told to all.
+    lost_to: Vec<u32>,
+    lost_to_all: u32,
 }
 
 impl<E: Record> Events<E> {
     pub fn with_room_for(n: usize) -> Self {
-        Self { list: Vec::with_capacity(n), room: n, lost: 0 }
+        Self { list: Vec::with_capacity(n), room: n, lost: 0, lost_to: Vec::new(), lost_to_all: 0 }
+    }
+
+    /// The same, and it remembers whom what it had no room for was told to, among `seats` seats:
+    /// [`lost_for`](Self::lost_for). A room's list is one of these.
+    pub fn for_seats(mut self, seats: usize) -> Self {
+        self.lost_to = vec![0; seats];
+        self
     }
 
     /// Tells everyone [`Game::hears`] lets hear it. Ask first whether everyone may know.
@@ -164,6 +179,16 @@ impl<E: Record> Events<E> {
             self.list.push((to, e));
         } else {
             self.lost = self.lost.saturating_add(1);
+            let known = !self.lost_to.is_empty();
+            match to {
+                // (A seat there is none of is nobody's to miss.)
+                Some(seat) if known => {
+                    if let Some(n) = self.lost_to.get_mut(seat) {
+                        *n = n.saturating_add(1);
+                    }
+                }
+                _ => self.lost_to_all = self.lost_to_all.saturating_add(1),
+            }
         }
     }
 
@@ -173,9 +198,17 @@ impl<E: Record> Events<E> {
         self.lost
     }
 
+    /// Of those, the ones `seat` was told: to it alone, or to all. One told to another seat is
+    /// not among them, so nobody learns from a full list what was kept from them. (A list not
+    /// made [`for_seats`](Self::for_seats) doesn't know whom each was for: all of them.)
+    pub fn lost_for(&self, seat: usize) -> u32 {
+        self.lost_to_all.saturating_add(self.lost_to.get(seat).copied().unwrap_or(0))
+    }
+
     pub fn clear(&mut self) {
         self.list.clear();
-        self.lost = 0;
+        self.lost_to.fill(0);
+        (self.lost, self.lost_to_all) = (0, 0);
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(Option<usize>, E)> {

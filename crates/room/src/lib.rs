@@ -11,7 +11,7 @@ mod replica;
 pub mod toy;
 
 pub use inputs::Inputs;
-pub use replica::{GAP_ROOM, MAX_PARTS, OUTBOX, Replica};
+pub use replica::{GAP_ROOM, MAX_PARTS, OUTBOX, RETOLD, Replica};
 
 use std::any::TypeId;
 use std::sync::Mutex;
@@ -36,6 +36,9 @@ pub struct Stats {
     pub events_dropped: u64,
     /// Times a player was told they missed events: once for each run of them.
     pub event_gaps: u64,
+    /// Events a game told again after a gap past the 1,023 there is room for
+    /// ([`Game::retell`]): a game that tells that many again wants them in `Me` or an entity.
+    pub retold_dropped: u64,
     /// Packets that weren't ones a page of ours writes.
     pub malformed: u64,
     /// Acts done later than their tick because their seat had spent all the pace gives it
@@ -174,8 +177,8 @@ impl<G: Game> Room<G> {
                 .map(|_| Seat { who: None, inputs: Inputs::default(), replica: Replica::new() })
                 .collect(),
             held: vec![G::Input::default(); G::SEATS],
-            events: Events::with_room_for(EVENTS_A_STEP),
-            again: Events::with_room_for(GAP_ROOM - 1),
+            events: Events::with_room_for(EVENTS_A_STEP).for_seats(G::SEATS),
+            again: Events::with_room_for(RETOLD),
             slate: Slate::new::<G>(),
             stats: Stats::default(),
         };
@@ -268,23 +271,26 @@ impl<G: Game> Room<G> {
             if s.who != Some(Who::Person) {
                 continue;
             }
-            // Past what a step may tell, nobody knows who the rest were for: everyone missed them.
-            if self.events.lost() > 0 {
-                s.replica.miss(self.events.lost(), &mut self.stats);
+            // Past what a step may tell, each player missed what was told to them or to all: one
+            // told to someone else is not theirs to know of, even as a count.
+            if self.events.lost_for(k) > 0 {
+                s.replica.miss(self.events.lost_for(k), &mut self.stats);
             }
             // A player who missed events is told so once there is room to, and then whatever the
-            // game has to say again. Nobody waits on them, and they keep their seat.
+            // game has to say again, together or not yet. Nobody waits on them, and they keep
+            // their seat.
             if s.replica.gap_due() {
-                s.replica.gap(next, &mut self.stats);
                 self.again.clear();
                 self.game.retell(k, &mut self.again);
-                for (_, e) in self.again.iter() {
-                    if let Some(e) = self.game.hears(k, e) {
-                        s.replica.event(next, &e, &mut self.stats);
+                if s.replica.gap(next, self.again.iter().count(), &mut self.stats) {
+                    for (_, e) in self.again.iter() {
+                        if let Some(e) = self.game.hears(k, e) {
+                            s.replica.retold(next, &e);
+                        }
                     }
-                }
-                if self.again.lost() > 0 {
-                    s.replica.miss(self.again.lost(), &mut self.stats);
+                    // More than a player may have waiting was never going to fit: it is counted,
+                    // and is not a gap of its own, or the gap would never close.
+                    self.stats.retold_dropped += u64::from(self.again.lost());
                 }
             }
         }

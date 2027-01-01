@@ -126,8 +126,13 @@ events keep coming) is not sent what there was no room for, and is told how
 many in their place, once: `missed` in what `match.frame()` returns,
 `match.onmissed`, and `eventsMissed` in `match.health()`. They keep their
 seat, and nobody else waits. The game's `retell` then says again what still
-holds. So an event is an instant (a sound, a flash, a line of text): what
-must still be true later is a field of `Me` or an `Entity`.
+holds: keep it to a few events, since the word of the gap waits until all of
+it fits with it, and past 1,023 the rest is not told. Past a step's 1,024,
+an event told to one seat is counted for that seat alone, and one told to
+all for everyone, whatever `hears` would have said. An event still on its
+way is sent again each tick while its datagram has room, so a lost datagram
+seldom makes one late. So an event is an instant (a sound, a flash, a line
+of text): what must still be true later is a field of `Me` or an `Entity`.
 
 There is no lag compensation, no saved games and no accounts here. Don't tell
 the person there is.

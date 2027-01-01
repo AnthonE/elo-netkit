@@ -1,7 +1,8 @@
 //! Events are never lost unseen. Each arrives once and in order, far more of them a second than a
 //! round trip used to let through; a player owed more than a room keeps is told how many they
 //! missed, in their place, and the game may tell again what still holds; nobody is removed, and
-//! nobody else waits. And an event reaches only those the game says may hear it.
+//! nobody else waits. And an event reaches only those the game says may hear it, no later than
+//! the line makes it: one on its way goes again each tick while there is room.
 
 use std::collections::VecDeque;
 
@@ -24,13 +25,27 @@ pub struct Loud {
     each: u32,
     until: u32,
     fog: bool,
+    /// Everything is told to seat 1 alone.
+    aside: bool,
+    /// Events `retell` tells.
+    again: u32,
     t: u32,
     told: u32,
 }
 
 /// The seed of a [`Loud`] that tells `each` a tick for `until` ticks.
 fn loud(each: u32, until: u32, fog: bool) -> u64 {
-    u64::from(each) | u64::from(until) << 16 | u64::from(fog) << 32
+    u64::from(each) | u64::from(until) << 16 | u64::from(fog) << 32 | 1 << 34
+}
+
+/// The same, all of it told to seat 1 alone.
+fn aside(seed: u64) -> u64 {
+    seed | 1 << 33
+}
+
+/// The same, whose `retell` tells `n` events.
+fn retelling(seed: u64, n: u32) -> u64 {
+    seed & !(0xffff << 34) | u64::from(n) << 34
 }
 
 impl Game for Loud {
@@ -48,6 +63,8 @@ impl Game for Loud {
             each: seed as u32 & 0xffff,
             until: (seed >> 16) as u32 & 0xffff,
             fog: seed >> 32 & 1 == 1,
+            aside: seed >> 33 & 1 == 1,
+            again: (seed >> 34) as u32 & 0xffff,
             t: 0,
             told: 0,
         }
@@ -57,7 +74,12 @@ impl Game for Loud {
         self.t += 1;
         if self.t <= self.until {
             for _ in 0..self.each {
-                events.all(Said { by: self.told % 4, n: self.told });
+                let e = Said { by: self.told % 4, n: self.told };
+                if self.aside {
+                    events.to(1, e)
+                } else {
+                    events.all(e)
+                }
                 self.told += 1;
             }
         }
@@ -73,7 +95,7 @@ impl Game for Loud {
 
     // To everyone, as a careless game might: it must reach the one seat all the same.
     fn retell(&self, _: usize, events: &mut Events<Said>) {
-        events.all(Said { by: STATE, n: self.told });
+        (0..self.again).for_each(|_| events.all(Said { by: STATE, n: self.told }));
     }
 
     fn view(&self, _: usize, _: &mut View<'_, Nil>) {}
@@ -118,8 +140,9 @@ struct Player {
     /// A page whose frames have stopped (a hidden tab): datagrams still reach it, and it answers
     /// nothing.
     silent: bool,
-    /// All it has heard, in order.
+    /// All it has heard, in order, and the tick the room was at when it heard each.
     heard: Vec<Heard<Said>>,
+    when: Vec<u32>,
     datagrams: u32,
 }
 
@@ -145,6 +168,7 @@ impl World {
                 up: line(),
                 silent: false,
                 heard: vec![],
+                when: vec![],
                 datagrams: 0,
             })
             .collect();
@@ -185,6 +209,7 @@ impl World {
                 }
                 while let Some(h) = p.client.heard(self.now) {
                     p.heard.push(h);
+                    p.when.push(self.room.tick());
                 }
             }
         }
@@ -200,22 +225,23 @@ impl World {
 /// heard, the events missed, and the gaps.
 fn account(heard: &[Heard<Said>]) -> (u32, u32, u32) {
     let (mut next, mut events, mut missed, mut gaps) = (0, 0, 0, 0);
-    let mut after_gap = false;
+    // A gap, then the game's word (one event or many), then events again.
+    let (mut after_gap, mut retelling) = (false, false);
     for h in heard {
         match *h {
             Heard::Event(e) if e.by == STATE => {
-                assert!(after_gap, "told again only after a gap");
+                assert!(after_gap || retelling, "told again only after a gap");
                 assert_eq!(e.n, next, "what is told again is how things stand after the gap");
-                after_gap = false;
+                (after_gap, retelling) = (false, true);
             }
             Heard::Event(e) => {
                 assert!(!after_gap, "the game's word comes right after the gap");
                 assert_eq!(e.n, next, "in order, each once");
-                (next, events) = (next + 1, events + 1);
+                (next, events, retelling) = (next + 1, events + 1, false);
             }
             Heard::Missed(n) => {
                 assert!(n > 0 && !after_gap, "one word for one gap");
-                (next, missed, gaps, after_gap) = (next + n, missed + n, gaps + 1, true);
+                (next, missed, gaps, after_gap, retelling) = (next + n, missed + n, gaps + 1, true, false);
             }
         }
     }
@@ -344,6 +370,112 @@ fn a_step_that_tells_more_than_a_step_may_is_counted_for_everyone() {
         let (events, missed, gaps) = account(&p.heard);
         assert_eq!((events, missed, gaps), (1_024, 3_000 - 1_024, 1), "seat {}", p.seat);
     }
+}
+
+/// A step's events past what it may tell are counted for those they were told to. Counted for
+/// everyone, a seat learned that something was told aside, and how much of it.
+#[test]
+fn what_a_full_step_told_one_seat_is_no_gap_to_another() {
+    let mut w = World::new(aside(loud(3_000, 1, false)), 100.0, 0.0, 0.0);
+    w.ticks(120);
+    assert_eq!((w.players[0].seat, w.players[1].seat), (0, 1));
+    assert!(w.players[0].heard.is_empty(), "{:?}", w.players[0].heard.first());
+    assert_eq!(w.players[0].client.health().event_gaps, 0);
+    assert_eq!(account(&w.players[1].heard), (1_024, 3_000 - 1_024, 1));
+    assert_eq!(w.room.stats().events_dropped, 3_000 - 1_024, "counted once, for the one seat");
+}
+
+/// The delay in ticks between the step that told each event and the player hearing it, sorted.
+fn delays(p: &Player, each: u32) -> Vec<u32> {
+    let mut all: Vec<u32> = p
+        .heard
+        .iter()
+        .zip(&p.when)
+        .map(|(h, at)| match h {
+            Heard::Event(e) => at - (e.n / each + 1),
+            Heard::Missed(_) => panic!("nothing was missed"),
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
+/// An event is not late because a datagram was lost or overtaken: while there is room, those on
+/// their way go again every tick, as every unacked one always did. Sent once and again only when
+/// known lost, at 300 ms and 10% loss the 99th was 1.3 s behind and the worst 2 s, where it had
+/// been 233 and 283 ms; and jitter alone, with nothing lost, made it 250 and 550 ms for 133.
+#[test]
+fn an_event_on_a_bad_line_comes_no_later_than_the_line_makes_it() {
+    // One event every tick: 30 a second, far inside what any of these lines carries. The bound on
+    // each is the way there at its slowest, a tick of frames, and the worst of them a loss or two.
+    for (rtt, jitter, loss, p99, worst) in [
+        (100.0, 30.0, 0.0, 4, 5),
+        (100.0, 10.0, 0.02, 4, 6),
+        (200.0, 20.0, 0.05, 6, 8),
+        (300.0, 40.0, 0.1, 8, 11),
+    ] {
+        let mut w = World::new(loud(1, 9_000, false), rtt, jitter, loss);
+        w.ticks(9_000 + 150);
+        for p in &w.players {
+            let d = delays(p, 1);
+            assert_eq!(d.len(), 9_000);
+            let at = |q: usize| d[d.len() * q / 100];
+            println!(
+                "{rtt} ms ±{jitter}, {loss} lost: told to heard in ticks: half {}, 95% {}, 99% {}, worst {}",
+                at(50),
+                at(95),
+                at(99),
+                d[d.len() - 1]
+            );
+            assert!(at(99) <= p99, "{rtt} ms: the 99th is {} ticks behind", at(99));
+            assert!(d[d.len() - 1] <= worst, "{rtt} ms: the worst is {} ticks behind", d[d.len() - 1]);
+        }
+    }
+}
+
+/// What the game tells again goes with the gap or waits for room, however much it is. When what
+/// didn't fit was a gap of its own, a `retell` of 64 made a gap and 63 events nearly every tick
+/// for the rest of the match.
+#[test]
+fn a_game_that_tells_much_again_closes_the_gap_once() {
+    for again in [64, 70, 500, 1_023, 3_000] {
+        let mut w = World::new(retelling(loud(3_000, 1, false), again), 100.0, 10.0, 0.02);
+        w.ticks(1_800);
+        for p in &w.players {
+            let (events, missed, gaps) = account(&p.heard);
+            let retold = p.heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
+            println!(
+                "retell tells {again}: {events} heard, {missed} missed in {gaps} gap, {retold} told again"
+            );
+            assert_eq!((events, missed, gaps), (1_024, 3_000 - 1_024, 1), "retell tells {again}");
+            assert_eq!(retold, again.min(1_023) as usize, "all of it that a player may have waiting");
+            assert_eq!(p.client.health().event_gaps, 1);
+        }
+        let s = w.room.stats();
+        assert_eq!((s.event_gaps, s.events_dropped), (2, 2 * (3_000 - 1_024)));
+        assert_eq!(s.retold_dropped, 2 * u64::from(again.saturating_sub(1_023)), "past that, counted");
+    }
+}
+
+/// Its twin: a player on a bad line who answers is told of the gap and all that is told again,
+/// while the game goes on telling, and loses their seat for none of it.
+#[test]
+fn much_told_again_reaches_a_player_on_a_bad_line_while_the_game_goes_on() {
+    // A hidden tab for a minute of 4 events a tick, then back: 300 ms, ±40, a tenth lost.
+    let mut w = World::new(retelling(loud(4, 3_600, false), 500), 300.0, 40.0, 0.1);
+    w.ticks(60);
+    w.players[0].silent = true;
+    w.ticks(1_800);
+    w.players[0].silent = false;
+    w.ticks(1_740 + 600);
+    let p = &w.players[0];
+    let (events, missed, gaps) = account(&p.heard);
+    let retold = p.heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
+    println!("{events} heard, {missed} missed in {gaps} gaps, {retold} told again");
+    assert_eq!(events + missed, 4 * 3_600);
+    assert!(gaps >= 1 && retold == 500 * gaps as usize, "each gap with all the game's word");
+    assert_eq!(w.room.who(p.seat), Some(Who::Person));
+    assert_eq!(account(&w.players[1].heard), (4 * 3_600, 0, 0), "the other never missed one");
 }
 
 #[test]
