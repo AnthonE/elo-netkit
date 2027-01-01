@@ -30,7 +30,7 @@ true of yours goes in `e2e/mine.mjs`.
 |---|---|---|
 | `x: range(-50.0, 50.0, 14)` | `f32` | 14 bits between the two; more is clamped |
 | `facing: angle(8)` | `f32`, radians | 8 bits, wrapping |
-| `speed: float` | `f32` | itself, exactly |
+| `speed: float` | `f32` | itself, exactly. Not in `Input` or `Act`: there, a `range` |
 | `hue: bits(5)` | `u32` | 5 bits; more is clamped |
 | `score: int(12)` | `i32` | 12 bits with a sign; more is clamped |
 | `alive: flag` | `bool` | 1 bit |

@@ -30,6 +30,9 @@ pub trait Record: Copy + Default + PartialEq + Debug + Send + 'static {
     const WIDTHS: &'static [u8];
     const BLENDS: &'static [Blend];
     const LEN: usize = Self::NAMES.len();
+    /// Its first `float` field, if it has one, as the sentence that refuses it where a player
+    /// sends the record ([`InputPacket::BOUNDED`](crate::input::InputPacket::BOUNDED)).
+    const FLOAT: Option<&'static str>;
 
     /// The fields as whole numbers, into the first [`LEN`](Self::LEN) of `out`.
     fn words(&self, out: &mut [u32]);
@@ -101,7 +104,7 @@ pub fn read<R: Record>(r: &mut BitReader<'_>, base: &[u32]) -> Result<Words, Dec
 /// |---|---|---|
 /// | `x: range(-50.0, 50.0, 14)` | `f32` | 14 bits between the two |
 /// | `facing: angle(8)` | `f32`, radians | 8 bits, wrapping |
-/// | `speed: float` | `f32` | itself, exactly |
+/// | `speed: float` | `f32` | itself, exactly (never in what a player sends) |
 /// | `hue: bits(5)` | `u32` | 5 bits; more is clamped |
 /// | `score: int(12)` | `i32` | 12 bits with a sign; more is clamped |
 /// | `alive: flag` | `bool` | 1 bit |
@@ -180,6 +183,8 @@ macro_rules! record {
 
         #[allow(unused_variables, unused_mut, unused_assignments)]
         impl $crate::Record for $name {
+            const FLOAT: Option<&'static str> =
+                $crate::record::first(&[$($crate::__field!(exact $name $f $k)),*]);
             const NAMES: &'static [&'static str] = &[$(stringify!($f)),*];
             const WIDTHS: &'static [u8] = &[$($crate::__field!(width $k $($($a),+)?)),*];
             const BLENDS: &'static [$crate::Blend] = &[$($crate::__field!(blend $k)),*];
@@ -279,6 +284,21 @@ macro_rules! __field {
     };
     // (A float and a flag have no width to get wrong; anything else is refused elsewhere.)
     (check $($rest:tt)*) => {};
+
+    (exact $r:ident $f:ident float) => {
+        Some(concat!(
+            "`",
+            stringify!($r),
+            ".",
+            stringify!($f),
+            "` is a float, and this record is one a player sends: a float would reach the game as \
+             whatever bits their page put there (not-a-number, infinity, 1e38). In an Input or an \
+             Act write range(lo, hi, bits): it has up to 32 bits, and arrives between its ends"
+        ))
+    };
+    (exact $r:ident $f:ident $other:ident) => {
+        None
+    };
 
     (width range $lo:expr, $hi:expr, $n:expr) => {
         $n
@@ -383,6 +403,19 @@ pub const fn within(bits: u32, least: u32, most: u32) -> bool {
     least <= bits && bits <= most
 }
 
+/// The first of `said` that says something.
+#[doc(hidden)]
+pub const fn first(said: &[Option<&'static str>]) -> Option<&'static str> {
+    let mut k = 0;
+    while k < said.len() {
+        if said[k].is_some() {
+            return said[k];
+        }
+        k += 1;
+    }
+    None
+}
+
 /// `v`, or the most `bits` bits hold.
 #[doc(hidden)]
 #[inline]
@@ -408,6 +441,7 @@ impl Record for () {
     const NAMES: &'static [&'static str] = &[];
     const WIDTHS: &'static [u8] = &[];
     const BLENDS: &'static [Blend] = &[];
+    const FLOAT: Option<&'static str> = None;
     fn words(&self, _: &mut [u32]) {}
     fn from_words(_: &[u32]) -> Self {}
     fn floats(&self, _: &mut [f32]) {}
@@ -446,6 +480,13 @@ mod tests {
         let over = All { hue: 900, score: 900, ..All::default() }.crossed();
         assert_eq!((over.hue, over.score), (31, 31));
         assert_eq!(All { score: -900, ..All::default() }.crossed().score, -32);
+    }
+
+    #[test]
+    fn a_record_knows_its_first_float_by_name() {
+        crate::record! { struct Plain { x: range(-1.0, 1.0, 8), n: bits(32), on: flag } }
+        assert_eq!((Plain::FLOAT, <() as Record>::FLOAT), (None, None));
+        assert!(All::FLOAT.unwrap().starts_with("`All.exact` is a float"), "{:?}", All::FLOAT);
     }
 
     #[test]

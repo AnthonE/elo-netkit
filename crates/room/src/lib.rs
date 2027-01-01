@@ -56,6 +56,8 @@ pub struct Room<G: Game> {
 impl<G: Game> Room<G> {
     /// A new match. With `bots`, every seat nobody holds is played by one.
     pub fn new(seed: u64, bots: bool) -> Self {
+        // What players send comes inside its bounds, or there is no room to send it to.
+        let () = InputPacket::<G::Input, G::Act>::BOUNDED;
         let mut room = Self {
             game: G::new(seed),
             tick: 0,

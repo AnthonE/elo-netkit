@@ -38,7 +38,9 @@ pub trait Game: Sized + 'static {
     const PAGE: &'static [(&'static str, f32)] = &[];
 
     /// What a player is holding this tick: a stick, keys down. Sent every tick, many times over.
-    /// For a press, say the key is down and act on the tick it wasn't down before.
+    /// For a press, say the key is down and act on the tick it wasn't down before. No `float` field
+    /// here or in [`Act`](Self::Act) (it would not compile): a `range` arrives between its ends
+    /// whatever a page sends.
     type Input: Record;
     /// Something a player does once: buy this, pick that. Each arrives, once, in order. `()` for none.
     type Act: Record;
