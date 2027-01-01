@@ -675,6 +675,67 @@ mod tests {
         assert_eq!(desk.people(), 1);
     }
 
+    /// A real line over real sockets: the server's end of it, and the player's.
+    async fn real_line() -> (Connection, Connection) {
+        crate::install_crypto();
+        let (identity, _) = crate::endpoint::self_signed_identity().unwrap();
+        let (door, _) = crate::endpoint::make_endpoint(0, identity).unwrap();
+        let port = door.local_addr().unwrap().port();
+        let config = wtransport::ClientConfig::builder()
+            .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
+            .with_no_cert_validation()
+            .build();
+        let player = wtransport::Endpoint::client(config).unwrap();
+        let (ours, theirs) =
+            tokio::join!(async { door.accept().await.await.unwrap().accept().await.unwrap() }, async {
+                player.connect(format!("https://127.0.0.1:{port}/play")).await.unwrap()
+            },);
+        (ours, theirs)
+    }
+
+    /// The sweep of seats whose lines have gone rests on what a real connection says of itself:
+    /// the tests above are told by a wire of their own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_line_says_it_has_gone_once_it_has_and_never_before() {
+        let (ours, theirs) = real_line().await;
+        // Up, it takes what it is sent, and the player gets it.
+        assert!(Line::send(&ours, b"a snapshot"));
+        assert_eq!(&*theirs.receive_datagram().await.unwrap(), b"a snapshot");
+        // What can't go is lost, and the line is no less there for it: a datagram too big for
+        // the path, and far more of them at once than may wait to go out.
+        assert!(Line::send(&ours, &[0; 60_000]), "too big a datagram was taken for a line gone");
+        for _ in 0..2_000 {
+            assert!(Line::send(&ours, &[0; 1_000]), "a full buffer was taken for a line gone");
+        }
+        // The player goes, with no word to any room: from then on it says so.
+        theirs.close(0u32.into(), b"gone");
+        ours.closed().await;
+        assert!(!Line::send(&ours, b"a snapshot"), "a line that has gone says it is there");
+    }
+
+    /// A room's table with a real player in it: the seat is freed by the step that finds their
+    /// line gone, with no leave from anyone, and a quiet player beside them keeps theirs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seat_on_a_real_line_is_freed_when_the_line_goes() {
+        let mut table = Table::<Toy, Connection>::new(Room::new(7, false));
+        let gauge = Gauge::default();
+        let (gone, their_end) = real_line().await;
+        let (quiet, _kept) = real_line().await;
+        for line in [gone.clone(), quiet] {
+            let seat = table.room.join().unwrap();
+            table.lines[seat] = Some(line);
+        }
+        for _ in 0..30 {
+            table.step(&gauge);
+        }
+        assert_eq!(table.room.people(), 2, "a player on a line that is up lost their seat");
+        drop(their_end);
+        gone.closed().await;
+        table.step(&gauge);
+        assert_eq!(table.room.people(), 1);
+        assert!(table.lines[0].is_none() && table.lines[1].is_some());
+    }
+
     /// Asks for a seat as far as a task gets before it must wait for the room.
     type Asking = std::pin::Pin<Box<dyn Future<Output = Option<(Handle<Wire>, Seating)>>>>;
 
