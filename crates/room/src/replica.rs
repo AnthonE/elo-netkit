@@ -48,9 +48,8 @@ pub const GAP_ROOM: usize = 64;
 pub const RETOLD: usize = OUTBOX - 1;
 /// A player is behind when a datagram is confirmed this much later (µs) than the quickest on
 /// their line was: more than a line's own unevenness, and over its own round trip, so a far
-/// line is no more behind than a near one. No longer when one is confirmed within half of it.
+/// line is no more behind than a near one. No longer once one is not.
 const BEHIND_US: u64 = 500_000;
-const CAUGHT_UP_US: u64 = BEHIND_US / 2;
 
 #[derive(Clone, Copy, Default)]
 struct Sent {
@@ -347,8 +346,7 @@ impl<G: Game> Replica<G> {
             // One so late may be the word of an old one, said into a gap on the way up and
             // again after it: two running is a wait.
             let over = took - self.trip;
-            self.behind = if self.behind { over > CAUGHT_UP_US } else { over > BEHIND_US && self.late };
-            self.late = over > BEHIND_US;
+            (self.behind, self.late) = (over > BEHIND_US && (self.behind || self.late), over > BEHIND_US);
         }
         for back in (0..=32).rev() {
             if (back == 0 || bits & (1 << (back - 1)) != 0)
