@@ -182,3 +182,20 @@ fn a_page_frames_at_its_own_rate_and_the_server_keeps_its_time() {
     // Ten frames a second is three ticks a frame: every tick's input is made, and sent in bursts.
     assert!(rig.pages[1].up.offered <= 101 && rig.pages[1].client.ticks().1 > 300);
 }
+
+#[test]
+fn a_server_tick_that_comes_late_is_not_made_up() {
+    let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
+    rig.join(Shape::clean(20.0));
+    rig.ticks(60);
+    let then = rig.server_now();
+    rig.late(0.5);
+    // Half a second of frames and no tick: the server's time stands still.
+    while rig.step() != rig::Did::Tick {
+        assert!(rig.server_now() <= then + 1.0);
+    }
+    assert!((rig.now - 2.5).abs() < 0.04 && rig.room.tick() == 61, "{} s, tick {}", rig.now, rig.room.tick());
+    rig.ticks(30);
+    assert_eq!(rig.room.tick(), 91, "and then a tick a tick");
+    assert!((rig.now - 3.5).abs() < 0.04);
+}

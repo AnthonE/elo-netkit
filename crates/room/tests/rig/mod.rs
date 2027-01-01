@@ -273,9 +273,17 @@ impl<G: Game> Rig<G> {
         k
     }
 
-    /// The server's time in ticks, to the fraction: a tick's number as it is stepped.
+    /// The server's time in ticks, to the fraction: a tick's number as it is stepped. (It stands
+    /// still while a tick is [`late`](Self::late).)
     pub fn server_now(&self) -> f64 {
-        f64::from(self.room.tick()) + (self.now - self.stepped) * f64::from(G::TICK_HZ)
+        f64::from(self.room.tick()) + ((self.now - self.stepped) * f64::from(G::TICK_HZ)).min(1.0)
+    }
+
+    /// The server's next tick comes `secs` late, and it carries on from there without making up
+    /// the ticks between: a room that overran and took its time from the clock again. To every
+    /// page the server's time has gone back.
+    pub fn late(&mut self, secs: f64) {
+        self.next_tick += secs;
     }
 
     /// The next thing due: a page's frame, or the server's tick. (A frame due as a tick is goes
