@@ -139,7 +139,7 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
         stopped.clone(),
     ));
 
-    let rooms = Arc::new(Rooms::<G>::new(config.rooms.max(1), config.bots));
+    let rooms = Arc::new(Rooms::<G>::new(config.rooms.max(1), config.bots, config.limits));
     tokio::spawn(take_players(door, rooms.clone(), Admission::new(config.limits), stopped.clone()));
 
     let pinned = cert.read().ok().and_then(|c| c.clone());

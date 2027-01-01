@@ -20,6 +20,10 @@ const BURST: f64 = 200.0;
 const OTHER_RULES: &str =
     "this page and the server are different versions of the game: reload, or build both again";
 
+/// Said to someone whose address has opened all the rooms one address may.
+const OWN_SHARE: &str =
+    "too many rooms were opened from your address: play in one that is open, or try again in a minute";
+
 /// Tells the room they've gone, however this ends.
 struct Seated {
     room: Handle,
@@ -84,9 +88,10 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
     }
     // One may fill or close between being found and being joined: look again.
     for _ in 0..3 {
-        let room = rooms.find(&code).map_err(|f| match f {
+        let room = rooms.find(&code, line.remote_address().ip()).map_err(|f| match f {
             Full::Room => "that room is full",
             Full::Server => "the server is full",
+            Full::Share => OWN_SHARE,
         })?;
         if let Some(who) = room.join(line.clone()).await {
             return Ok(Seated { room, who });

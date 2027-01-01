@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use netkit_net::admit::Limits;
 use netkit_net::bot::Bot;
 use netkit_net::{Config, serve};
 use netkit_room::toy::{SEATS, Toy, wander};
@@ -52,4 +53,25 @@ async fn a_full_room_says_so_and_a_seat_given_up_is_free() {
     drop(all.pop());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(join().await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address_is_told_when_it_has_opened_its_share_of_the_rooms() {
+    // This machine counted as any address would be.
+    let limits = Limits { loopback_excepted: false, per_address: 64, ..Limits::default() };
+    let s = serve::<Toy>(Config { rooms: 16, limits, ..config() }).await.unwrap();
+    let cert = s.cert.clone();
+    let join = |room: String| {
+        let cert = cert.clone();
+        async move { Bot::<Toy>::join("127.0.0.1", s.udp, cert.as_deref(), &room).await }
+    };
+    let mut held = vec![join("one".into()).await.unwrap(), join("two".into()).await.unwrap()];
+    for k in 0..20 {
+        let e = join(format!("more-{k}")).await.err().unwrap().to_string();
+        assert!(e.starts_with("too many rooms were opened from your address"), "{e}");
+    }
+    // What it opened is still its to play in, with a friend.
+    held.push(join("one".into()).await.unwrap());
+    assert_eq!(held[2].room, "one");
+    assert_ne!(held[2].seat, held[0].seat);
 }

@@ -1,6 +1,7 @@
 //! Rooms, each a match on a thread of its own, and which one a player is put in.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,8 @@ use tokio::sync::oneshot;
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
 use wtransport::error::SendDatagramError;
+
+use crate::admit::{Limits, whose};
 
 /// Datagrams a room may have waiting. Past it one is dropped, as any may be.
 const INBOX: usize = 4_096;
@@ -84,6 +87,8 @@ pub struct Handle<L: Line = Connection> {
     pub code: String,
     /// Asked for by its code: strangers aren't put in it.
     pub private: bool,
+    /// Whose share of the rooms it is one of, until it ends: the address it was opened for.
+    by: Option<IpAddr>,
     door: Sender<Door<L>>,
     inbox: SyncSender<Heard<L>>,
     pub gauge: Arc<Gauge>,
@@ -94,6 +99,7 @@ impl<L: Line> Clone for Handle<L> {
         Self {
             code: self.code.clone(),
             private: self.private,
+            by: self.by,
             door: self.door.clone(),
             inbox: self.inbox.clone(),
             gauge: self.gauge.clone(),
@@ -103,10 +109,10 @@ impl<L: Line> Clone for Handle<L> {
 
 impl<L: Line> Handle<L> {
     /// A room's two lanes, and the room's end of them.
-    fn lanes(code: String, private: bool) -> (Self, Mail<L>) {
+    fn lanes(code: String, private: bool, by: Option<IpAddr>) -> (Self, Mail<L>) {
         let ((door, at_door), (inbox, in_box)) = (channel(), sync_channel(INBOX));
         let gauge = Arc::new(Gauge::default());
-        (Self { code, private, door, inbox, gauge }, Mail { door: at_door, inbox: in_box })
+        (Self { code, private, by, door, inbox, gauge }, Mail { door: at_door, inbox: in_box })
     }
 
     /// A datagram of `from`'s, for the room. False if the room has gone.
@@ -134,11 +140,40 @@ impl<L: Line> Handle<L> {
 pub enum Full {
     Room,
     Server,
+    /// Their address has opened all the rooms it may, for now.
+    Share,
+}
+
+/// How many more rooms an address may open now: a bucket of its share, filled again over
+/// [`EMPTY`], as of `at`. A room lasts at least that long, so nobody who is let open one notices;
+/// it is there so that rooms ending sooner would not let one address open them without end.
+struct Opener {
+    opens: f64,
+    at: Instant,
+}
+
+impl Opener {
+    fn refill(&mut self, now: Instant, share: usize) {
+        let gap = now.saturating_duration_since(self.at).as_secs_f64();
+        self.opens = (self.opens + gap * share as f64 / EMPTY.as_secs_f64()).min(share as f64);
+        self.at = self.at.max(now);
+    }
+}
+
+/// The rooms there are, and who has been opening them.
+#[derive(Default)]
+struct Open {
+    rooms: BTreeMap<String, Handle>,
+    openers: BTreeMap<IpAddr, Opener>,
 }
 
 pub struct Rooms<G: Game> {
-    open: Mutex<BTreeMap<String, Handle>>,
+    open: Mutex<Open>,
     most: usize,
+    /// Rooms one address may have open, and may open each [`EMPTY`].
+    share: usize,
+    /// Whether this machine's own address is let off that.
+    loopback_excepted: bool,
     bots: bool,
     /// Where seeds and names are drawn: the operating system.
     random: Source,
@@ -153,25 +188,51 @@ fn os(buf: &mut [u8]) -> bool {
 }
 
 impl<G: Game> Rooms<G> {
-    pub fn new(most: usize, bots: bool) -> Self {
-        Self::drawing(most, bots, os)
+    pub fn new(most: usize, bots: bool, limits: Limits) -> Self {
+        Self::drawing(most, bots, limits, os)
     }
 
-    fn drawing(most: usize, bots: bool, random: Source) -> Self {
-        Self { open: Mutex::new(BTreeMap::new()), most, bots, random, _of: std::marker::PhantomData }
+    fn drawing(most: usize, bots: bool, limits: Limits, random: Source) -> Self {
+        Self {
+            open: Mutex::new(Open::default()),
+            most,
+            // Never more than half of them, however few there are: no one address has them all.
+            share: (limits.rooms_per_address as usize).min(most.div_ceil(2)).max(1),
+            loopback_excepted: limits.loopback_excepted,
+            bots,
+            random,
+            _of: std::marker::PhantomData,
+        }
     }
 
-    /// A room for a player who asked for `code`, or for anyone's (an empty code): the fullest with
-    /// a seat, or a new one. Their seat is kept until [`Handle::join`] is done.
-    pub fn find(&self, code: &str) -> Result<Handle, Full> {
+    /// A room for a player at `from` who asked for `code`, or for anyone's (an empty code): the
+    /// fullest with a seat, or a new one. Their seat is kept until [`Handle::join`] is done.
+    ///
+    /// A room that exists is anyone's to join. A new one is charged to the address it is opened
+    /// for, until it ends: an address has a share of the rooms ([`Limits::rooms_per_address`]),
+    /// or sixteen hellos would take every room there is and leave none for anyone else.
+    pub fn find(&self, code: &str, from: IpAddr) -> Result<Handle, Full> {
+        self.find_at(code, from, Instant::now())
+    }
+
+    fn find_at(&self, code: &str, from: IpAddr, now: Instant) -> Result<Handle, Full> {
+        let from = from.to_canonical();
+        let by = (!(from.is_loopback() && self.loopback_excepted)).then(|| whose(from));
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.retain(|_, r| !r.gauge.over.load(Ordering::Acquire));
+        let Open { rooms, openers } = &mut *open;
+        rooms.retain(|_, r| !r.gauge.over.load(Ordering::Acquire));
+        // Whoever could open their whole share again needn't be remembered.
+        let share = self.share;
+        openers.retain(|_, o| {
+            o.refill(now, share);
+            o.opens < share as f64
+        });
         let taken =
             |r: &Handle| r.gauge.people.load(Ordering::Acquire) + r.gauge.coming.load(Ordering::Acquire);
         let room = if code.is_empty() {
-            open.values().filter(|r| !r.private && taken(r) < G::SEATS).max_by_key(|r| taken(r))
+            rooms.values().filter(|r| !r.private && taken(r) < G::SEATS).max_by_key(|r| taken(r))
         } else {
-            let r = open.get(code);
+            let r = rooms.get(code);
             if r.is_some_and(|r| taken(r) >= G::SEATS) {
                 return Err(Full::Room);
             }
@@ -179,21 +240,30 @@ impl<G: Game> Rooms<G> {
         };
         let room = match room {
             Some(r) => r.clone(),
-            None if open.len() >= self.most => return Err(Full::Server),
+            None if rooms.len() >= self.most => return Err(Full::Server),
             None => {
+                if let Some(by) = by {
+                    let held = rooms.values().filter(|r| r.by == Some(by)).count();
+                    if held >= share || openers.get(&by).is_some_and(|o| o.opens < 1.0) {
+                        return Err(Full::Share);
+                    }
+                }
                 // Every die of the match follows from its seed, and its name is told to anyone:
                 // so each is drawn from the operating system, and neither from the other. Nothing
                 // a player can learn (when the server started, how many rooms it has made, what
                 // they are called) says how a match will roll.
                 let random = self.random;
-                let name = |_| if code.is_empty() { name(random, &open) } else { Some(code.to_string()) };
+                let name = |_| if code.is_empty() { name(random, rooms) } else { Some(code.to_string()) };
                 let Some((seed, name)) = seed(random).and_then(|s| Some((s, name(s)?))) else {
                     // Never the clock instead: better no room than one whose dice can be worked out.
                     tracing::error!("the operating system gave no randomness: no room was opened");
                     return Err(Full::Server);
                 };
-                let r = self.start(name, !code.is_empty(), seed);
-                open.insert(r.code.clone(), r.clone());
+                let r = self.start(name, !code.is_empty(), by, seed);
+                rooms.insert(r.code.clone(), r.clone());
+                if let Some(by) = by {
+                    openers.entry(by).or_insert(Opener { opens: share as f64, at: now }).opens -= 1.0;
+                }
                 r
             }
         };
@@ -201,8 +271,8 @@ impl<G: Game> Rooms<G> {
         Ok(room)
     }
 
-    fn start(&self, code: String, private: bool, seed: u64) -> Handle {
-        let (handle, mail) = Handle::lanes(code, private);
+    fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
+        let (handle, mail) = Handle::lanes(code, private, by);
         let (g, bots) = (handle.gauge.clone(), self.bots);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be: a panic in a game closes that
@@ -225,7 +295,7 @@ impl<G: Game> Rooms<G> {
 
     pub fn list(&self) -> Vec<Handle> {
         let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        open.values().filter(|r| !r.gauge.over.load(Ordering::Acquire)).cloned().collect()
+        open.rooms.values().filter(|r| !r.gauge.over.load(Ordering::Acquire)).cloned().collect()
     }
 
     /// The most people there may be.
@@ -458,7 +528,7 @@ mod tests {
 
     impl Desk {
         fn new() -> Self {
-            let (room, mail) = Handle::lanes("desk".into(), true);
+            let (room, mail) = Handle::lanes("desk".into(), true, None);
             Self { room, mail, table: Table::new(Room::new(7, false)) }
         }
 
@@ -558,6 +628,83 @@ mod tests {
         assert!(!table.hear(&mail, &gauge));
     }
 
+    fn ip(last: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, last])
+    }
+
+    #[test]
+    fn an_address_opens_its_share_of_the_rooms_and_the_rest_are_for_others() {
+        let rooms = Rooms::<Toy>::new(16, false, Limits::default());
+        let now = Instant::now();
+        let find = |code: &str, from: u8| rooms.find_at(code, ip(from), now).map(|r| r.code);
+        assert_eq!(find("ours", 1).unwrap(), "ours");
+        assert_eq!(find("theirs", 1).unwrap(), "theirs");
+        // Its two are open: it is let open no third, by a code or by asking for anyone's.
+        assert_eq!(find("more", 1).err(), Some(Full::Share));
+        assert_eq!(find("", 1).err(), Some(Full::Share));
+        assert_eq!(rooms.list().len(), 2, "a room refused was opened");
+        // An honest player there is not turned away from what is open: their own rooms, a
+        // friend's by its code, and anyone's.
+        assert_eq!(find("ours", 1).unwrap(), "ours");
+        assert_eq!(find("friends", 2).unwrap(), "friends");
+        assert_eq!(find("friends", 1).unwrap(), "friends");
+        let anyones = find("", 2).unwrap();
+        assert_eq!(find("", 1).unwrap(), anyones);
+        // And every other address still has rooms to open, however many the first asks for.
+        for k in 0..40 {
+            assert_eq!(find(&format!("again-{k}"), 1).err(), Some(Full::Share));
+        }
+        for from in 3..9 {
+            find(&format!("a-{from}"), from).unwrap();
+            find(&format!("b-{from}"), from).unwrap();
+        }
+        assert_eq!(rooms.list().len(), 16);
+        assert_eq!(find("late", 9).err(), Some(Full::Server), "all sixteen are open, for eight addresses");
+    }
+
+    #[test]
+    fn a_room_is_charged_to_its_opener_until_it_ends_and_opening_has_a_pace() {
+        let rooms = Rooms::<Toy>::new(16, false, Limits::default());
+        let t0 = Instant::now();
+        let find = |code: &str, at: Duration| rooms.find_at(code, ip(1), t0 + at).map(|r| r.code);
+        let first = rooms.find_at("one", ip(1), t0).unwrap();
+        assert!(find("two", Duration::ZERO).is_ok());
+        // One ends (as a room does, half a minute after its last player left). If rooms ever end
+        // sooner than that, an address still opens only its share each half minute...
+        first.gauge.over.store(true, Ordering::Release);
+        assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Share));
+        assert_eq!(rooms.list().len(), 1);
+        // ...and by then it may.
+        assert_eq!(find("three", EMPTY / 2 + Duration::from_secs(1)).unwrap(), "three");
+        // Two are open again: however long they stay open, they are its two.
+        assert_eq!(find("four", EMPTY * 100).err(), Some(Full::Share));
+        // Another address waited on none of it.
+        assert!(rooms.find_at("theirs", ip(2), t0).is_ok());
+    }
+
+    #[test]
+    fn no_address_has_every_room_however_few_there_are_and_this_machine_is_let_off() {
+        let rooms = Rooms::<Toy>::new(2, false, Limits::default());
+        assert!(rooms.find("a", ip(1)).is_ok());
+        assert_eq!(rooms.find("b", ip(1)).err(), Some(Full::Share));
+        assert!(rooms.find("b", ip(2)).is_ok());
+        // The server's own agents and tests come from this machine, as many as they like.
+        let rooms = Rooms::<Toy>::new(8, false, Limits::default());
+        let here =
+            [IpAddr::from([127, 0, 0, 1]), "::1".parse().unwrap(), "::ffff:127.0.0.1".parse().unwrap()];
+        for k in 0..8 {
+            assert!(rooms.find(&format!("room-{k}"), here[k % 3]).is_ok());
+        }
+        // Unless it is told they are anyone.
+        let rooms = Rooms::<Toy>::new(8, false, Limits { loopback_excepted: false, ..Limits::default() });
+        assert!(rooms.find("a", here[0]).is_ok() && rooms.find("b", here[0]).is_ok());
+        assert_eq!(rooms.find("c", here[0]).err(), Some(Full::Share));
+        // An IPv6 subscriber is its /64: another address in it is the same opener.
+        let v6 = |host: u16| IpAddr::from([0x2001, 0xdb8, 1, 2, 0, 0, 0, host]);
+        assert!(rooms.find("d", v6(1)).is_ok() && rooms.find("e", v6(2)).is_ok());
+        assert_eq!(rooms.find("f", v6(3)).err(), Some(Full::Share));
+    }
+
     #[test]
     fn a_rooms_name_is_drawn_apart_from_its_seed() {
         let bytes: Vec<u8> = (0..40).map(|k| k * 5 + 1).collect();
@@ -607,9 +754,10 @@ mod tests {
         fn none(_: &mut [u8]) -> bool {
             false
         }
-        let rooms = Rooms::<Toy>::drawing(4, false, none);
-        assert_eq!(rooms.find("").err(), Some(Full::Server));
-        assert_eq!(rooms.find("ours").err(), Some(Full::Server));
+        let rooms = Rooms::<Toy>::drawing(4, false, Limits::default(), none);
+        let from = IpAddr::from([203, 0, 113, 1]);
+        assert_eq!(rooms.find("", from).err(), Some(Full::Server));
+        assert_eq!(rooms.find("ours", from).err(), Some(Full::Server));
         assert!(rooms.list().is_empty());
         assert_eq!(draw(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]), None, "cut short is none, not a shorter one");
     }

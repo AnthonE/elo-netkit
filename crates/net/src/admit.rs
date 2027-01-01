@@ -9,6 +9,8 @@
 //! - **A share per address.** One address holds at most [`Limits::per_address`] connections,
 //!   handshaking or open. Loopback is excepted: the server's own agents connect from it.
 //! - **A ceiling.** At most [`Limits::connections`] in all.
+//! - **A share of the rooms.** One address has at most [`Limits::rooms_per_address`] rooms open
+//!   that were opened for it (`rooms.rs`).
 //! - **A deadline.** A handshake, QUIC's and WebTransport's, finishes within [`HANDSHAKE`].
 
 use std::collections::HashMap;
@@ -31,12 +33,23 @@ pub struct Limits {
     pub loopback_excepted: bool,
     /// Handshakes under way past which an unvalidated address is sent a Retry first.
     pub retry_above: u32,
+    /// Rooms one address may have open at once, each charged to it until that room ends, and
+    /// never more than half of [`Config::rooms`](crate::Config::rooms). Joining a room that is
+    /// there is free. (Loopback is excepted from this too.)
+    pub rooms_per_address: u32,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         // A household or a campus behind one address brings a few.
-        Self { connections: 512, per_address: 8, loopback_excepted: true, retry_above: 32 }
+        Self {
+            connections: 512,
+            per_address: 8,
+            loopback_excepted: true,
+            retry_above: 32,
+            // Two groups of friends in one house; and eight addresses to take the default 16.
+            rooms_per_address: 2,
+        }
     }
 }
 
@@ -118,7 +131,7 @@ impl Admission {
 
 /// Whom a connection from `ip` (canonical) counts against: an IPv4 address, or an IPv6 address's
 /// /64, which is what one subscriber is given (a host can take any address in it).
-fn whose(ip: IpAddr) -> IpAddr {
+pub(crate) fn whose(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !(u128::from(u64::MAX)))),
         v4 => v4,

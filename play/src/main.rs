@@ -27,6 +27,7 @@ options
   --cert F --key F   a certificate and its key (PEM); without them the server makes its own
   --rooms N          the most rooms at once (16)
   --per-address N    the most players from one address (8; this machine is let off)
+  --rooms-per-address N   the most rooms opened from one address (2, and never over half)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -70,6 +71,9 @@ fn play(args: &[String]) -> anyhow::Result<()> {
             "--rooms" => c.rooms = value()?.parse().context("--rooms is a number")?,
             "--per-address" => {
                 c.limits.per_address = value()?.parse().context("--per-address is a number")?
+            }
+            "--rooms-per-address" => {
+                c.limits.rooms_per_address = value()?.parse().context("--rooms-per-address is a number")?
             }
             "--no-bots" => c.bots = false,
             "--no-build" => build = false,
