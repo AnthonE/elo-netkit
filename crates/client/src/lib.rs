@@ -434,24 +434,31 @@ impl<G: Game> Client<G> {
         }
         let (was, is) = (floats(&before.1), floats(&after));
         let left = self.error_left(now);
-        self.correction = 0.0;
-        for (k, blend) in <G::Me as Record>::BLENDS.iter().enumerate() {
-            let off = match blend {
-                Blend::Step => 0.0,
-                Blend::Line => was[k] - is[k],
-                Blend::Turn => record::short_way(is[k], was[k]),
-            };
-            self.correction += off.abs();
-            // No more is left to ease away than the player could have covered themselves in a
-            // while: a correction past that is no misprediction (a respawn, a teleport, the
-            // way back after a long stall), and a game that never said so in `me_jumped` would
-            // have it drawn as a slide across the map. Nor do corrections pile up past it.
-            let most = CATCH_UP * G::TICK_HZ as f32 * self.pace[k];
-            self.error.0[k] = match blend {
-                Blend::Line if off.abs() > most => 0.0,
-                Blend::Line => (left[k] + off).clamp(-most, most),
-                _ => left[k] + off,
-            };
+        let blends = <G::Me as Record>::BLENDS;
+        let off = |k: usize| match blends[k] {
+            Blend::Step => 0.0,
+            Blend::Line => was[k] - is[k],
+            Blend::Turn => record::short_way(is[k], was[k]),
+        };
+        self.correction = (0..blends.len()).map(|k| off(k).abs()).sum();
+        // No more is left to ease away than the player could have covered themselves in a
+        // while: a correction past that is no misprediction (a respawn, a teleport, the way
+        // back after a long stall), and a game that never said so in `me_jumped` would have it
+        // drawn as a slide across the map. Nor do corrections pile up past it. One measure for
+        // every field, the fastest of them: a player is pushed along ways they have not gone
+        // themselves, and is eased there as along any other. One who has yet to move at all has
+        // no measure, and is eased as ever.
+        let lines = || (0..blends.len()).filter(|k| blends[*k] == Blend::Line);
+        let pace = lines().map(|k| self.pace[k]).fold(0.0, f32::max);
+        let most = if pace > 0.0 { CATCH_UP * G::TICK_HZ as f32 * pace } else { f32::INFINITY };
+        // Put further than that along any of them, they are put: drawn there at once along all.
+        if lines().any(|k| off(k).abs() > most) {
+            self.error.0 = [0.0; MAX_FIELDS];
+            return;
+        }
+        for k in 0..blends.len() {
+            let e = left[k] + off(k);
+            self.error.0[k] = if blends[k] == Blend::Line { e.clamp(-most, most) } else { e };
         }
         self.error.1 = now;
     }
