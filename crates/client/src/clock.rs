@@ -574,14 +574,15 @@ mod tests {
     }
 
     /// What the clock costs a page: a snapshot taken, and a frame weighed with its three times
-    /// read. Printed, and held only to being nothing beside a frame.
+    /// read. Printed for whoever changes it, in a few milliseconds of run; held only to being
+    /// nothing beside a frame, which says little, as a timing on a busy box can say no more.
     #[test]
     fn a_snapshot_and_a_frame_cost_a_page_nothing_it_would_see() {
         let run = |frames: bool| {
             let mut c = Clock::new(30);
             let (mut now, mut sum) = (settle(&mut c, 30.0, 0.1, 5.0, 10.0), 0.0);
             let started = std::time::Instant::now();
-            for k in 0..400_000u32 {
+            for k in 0..20_000u32 {
                 now += 1.0 / 30.0;
                 let tick = (1000.0 + (now - 0.05) * 30.0) as u32;
                 // Now short, now to spare, now late: every way through it.
@@ -593,11 +594,11 @@ mod tests {
                 }
             }
             std::hint::black_box((sum, c.lead));
-            started.elapsed().as_secs_f64() * 1e9 / 400_000.0
+            started.elapsed().as_secs_f64() * 1e9 / 20_000.0
         };
-        // (The least of many short runs: a box that is doing something else lengthens the rest.)
-        let snapshot = (0..40).map(|_| run(false)).fold(f64::MAX, f64::min);
-        let both = (0..40).map(|_| run(true)).fold(f64::MAX, f64::min);
+        // (The least of a few short runs: a box that is doing something else lengthens the rest.)
+        let snapshot = (0..8).map(|_| run(false)).fold(f64::MAX, f64::min);
+        let both = (0..8).map(|_| run(true)).fold(f64::MAX, f64::min);
         println!(
             "a snapshot taken: {snapshot:.0} ns; and a frame weighed with its three times read: {both:.0} ns"
         );
