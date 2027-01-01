@@ -474,7 +474,8 @@ impl<G: Game> Replica<G> {
             Has::All => {
                 self.told[i].pressing = 0.0;
                 // Gone, and known to be: there is nothing more to ask until it is seen again.
-                if seen.is_none() {
+                // (Said twice is not known: both may be lost, and then it is said again.)
+                if seen.is_none() && self.told[i].base == self.told[i].count {
                     self.open[i / 64] &= !(1 << (i % 64));
                 }
             }
