@@ -202,7 +202,6 @@ fn a_line_that_changes_a_little_at_once_is_followed_without_going_back() {
 /// A route that got much longer is an honest line still: what is drawn slows until it is as far
 /// behind as it must now be, and never goes back.
 #[test]
-#[ignore = "a line that slows by more than 6 ticks at once re-anchors the view back: 3.7 ticks in one frame when 20 ms there and back becomes 300"]
 fn a_line_that_slows_a_lot_at_once_is_followed_without_going_back() {
     let (back, most, pace, stood) = slowed(10.0, 150.0);
     println!(

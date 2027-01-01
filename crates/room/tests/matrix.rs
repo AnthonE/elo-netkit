@@ -14,23 +14,26 @@
 //! - events: from the step that told one to the frame it was heard at;
 //! - bytes a second each way.
 //!
-//! Where the kit does not yet do what it should, the bound is written as it should be in a test
-//! of its own, ignored with the defect named: see the end.
+//! What the kit once did wrong on these lines (a lead wound up by a page that had stopped, a
+//! clock dragged back by what was read late, a view that went back, a figure that stood while its
+//! player pushed) has a test of its own at the end. And the game's tick rate is nothing a line
+//! should feel: the same lines are played at 20 and at 60 ticks a second and held to the same.
 
 mod rig;
 
-use netkit_room::toy::{HALF, Pick, Toy, wander};
+use netkit_room::toy::{HALF, Pick, Toy, Walkers, wander};
 use netkit_room::{Room, Stats};
 use netkit_sim::{Pcg32, Who};
 use rig::{Did, Rig, Shape};
 
-const HZ: f64 = 30.0;
 /// The match settles, is measured at rest, and then the fault comes (s).
 const REST: f64 = 10.0;
 const FAULT: f64 = 20.0;
 const END: f64 = 50.0;
 /// The lead or the view is back when it stays this near where it rested (ticks).
 const NEAR: f64 = 2.0;
+/// How long past the newest snapshot it has a view goes on before it waits (s).
+const WAITS: f64 = 0.2;
 /// What the toy's walker covers in a frame of a page at 60 a second, pushing.
 const WALK: f64 = 6.0 / 60.0;
 
@@ -127,8 +130,12 @@ impl Course {
 
     /// Seconds after `since` until it was near where it rested for good.
     fn back(&self, since: f64) -> f64 {
+        self.back_within(since, NEAR)
+    }
+
+    fn back_within(&self, since: f64, near: f64) -> f64 {
         let rest = self.rest();
-        let last = self.seen.iter().rev().find(|s| (s.1 - rest).abs() > NEAR).map_or(0.0, |s| s.0);
+        let last = self.seen.iter().rev().find(|s| (s.1 - rest).abs() > near).map_or(0.0, |s| s.0);
         (last - since).max(0.0)
     }
 }
@@ -162,19 +169,29 @@ struct Measured {
     biggest: usize,
     stats: Stats,
     seated: bool,
+    /// The game's ticks a second.
+    hz: f64,
 }
 
 fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured {
-    let mut rig = Rig::new(Room::<Toy>::new(7, true), seed);
+    measure_at::<30>(name, line, fault, seed)
+}
+
+/// The same with the game at `R` ticks a second. What is measured in ticks is given in thirtieths
+/// of a second, which at 30 are ticks: the same line is then held to the same numbers at any rate.
+fn measure_at<const R: u32>(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured {
+    let (hz, unit) = (f64::from(R), 30.0 / f64::from(R));
+    let mut rig = Rig::new(Room::<Walkers<R>>::new(7, true), seed);
     let (me, other) = (rig.join(line), rig.join(GOOD));
-    rig.held = Box::new(|seat, newest| wander(newest, seat));
+    // (The stick turns when it does at 30.)
+    rig.held = Box::new(|seat, newest| wander(newest * 30 / R, seat));
     // The seed's too: where in a tick the page's frames fall, and where in one the fault comes.
     // A line with no dice of its own is then a different run a seed all the same.
     let mut dice = Pcg32::new(seed, 99);
     rig.pages[me].shift(f64::from(dice.unit()) / 60.0);
-    let fault_at = FAULT + f64::from(dice.unit()) / HZ;
-    let ideal_lead = f64::from(line.ms) / 1000.0 * HZ + 2.0;
-    let ideal_view = f64::from(line.ms) / 1000.0 * HZ + 2.0;
+    let fault_at = FAULT + f64::from(dice.unit()) / hz;
+    let ideal_lead = f64::from(line.ms) / 1000.0 * hz + 2.0;
+    let ideal_view = f64::from(line.ms) / 1000.0 * hz + 2.0;
     let mut m = Measured {
         name,
         fault,
@@ -197,6 +214,7 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
         biggest: 0,
         stats: Stats::default(),
         seated: false,
+        hz,
     };
     // When each pick was told, by its number; and the time of each tick stepped.
     let (mut told, mut picks, mut stepped) = (vec![], 0u32, vec![0.0]);
@@ -220,7 +238,7 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
             Did::Tick => {
                 stepped.push(rig.now);
                 let t = rig.room.tick();
-                if t > 90 && t.is_multiple_of(15) && rig.now < END - 3.0 {
+                if t > 3 * R && t.is_multiple_of(R / 2) && rig.now < END - 3.0 {
                     picks += 1;
                     assert!(rig.pages[other].client.act(Pick { what: picks }), "the witness acts");
                 }
@@ -239,9 +257,12 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
                 }
                 let (snapshot, input) = c.ticks();
                 let view = c.clock().view_tick(now);
-                m.lead.seen.push((now, f64::from(input) - server - ideal_lead));
-                m.view.seen.push((now, server - view - ideal_view));
-                m.clock.seen.push((now, c.clock().server_now(now) - server));
+                m.lead.seen.push((now, (f64::from(input) - server - ideal_lead) * unit));
+                // (With no snapshot newer there is nothing further on to draw: the view waits a
+                // little past the newest it has, and that is then the least.)
+                let least = (server - ideal_view).min(f64::from(snapshot) + WAITS * hz);
+                m.view.seen.push((now, (least - view) * unit));
+                m.clock.seen.push((now, (c.clock().server_now(now) - server) * unit));
                 if now >= REST {
                     m.corrections.push(f64::from(c.health().correction));
                     // The stick is never let go of (`wander`), so a figure that stands is one
@@ -252,13 +273,13 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
                         let free = [x, y, is.x, is.y].iter().all(|v| v.abs() < HALF - 1.0);
                         m.own.still += u32::from(free && moved < 0.1);
                         m.own.moved = m.own.moved.max(moved);
-                        m.own.back = m.own.back.max(was_at - at);
+                        m.own.back = m.own.back.max((was_at - at) * unit);
                     }
                     last_own = Some((at, is.x, is.y));
                     m.view_ahead.0 += u32::from(view > f64::from(snapshot));
                     m.view_ahead.1 += 1;
                     if let Some(was) = last_view.filter(|was| view < *was) {
-                        m.view_back = (m.view_back.0 + 1, f64::max(m.view_back.1, was - view));
+                        m.view_back = (m.view_back.0 + 1, f64::max(m.view_back.1, (was - view) * unit));
                     }
                 }
                 last_view = Some(view);
@@ -280,6 +301,9 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
             _ => {}
         }
     }
+    // (Ticks stood in for, as the time they took.)
+    m.stood_rest = (m.stood_rest as f64 * unit).ceil() as usize;
+    m.stood_after = (m.stood_after as f64 * unit).ceil() as usize;
     m.early = sorted(std::mem::take(&mut m.early));
     m.corrections = sorted(std::mem::take(&mut m.corrections));
     m.unheard = picks - m.events.len() as u32;
@@ -295,15 +319,15 @@ fn measure(name: &'static str, line: Shape, fault: Fault, seed: u64) -> Measured
 
 /// What the kit does on a line today, each at its worst over sixty seeds with a little to spare
 /// (eight are played here): a change that makes any of them worse fails here. (Ticks, but where it says otherwise.)
+#[derive(Clone, Copy)]
 struct Bounds {
     /// Ticks stood in for at rest, from the fault on, and how long after it the last (s).
     stood: (usize, usize, f64),
     /// The lead at rest over the least that would do; the furthest from that; back within (s).
     lead: (f64, f64, f64),
     view: (f64, f64, f64),
-    /// Whether the view may step back, and the share of frames it may be ahead of the newest
-    /// snapshot taken (%).
-    steps_back: bool,
+    /// The share of frames the view may be ahead of the newest snapshot taken (%). (It steps
+    /// back on no line.)
     ahead: f64,
     /// Half of events within, and the worst (ms).
     events: (f64, f64),
@@ -329,7 +353,6 @@ const LINES: [Line; 8] = [
             stood: (0, 0, 0.0),
             lead: (1.5, 1.0, 0.0),
             view: (0.3, 0.5, 0.0),
-            steps_back: false,
             ahead: 0.0,
             events: (100.0, 100.0),
             correction: 0.0,
@@ -342,13 +365,12 @@ const LINES: [Line; 8] = [
         fault: Fault::None,
         meets: Bounds {
             stood: (8, 20, f64::MAX),
-            lead: (4.5, 8.0, f64::MAX),
+            lead: (3.5, 5.5, f64::MAX),
             view: (0.3, 0.5, 0.0),
-            steps_back: false,
             ahead: 4.0,
             events: (100.0, 300.0),
             correction: 1.0,
-            own: Own { still: 200, moved: 10.5, back: 0.0 },
+            own: Own { still: 0, moved: 2.0, back: 0.0 },
         },
     },
     Line {
@@ -357,13 +379,13 @@ const LINES: [Line; 8] = [
         fault: Fault::Tunnel(2.0),
         meets: Bounds {
             stood: (3, 66, 0.5),
-            lead: (2.5, 3.5, 6.0),
+            // (Its lead moves with the line at any time, as Wi-Fi's does: never far.)
+            lead: (2.5, 3.0, f64::MAX),
             view: (0.3, 1.0, 0.0),
-            steps_back: false,
             ahead: 8.0,
             events: (160.0, 2_250.0),
             correction: 6.0,
-            own: Own { still: 25, moved: 8.5, back: 0.0 },
+            own: Own { still: 0, moved: 9.0, back: 0.0 },
         },
     },
     Line {
@@ -372,9 +394,8 @@ const LINES: [Line; 8] = [
         fault: Fault::None,
         meets: Bounds {
             stood: (2, 2, f64::MAX),
-            lead: (2.5, 2.0, f64::MAX),
+            lead: (2.5, 2.5, f64::MAX),
             view: (0.3, 0.5, 0.0),
-            steps_back: false,
             ahead: 2.0,
             events: (250.0, 300.0),
             correction: 0.0,
@@ -386,14 +407,14 @@ const LINES: [Line; 8] = [
         shape: STEADY,
         fault: Fault::Freeze(1.0),
         meets: Bounds {
-            stood: (0, 50, 1.0),
-            lead: (1.5, 24.0, 6.5),
-            view: (0.3, 13.0, 2.5),
-            steps_back: false,
+            stood: (0, 35, 0.3),
+            lead: (1.5, 2.0, 0.5),
+            view: (0.3, 0.5, 0.0),
             ahead: 1.0,
             events: (150.0, 1_100.0),
             correction: 0.0,
-            own: Own { still: 170, moved: 10.5, back: 4.0 },
+            // (What its first frame back moves is what the server had them walk meanwhile.)
+            own: Own { still: 0, moved: 11.5, back: 0.0 },
         },
     },
     Line {
@@ -401,14 +422,13 @@ const LINES: [Line; 8] = [
         shape: STEADY,
         fault: Fault::Freeze(5.0),
         meets: Bounds {
-            stood: (0, 320, 6.0),
-            lead: (1.5, 170.0, 12.0),
-            view: (0.3, 40.0, 4.5),
-            steps_back: true,
-            ahead: 3.0,
+            stood: (0, 160, 0.3),
+            lead: (1.5, 2.0, 0.5),
+            view: (0.3, 0.5, 0.0),
+            ahead: 1.0,
             events: (150.0, 5_100.0),
             correction: 0.0,
-            own: Own { still: 480, moved: 9.5, back: 47.0 },
+            own: Own { still: 0, moved: 11.5, back: 0.0 },
         },
     },
     Line {
@@ -416,14 +436,13 @@ const LINES: [Line; 8] = [
         shape: STEADY,
         fault: Fault::Hide(5.0),
         meets: Bounds {
-            stood: (0, 200, 2.0),
-            lead: (1.5, 46.0, 8.0),
+            stood: (0, 160, 0.3),
+            lead: (1.5, 2.0, 0.5),
             view: (0.3, 0.5, 0.0),
-            steps_back: false,
             ahead: 0.0,
             events: (150.0, 5_100.0),
             correction: 0.0,
-            own: Own { still: 215, moved: 11.5, back: 4.1 },
+            own: Own { still: 0, moved: 11.5, back: 0.0 },
         },
     },
     Line {
@@ -432,13 +451,12 @@ const LINES: [Line; 8] = [
         fault: Fault::Stall(1.0),
         meets: Bounds {
             stood: (0, 0, 0.0),
-            lead: (1.5, 9.0, 4.5),
-            view: (0.3, 13.0, 2.5),
-            steps_back: true,
+            lead: (1.5, 2.0, 0.5),
+            view: (0.3, 0.5, 0.0),
             ahead: 4.0,
             events: (150.0, 1_100.0),
             correction: 0.0,
-            own: Own { still: 100, moved: 7.0, back: 0.0 },
+            own: Own { still: 0, moved: 2.0, back: 0.0 },
         },
     },
 ];
@@ -464,12 +482,19 @@ impl Measured {
     }
 
     fn holds(&self, b: &Bounds, seed: u64) {
-        let n = format!("{}, seed {seed}", self.name);
+        self.holds_within(b, seed, NEAR, 0.99);
+    }
+
+    /// The same, the lead counted back when it is within `near` of where it rested, and this
+    /// share of snapshots changing nothing.
+    fn holds_within(&self, b: &Bounds, seed: u64, near: f64, right: f64) {
+        let n = format!("{}, {} a second, seed {seed}", self.name, self.hz);
         // Nobody is removed, refused or kept from anything for their line or their page.
         assert!(self.seated, "{n}: still seated");
         assert_eq!(self.unheard + self.missed, 0, "{n}: every event heard");
-        assert!(self.down < 1_300.0 && self.up < 600.0 && self.biggest < 200, "{n}: {} B/s down", self.down);
-        assert_eq!(at(&self.corrections, 0.99), 0.0, "{n}: 99 of 100 snapshots change nothing");
+        let (down, up) = (self.down * 30.0 / self.hz, self.up * 30.0 / self.hz);
+        assert!(down < 1_300.0 && up < 600.0 && self.biggest < 200, "{n}: {down} B/s down at 30 a second");
+        assert_eq!(at(&self.corrections, right), 0.0, "{n}: {right} of snapshots change nothing");
         assert!(at(&self.corrections, 1.0) <= b.correction, "{n}: corrected {}", at(&self.corrections, 1.0));
         assert!(self.own.within(&b.own), "{n}: their own figure {:?}", self.own);
         let stood = (self.stood_rest, self.stood_after, self.stood_until);
@@ -478,12 +503,12 @@ impl Measured {
             "{n}: stood in {stood:?}"
         );
         for (what, c, b) in [("lead", &self.lead, b.lead), ("view", &self.view, b.view)] {
-            let (rest, furthest, back) = (c.rest(), c.furthest(FAULT), c.back(self.over()));
+            let (rest, furthest, back) = (c.rest(), c.furthest(FAULT), c.back_within(self.over(), near));
             assert!((-0.3..=b.0).contains(&rest), "{n}: the {what} rests {rest} over the least");
             assert!(furthest.abs() <= b.1, "{n}: the {what} went {furthest} from its rest");
             assert!(back <= b.2, "{n}: the {what} took {back} s to come back");
         }
-        assert!(b.steps_back || self.view_back.0 == 0, "{n}: the view stepped back {:?}", self.view_back);
+        assert_eq!(self.view_back.0, 0, "{n}: the view stepped back {} ticks", self.view_back.1);
         let ahead = 100.0 * f64::from(self.view_ahead.0) / f64::from(self.view_ahead.1);
         assert!(ahead <= b.ahead, "{n}: the view ahead of the newest snapshot in {ahead}% of frames");
         let (half, worst) = (at(&self.events, 0.5), at(&self.events, 1.0));
@@ -544,11 +569,8 @@ fn every_line_is_played_and_none_does_worse_than_it_did() {
             let m = measure(l.name, l.shape, l.fault, seed);
             runs.push((l.name, m.lead.seen.iter().map(|s| s.1).sum::<f64>().to_bits(), m.stats.bytes));
             m.holds(&l.meets, seed);
-            // A page that stops for five seconds has inputs refused as too far ahead when it is
-            // back: its own test below. Nothing else moves a count of a fault on any line.
-            if l.fault != Fault::Freeze(5.0) {
-                assert_eq!(m.faults(), [0; 7], "{}, seed {seed}: {:?}", l.name, m.stats);
-            }
+            // Nothing moves a count of a fault on any line.
+            assert_eq!(m.faults(), [0; 7], "{}, seed {seed}: {:?}", l.name, m.stats);
             if seed == 1 {
                 shown.push(m);
             }
@@ -599,15 +621,27 @@ fn a_fault_on_one_line_is_nobody_elses() {
     }
 }
 
-// What the kit does not yet do. Each bound is as it should be; each test fails today, and says by
-// how much in its `ignore`. Whoever puts the defect right takes the `ignore` off.
+// What the kit once did wrong, each held here to what is right. (Before: a page frozen a second
+// came back aimed 21.5 ticks too far ahead and 11.9 further behind, one hidden five seconds 42.0
+// ahead; a burst after a way down stalled a second took the view back 11.4 ticks in a frame; five
+// seconds frozen passed for a round trip, the server's time read 56.8 ticks ahead and six packets
+// were refused as too far ahead; and the player's own figure stood in 38 frames of 40 s on home
+// Wi-Fi, in 94 to 466 after each of these.)
 
 /// A page that stopped for a while was not on a slower line: when it is back it should be aimed
 /// where it was, not most of a second into the server's future.
 #[test]
-#[ignore = "a stall winds the input lead: 21.5 ticks over after a page freezes 1 s and 4.9 s to be within 2 of where it was; 42.0 and 6.5 s after 5 s hidden"]
 fn a_page_that_stopped_is_aimed_where_it_was_a_second_after_it_is_back() {
-    for fault in [Fault::Freeze(0.5), Fault::Freeze(1.0), Fault::Hide(1.0), Fault::Hide(5.0)] {
+    for fault in [
+        Fault::Freeze(0.1),
+        Fault::Freeze(0.2),
+        Fault::Freeze(0.3),
+        Fault::Freeze(0.5),
+        Fault::Freeze(1.0),
+        Fault::Hide(1.0),
+        Fault::Hide(5.0),
+        Fault::Hide(20.0),
+    ] {
         let m = measure("stopped", STEADY, fault, 1);
         let (furthest, back) = (m.lead.furthest(FAULT), m.lead.back(m.over()));
         println!("{fault:?}: the lead went {furthest:.1} ticks over and took {back:.1} s to come back");
@@ -619,7 +653,6 @@ fn a_page_that_stopped_is_aimed_where_it_was_a_second_after_it_is_back() {
 /// Snapshots read late in a burst say when the page read them, not what time it is on the server:
 /// after them the page has the server's time as before, and draws everyone as far behind it.
 #[test]
-#[ignore = "a burst of 15 or more late snapshots re-anchors the clock back: after a 1 s freeze the server's time is 1.2 ticks off and everyone is drawn 11.9 ticks further behind, 1.3 s to be within 2"]
 fn a_burst_of_late_snapshots_does_not_drag_the_servers_time_back() {
     for tenths in 4..=12 {
         let fault = Fault::Freeze(f64::from(tenths) / 10.0);
@@ -634,7 +667,6 @@ fn a_burst_of_late_snapshots_does_not_drag_the_servers_time_back() {
 /// A line that holds everything and lets it go at once is an honest one: nothing a player is
 /// shown on it goes back in time.
 #[test]
-#[ignore = "the view re-anchors backwards after a burst: 11.4 ticks in one frame when the way down stalls 1 s, 3.5 after 0.5 s"]
 fn the_view_never_steps_back_after_a_burst() {
     for tenths in 3..=15 {
         let fault = Fault::Stall(f64::from(tenths) / 10.0);
@@ -649,7 +681,6 @@ fn the_view_never_steps_back_after_a_burst() {
 
 /// A round trip is not the time a datagram waited for its page to read it.
 #[test]
-#[ignore = "a page frozen 5 s times round trips from when it read what queued: the clock runs 56.8 ticks ahead, the lead 158.5 over, 6 packets are refused as too far ahead and the view steps back 40.4 ticks"]
 fn a_long_freeze_does_not_pass_for_a_long_round_trip() {
     let m = measure("frozen", STEADY, Fault::Freeze(5.0), 1);
     let (clock, lead) = (m.clock.furthest(FAULT), m.lead.furthest(FAULT));
@@ -666,7 +697,6 @@ fn a_long_freeze_does_not_pass_for_a_long_round_trip() {
 /// Whoever pushes on a line that only fades now and then sees themselves walk: every frame, and a
 /// frame's walk or little more (being put right after a fade is eased over many).
 #[test]
-#[ignore = "as the input lead comes down after a fade the player's own figure is drawn at the newest input and no later: it steps a tick at a time, still in every other frame, 38 frames of 40 s on home Wi-Fi at seed 1 and up to 186 over sixty seeds; and a lead put up at once is 5 ticks of walk in one frame, 9.9 frames' worth (seed 34)"]
 fn a_player_on_wifi_sees_themselves_walk_every_frame() {
     for seed in [1, 2, 3, 34] {
         let m = measure("wifi", WIFI, Fault::None, seed);
@@ -682,7 +712,6 @@ fn a_player_on_wifi_sees_themselves_walk_every_frame() {
 /// once it runs again, drawn walking from its first frame, at a time that never goes back. (What
 /// its first frame back moves is the time it was away, and is not held to anything.)
 #[test]
-#[ignore = "after a fault the player's own figure stands while they push, and the time it is drawn at goes back: way down stalled 1 s, still in 94 frames and 5.4 frames' walk in one; page frozen 1 s, 160 frames and back 3.7 ticks; frozen 5 s, 466 and 45.6; hidden 5 s, 211 and 4.0"]
 fn a_player_sees_themselves_walk_after_a_fault_as_before_it() {
     for fault in [Fault::Stall(1.0), Fault::Freeze(1.0), Fault::Freeze(5.0), Fault::Hide(5.0)] {
         let m = measure("faulted", STEADY, fault, 1);
@@ -693,4 +722,60 @@ fn a_player_sees_themselves_walk_after_a_fault_as_before_it() {
             assert!(m.own.moved <= 2.0, "{fault:?}: {} frames' walk in one", m.own.moved);
         }
     }
+}
+
+/// A tick is the game's own business: the line and the page are what they are in seconds. The
+/// same lines with the game at 20 and at 60 ticks a second are held to what they are at 30, in
+/// time. What differs is what is counted in ticks and says so: two ticks of input in hand and a
+/// stand-in of four are less time at 60 and more at 20, and a line that loses by the datagram
+/// loses that many more.
+#[test]
+fn a_line_is_the_same_line_whatever_the_games_tick_rate() {
+    type Play = fn(&'static str, Shape, Fault, u64) -> Measured;
+    let started = std::time::Instant::now();
+    for (hz, play) in [(20.0, measure_at::<20> as Play), (60.0, measure_at::<60> as Play)] {
+        // A tick at this rate in ticks at 30, where that is more than one; and the other way.
+        let (grain, more) = (f64::max(1.0, 30.0 / hz), f64::max(1.0, hz / 30.0));
+        let mut shown = vec![];
+        for seed in 1..=8 {
+            for l in &LINES {
+                let m = play(l.name, l.shape, l.fault, seed);
+                let (mut b, loses) = (l.meets, l.shape.loss > 0.0 || l.shape.fade > 0.0);
+                // The lead goes up a tick at a time, and rests within one.
+                b.lead = (b.lead.0 * grain, b.lead.1 * grain, if loses { f64::MAX } else { b.lead.2 });
+                // The view rests two ticks behind the newest snapshot, and an event is heard
+                // as it gets to its tick: three ticks of this rate for three at 30.
+                let later = 3.0 * (1000.0 / hz - 1000.0 / 30.0).max(0.0);
+                b.events = (b.events.0 + later, b.events.1 + later);
+                b.view.0 += 0.1;
+                // A line that loses by the datagram has that many more lost, and two ticks in
+                // hand are less time to lose them in.
+                let mut right = 0.99;
+                if loses {
+                    b.stood =
+                        ((b.stood.0 as f64 * more) as usize, (b.stood.1 as f64 * more) as usize, f64::MAX);
+                    b.ahead *= more;
+                    right = 1.0 - 0.01 * more;
+                }
+                // What a page back from a stop moves at once is what the server's stand-in
+                // walked: four ticks, whatever a tick is.
+                if matches!(l.fault, Fault::Freeze(_) | Fault::Hide(_)) {
+                    b.own.moved *= grain;
+                }
+                m.holds_within(&b, seed, NEAR * grain, right);
+                assert_eq!(m.faults(), [0; 7], "{}, {hz} a second, seed {seed}: {:?}", l.name, m.stats);
+                // And what is time alone is the same to the tick of 30: the server's time as the
+                // page has it, and where the view is after a fault.
+                let (clock, view) = (m.clock.furthest(FAULT), m.view.furthest(FAULT));
+                assert!(clock.abs() <= 1.0, "{}, {hz} a second: the server's time {clock} off", l.name);
+                assert!(view.abs() <= b.view.1, "{}, {hz} a second: the view {view} from its rest", l.name);
+                if seed == 1 {
+                    shown.push(m);
+                }
+            }
+        }
+        println!("the game at {hz} ticks a second, in thirtieths of a second where the table says ticks:");
+        table(&shown);
+    }
+    println!("two rates took {:.2} s", started.elapsed().as_secs_f64());
 }

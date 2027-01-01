@@ -10,7 +10,7 @@
 
 mod clock;
 
-pub use clock::Clock;
+pub use clock::{Clock, Said};
 
 use std::collections::VecDeque;
 
@@ -24,11 +24,11 @@ use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_FIELDS, Words, record}
 use netkit_sim::{Game, Record, floats};
 
 /// Ticks of the player's input and predictions kept.
-const HISTORY: usize = 128;
-/// Records of an entity kept to draw between.
-const TRACK: usize = 16;
-/// Ticks over which an entity that lay still is drawn into its next record.
-const BLEND: f64 = 3.0;
+const HISTORY: usize = 512;
+/// Records of an entity kept to draw between: more than the view is ever behind the newest.
+const TRACK: usize = 32;
+/// How long an entity that lay still takes to be drawn into its next record (s), a tick at least.
+const BLEND: f64 = 0.1;
 /// Acts unconfirmed at once.
 const ACTS: usize = 32;
 /// How fast a wrong prediction is eased away (1/s).
@@ -75,7 +75,7 @@ impl<E: Record> Thing<E> {
         self.n += 1;
     }
 
-    fn at(&self, at: f64, jumped: fn(&E, &E) -> bool) -> Option<E> {
+    fn at(&self, at: f64, blend: f64, jumped: fn(&E, &E) -> bool) -> Option<E> {
         let track = &self.track[..self.n];
         let k = track.iter().rposition(|(t, _)| f64::from(*t) <= at)?;
         let (ta, a) = track[k];
@@ -86,7 +86,7 @@ impl<E: Record> Thing<E> {
         }
         // Nothing said since `a` means nothing changed since: it only set off for `b` at the end.
         let gap = f64::from(tb - ta);
-        let over = gap.min(BLEND);
+        let over = gap.min(blend);
         let t = (at - f64::from(ta) - (gap - over)) / over;
         Some(if t <= 0.0 { a } else { a.between(&b, t as f32) })
     }
@@ -135,6 +135,9 @@ pub struct Client<G: Game> {
     inputs: [(u32, G::Input); HISTORY],
     /// The newest tick this player has input for.
     newest: u32,
+    /// The page's time at their last frame, and how long its frames take, smoothed (s).
+    seen: f64,
+    frame: f64,
     acts: VecDeque<Stamped<G::Act>>,
     act_seq: u16,
     /// The next new stream is the same seat on a new line ([`resume`](Self::resume)).
@@ -173,6 +176,8 @@ impl<G: Game> Client<G> {
             ack: AckWindow::default(),
             inputs: [(0, G::Input::default()); HISTORY],
             newest: 0,
+            seen: f64::NEG_INFINITY,
+            frame: 0.0,
             acts: VecDeque::with_capacity(ACTS),
             act_seq: 0,
             resuming: false,
@@ -251,7 +256,8 @@ impl<G: Game> Client<G> {
             let ms = (now * 1000.0) as u64 as u16;
             let rtt = (self.newest != 0 && h.hold_ms < 1_023)
                 .then(|| (f64::from(ms.wrapping_sub(h.time_echo)) - f64::from(h.hold_ms)) / 1000.0);
-            self.clock.on_snapshot(h.tick, now, rtt, h.depth);
+            let said = Said { depth: h.depth, held: f64::from(h.hold_ms) / 1000.0, made: self.newest };
+            self.clock.on_snapshot(h.tick, now, rtt, said);
             self.me_kept[(h.tick % ME_KEPT) as usize] = (h.tick, w);
             self.correct(h.tick, G::Me::from_words(&w), now);
         }
@@ -412,13 +418,25 @@ impl<G: Game> Client<G> {
 
     /// Call every frame with what the player holds now. True when there is something to send.
     pub fn update(&mut self, now: f64, held: G::Input) -> bool {
+        // A frame that took far longer than this page's frames do is the page stopping for a
+        // moment (a slow page's all take long, and are its pace).
+        let took = now - self.seen;
+        let stopped = took > 2.0 * self.frame + 1.0 / f64::from(G::TICK_HZ);
+        self.frame =
+            if took.is_finite() { self.frame + 0.2 * (took.clamp(0.0, 1.0) - self.frame) } else { 0.0 };
+        self.seen = now;
         if !self.clock.synced() {
             return false;
         }
         let target = self.clock.input_tick(now).max(1);
-        if self.newest == 0 || target > self.newest + MAX_TICKS as u32 {
+        let asleep = self.newest == 0 || target > self.newest + MAX_TICKS as u32;
+        if asleep {
             // Just seated, or the page was asleep: carry on from now.
             self.newest = target - 1;
+        }
+        if asleep || stopped {
+            // What the server had in hand for the ticks up to here is nothing the line did.
+            self.clock.resumed(target, now);
         }
         if target <= self.newest {
             return false;
@@ -504,7 +522,8 @@ impl<G: Game> Client<G> {
     /// Everything else, as it is drawn at `now`.
     pub fn things(&self, now: f64) -> impl Iterator<Item = (usize, G::Entity)> {
         let at = self.clock.view_tick(now);
-        self.things.iter().enumerate().filter_map(move |(k, t)| Some((k, t.at(at, G::jumped)?)))
+        let blend = (BLEND * f64::from(G::TICK_HZ)).max(1.0);
+        self.things.iter().enumerate().filter_map(move |(k, t)| Some((k, t.at(at, blend, G::jumped)?)))
     }
 
     /// The newest there is of every entity, with the tick it was so: not for drawing.
