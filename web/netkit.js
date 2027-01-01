@@ -19,7 +19,15 @@
 // moved no further by the page itself until word comes, and a page may say the line is bad;
 // nobody is removed for it).
 //
-// If the server ever had more events for this player than it keeps for one (the tab was hidden for
+// A tab out of view makes no frames, so it holds nothing and sends no input (the server stands in
+// for its player, as for any input that did not come); it is still handed what the server sends,
+// and says each time what it has, so nothing is kept waiting for it and it misses nothing. That
+// needs the page to run when a datagram comes, which browsers let a hidden tab do: what they stop
+// there is `requestAnimationFrame`, and timers, which come once a second and after some minutes
+// once a minute. A tab the browser has frozen or put to sleep (a phone's in the background, a
+// desktop's saving memory or power) runs nothing at all, and says nothing until it is back.
+//
+// If the server ever had more events for this player than it keeps for one (the tab was frozen for
 // a long while, say), the ones it had no room for are not sent and the page is told how many:
 // `frame()`'s `missed` is that count for the frame it is learnt in (0 otherwise), `match.onmissed`
 // is called with it, and `match.health()` has the totals. Nobody is dropped for it. An event is an
@@ -447,6 +455,13 @@ class Match {
     this.stats.packetsIn++;
     this.bytes().set(b);
     this.nk.nk_receive(b.length, came);
+    // With no frame lately to say it (a tab out of view), what the page has is said here: an
+    // ack alone, and the acts still held. No input: none was held.
+    const n = this.nk.nk_ack(now());
+    if (n && this.line && !this.away) {
+      this.stats.bytesOut += n;
+      this.line.send(this.bytes().slice(0, n));
+    }
   }
 
   ended(why, code) {

@@ -27,7 +27,7 @@ globalThis.WebAssembly = {
     new Uint8Array(memory.buffer).set(schema);
     const none = () => 0;
     const exports = { memory, nk_bytes: none, nk_floats: () => 1 << 17, nk_schema: () => schema.length };
-    for (const f of ["nk_update", "nk_packet", "nk_frame", "nk_event", "nk_health", "nk_act"]) exports[f] = none;
+    for (const f of ["nk_update", "nk_packet", "nk_ack", "nk_frame", "nk_event", "nk_health", "nk_act"]) exports[f] = none;
     exports.nk_receive = () => void wasm.received++;
     exports.nk_resume = () => void wasm.resumed++;
     // As the game's own does: whether there is a player, the player, how many, then each thing.

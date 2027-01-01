@@ -28,7 +28,7 @@ fn raw(tick: u32, first_act: u16, n_acts: u32, words: &mut dyn FnMut(u8) -> u32,
     w.write_u32(0);
     w.write_u16(0);
     w.write_u32(tick);
-    w.write_bits(7, 3);
+    w.write_bits(8, 4);
     let mut base = [0; MAX_FIELDS];
     (0..8).for_each(|_| record::<Push>(&mut w, words, &mut base));
     w.write_bits(n_acts, 4);

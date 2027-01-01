@@ -139,7 +139,7 @@ fn a_seed_plays_the_same_run_every_time_and_another_seed_another() {
 }
 
 #[test]
-fn a_hidden_page_takes_what_comes_and_sends_nothing_and_a_frozen_one_does_neither() {
+fn a_hidden_page_takes_what_comes_and_acks_it_and_a_frozen_one_does_neither() {
     let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
     (0..3).for_each(|_| _ = rig.join(Shape::clean(20.0)));
     rig.held = Box::new(|seat, newest| wander(newest, seat));
@@ -150,9 +150,11 @@ fn a_hidden_page_takes_what_comes_and_sends_nothing_and_a_frozen_one_does_neithe
     let before: Vec<_> = rig.pages.iter().map(|p| (p.client.ticks(), p.up.offered)).collect();
     rig.ticks(29);
     let after: Vec<_> = rig.pages.iter().map(|p| (p.client.ticks(), p.up.offered)).collect();
-    // Hidden: snapshots taken as they came, no input made, nothing sent.
+    // Hidden: snapshots taken as they came, no input made, and once its frames are known to
+    // have stopped an ack for each tick's, no more.
     assert!(after[0].0.0 >= before[0].0.0 + 28);
-    assert_eq!((after[0].0.1, after[0].1), (before[0].0.1, before[0].1));
+    assert_eq!(after[0].0.1, before[0].0.1);
+    assert!((15..=29).contains(&(after[0].1 - before[0].1)), "{}", after[0].1 - before[0].1);
     assert!(!rig.pages[0].awake());
     // Frozen: nothing at all, and the datagrams wait.
     assert_eq!(after[1], before[1]);

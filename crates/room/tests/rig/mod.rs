@@ -4,7 +4,7 @@
 //! A [`Link`] is one way along a line: it delays, jitters, loses, shuffles, doubles, fades (a
 //! burst of loss), goes down altogether for a while, or holds everything and lets it land at once.
 //! A [`Page`] is a player's: it makes frames at its own rate, and may be hidden (frames stop,
-//! datagrams are still taken as they come) or frozen (nothing runs, and what queued is read at
+//! datagrams are still taken as they come, and acked) or frozen (nothing runs, and what queued is read at
 //! once when it is back, stamped then). All of it can be set while a match runs.
 //!
 //! The server steps at its tick; what pages sent goes in as it landed, stamped when it landed.
@@ -160,7 +160,8 @@ const READS: &str = "a page reads every datagram the room sent it";
 /// How a page is not running.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Asleep {
-    /// A tab out of view: no frames, so nothing is sent; datagrams are taken as they come.
+    /// A tab out of view: no frames, so no input is sent; datagrams are taken as they come, and
+    /// acked.
     Hidden,
     /// Nothing runs at all: what came meanwhile is read at once afterwards, and stamped then.
     Frozen,
@@ -387,8 +388,13 @@ impl<G: Game> Rig<G> {
         match p.asleep {
             Some((until, how)) if now < until - 1e-9 => {
                 if how == Asleep::Hidden {
+                    // It runs when a datagram comes, and says then what it has.
                     while let Some((at, b)) = p.down.take(now) {
                         p.client.receive(&b, at).expect(READS);
+                        let mut buf = [0; 1200];
+                        if let Some(n) = p.client.ack(at, &mut buf) {
+                            p.up.send(at, &buf[..n]);
+                        }
                     }
                 }
                 return;

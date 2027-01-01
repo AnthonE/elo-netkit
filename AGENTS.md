@@ -115,6 +115,13 @@ needs changing.
   `stale` (true from then on): draw "reconnecting" from them if you like. Their
   input goes up all the while, nobody is removed for it, and when word comes
   they are where the server has them. A shorter outage is walked through.
+- A tab out of view makes no frames, so `match.frame()` is not called and no
+  input goes up (the server stands in for the player, as for any tick whose
+  input did not come). It is still handed what the server sends, and acks it
+  as it comes, so nothing is kept waiting for it and it misses no event. A
+  tab the browser froze (a phone's in the background) runs nothing, acks
+  nothing, and is told what it missed when it is back. `node e2e/hidden.mjs
+  URL` hides a tab in a real browser and counts what it goes on sending.
 - A page that stopped (a hidden tab, a long frame) or a line that held
   everything and let it go at once changes no clock: the player is aimed
   where they were, and nothing drawn goes back in time. If the server's own
@@ -170,9 +177,10 @@ they come, and a seat that did nothing for 3 seconds may do 32 in a row.
 
 Events arrive once and in order, a few thousand a second to a player if a
 game tells that many. A step may tell 1,024, and a player may have 1,024
-waiting: one whose page answers nothing for long enough (a hidden tab, while
-events keep coming) is not sent what there was no room for, and is told how
-many in their place, once: `missed` in what `match.frame()` returns,
+waiting: one whose page answers nothing for long enough (a tab the browser
+froze, a way up that is down, while events keep coming) is not sent what
+there was no room for, and is told how many in their place, once: `missed`
+in what `match.frame()` returns,
 `match.onmissed`, and `eventsMissed` in `match.health()`. They keep their
 seat, and nobody else waits. The game's `retell` then says again what still
 holds: keep it to a few events, since the word of the gap waits until all of

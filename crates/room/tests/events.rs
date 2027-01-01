@@ -237,10 +237,12 @@ fn past_what_the_line_carries_events_wait_and_then_a_gap_says_how_many_were_miss
 
 #[test]
 fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits_on_them() {
-    // Two a tick for two minutes: 7,200 events, and one page is hidden for the first minute.
+    // Two a tick for two minutes: 7,200 events, and for the first minute one page is hidden and
+    // nothing it says gets up its line: it takes what comes, and the server hears no word of it.
     let mut w = World::new(loud(2, 3_600, false), 100.0, 10.0, 0.02);
     w.ticks(60);
     w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
+    w.rig.pages[0].up.cut(w.rig.now, f64::INFINITY);
     let sent_before = w.rig.pages[0].down.offered;
     for t in 60..1_860u32 {
         w.tick();
@@ -256,6 +258,7 @@ fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits
 
     // They come back.
     w.rig.pages[0].wake();
+    w.rig.pages[0].up.mend();
     w.ticks(1_740 + 150);
     let (events, missed, gaps) = account(&w.heard[0]);
     println!("the silent one: {events} heard, {missed} missed in {gaps} gap");
@@ -266,6 +269,39 @@ fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits
     let h = w.rig.pages[0].client.health();
     assert_eq!((h.events_missed, h.event_gaps), (missed, 1));
     assert_eq!(account(&w.heard[1]), (7_200, 0, 0), "the other never missed one");
+}
+
+/// A tab out of view makes no frames, and is handed what comes all the same: it says then what
+/// it has, so the server keeps nothing waiting for it and it misses nothing. (It said nothing
+/// until a frame once, and a minute of this was the gap in the test above.)
+#[test]
+fn a_hidden_page_goes_on_answering_and_misses_nothing() {
+    // 300 ms there and back, ±40 ms, a tenth lost; 8 events a tick; hidden for a minute.
+    let mut w = World::new(loud(8, 3_600, false), 300.0, 40.0, 0.1);
+    w.ticks(60);
+    w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
+    // (Once what was on its way when it hid has landed.)
+    w.ticks(30);
+    let (up, bytes, late) =
+        (w.rig.pages[0].up.offered, w.rig.pages[0].up.bytes, w.rig.room.stats().inputs_late);
+    w.ticks(1_770);
+    let s = *w.rig.room.stats();
+    assert_eq!((s.events_dropped, s.event_gaps, s.malformed), (0, 0, 0), "{s:?}");
+    assert_eq!(s.inputs_late, late, "an ack is no input come late");
+    // What it sent meanwhile: an ack for a tick's datagrams at most, and no input it never held.
+    let acks = w.rig.pages[0].up.offered - up;
+    println!("hidden for 1,770 ticks: {acks} acks, {} bytes each", (w.rig.pages[0].up.bytes - bytes) / acks);
+    assert!((900..=1_770).contains(&acks), "{acks}");
+    assert!(
+        w.rig.pages[0].stood_in() >= 1_700,
+        "the server stood in for them: nothing they held was made up"
+    );
+    w.rig.pages[0].wake();
+    w.ticks(1_740 + 300);
+    for (p, heard) in w.players() {
+        assert_eq!(account(heard), (8 * 3_600, 0, 0), "seat {}", p.seat);
+        assert_eq!(w.rig.room.who(p.seat), Some(Who::Person));
+    }
 }
 
 /// The twin of the two above: nothing in them touches a player who answers, however bad the line.
@@ -390,12 +426,15 @@ fn a_game_that_tells_much_again_closes_the_gap_once() {
 /// while the game goes on telling, and loses their seat for none of it.
 #[test]
 fn much_told_again_reaches_a_player_on_a_bad_line_while_the_game_goes_on() {
-    // A hidden tab for a minute of 4 events a tick, then back: 300 ms, ±40, a tenth lost.
+    // A hidden tab that nothing is heard from for a minute of 4 events a tick, then back: 300 ms,
+    // ±40, a tenth lost.
     let mut w = World::new(retelling(loud(4, 3_600, false), 500), 300.0, 40.0, 0.1);
     w.ticks(60);
     w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
+    w.rig.pages[0].up.cut(w.rig.now, f64::INFINITY);
     w.ticks(1_800);
     w.rig.pages[0].wake();
+    w.rig.pages[0].up.mend();
     w.ticks(1_740 + 600);
     let (p, heard) = (&w.rig.pages[0], &w.heard[0]);
     let (events, missed, gaps) = account(heard);

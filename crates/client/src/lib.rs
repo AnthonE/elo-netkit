@@ -34,6 +34,9 @@ const BLEND: f64 = 0.1;
 /// and [`Health::stale`] says so: the server may have them anywhere. Longer than an outage a
 /// line comes back from, so that one is walked through as the line's player would have it.
 const PREDICT: f64 = 3.0;
+/// How long after a frame a page's frames are taken to have stopped (s): longer than any page's
+/// stride, and far less than the server keeps anything waiting for an ack.
+const QUIET: f64 = 0.25;
 /// Acts unconfirmed at once.
 const ACTS: usize = 32;
 /// How fast a wrong prediction is eased away (1/s).
@@ -183,6 +186,10 @@ pub struct Client<G: Game> {
     correction: f32,
     /// Datagrams not taken, by why: [`Health::late`], [`Health::no_baseline`], [`Health::refused`].
     passed: [u32; 3],
+    /// Something was taken since the server was last told what this page has; and when an ack
+    /// alone last went ([`ack`](Self::ack)).
+    unsaid: bool,
+    acked: f64,
 }
 
 impl<G: Game> Default for Client<G> {
@@ -217,6 +224,8 @@ impl<G: Game> Client<G> {
             missed: 0,
             correction: 0.0,
             passed: [0; 3],
+            unsaid: false,
+            acked: f64::NEG_INFINITY,
         }
     }
 
@@ -225,7 +234,10 @@ impl<G: Game> Client<G> {
     pub fn receive(&mut self, bytes: &[u8], now: f64) -> Result<(), DecodeError> {
         let took = self.take(bytes, now);
         let why = match took {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                self.unsaid = true;
+                return Ok(());
+            }
             Ok(false) => 0,
             Err(DecodeError::NoBaseline) => 1,
             Err(_) => 2,
@@ -551,6 +563,34 @@ impl<G: Game> Client<G> {
             p.acts[p.n_acts] = *a;
             p.n_acts += 1;
         }
+        p.encode(buf)
+    }
+
+    /// What to send when a datagram has been taken and the page's frames have stopped (a tab out
+    /// of view makes none, and goes on being handed what comes): word of what the page has, and
+    /// the acts it still holds, with no input, since none was held. So the server is not left
+    /// keeping everything for a player who has it. `None` while frames are being made (their
+    /// packets say it), when nothing new was taken, or within half a tick of the last.
+    ///
+    /// Call it after [`receive`](Self::receive). It needs the page to run when a datagram
+    /// comes, which a browser lets a hidden tab do; one it has frozen runs nothing, and says
+    /// nothing until it is back.
+    pub fn ack(&mut self, now: f64, buf: &mut [u8]) -> Option<usize> {
+        let quiet = now - self.seen > QUIET && now - self.acked >= 0.5 / f64::from(G::TICK_HZ);
+        if !self.unsaid || !quiet || self.ack.ack().0 == 0 {
+            return None;
+        }
+        let mut p = InputPacket::<G::Input, G::Act> {
+            ack: self.ack.ack(),
+            time_ms: (now * 1000.0) as u64 as u16,
+            tick: self.newest,
+            ..InputPacket::default()
+        };
+        for a in self.acts.iter().take(MAX_ACTS) {
+            p.acts[p.n_acts] = *a;
+            p.n_acts += 1;
+        }
+        (self.unsaid, self.acked) = (false, now);
         p.encode(buf)
     }
 

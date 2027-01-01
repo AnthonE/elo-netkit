@@ -28,6 +28,8 @@ pub struct InputPacket<I, A> {
     /// The tick of `inputs[0]`; `inputs[i]` is for `i` ticks before it.
     pub tick: u32,
     pub inputs: [I; MAX_TICKS],
+    /// None in a packet that only says what the player has: a page whose frames have stopped
+    /// (a tab out of view) made no input, and sends none it did not.
     pub n_inputs: usize,
     /// Oldest first, numbered in a row.
     pub acts: [Stamped<A>; MAX_ACTS],
@@ -101,7 +103,7 @@ impl<I: Record, A: Record> InputPacket<I, A> {
     /// Into `buf`: the bytes written, or `None` if it doesn't fit or isn't well made.
     pub fn encode(&self, buf: &mut [u8]) -> Option<usize> {
         let () = Self::BOUNDED;
-        if !(1..=MAX_TICKS).contains(&self.n_inputs) || self.n_acts > MAX_ACTS {
+        if self.n_inputs > MAX_TICKS || self.n_acts > MAX_ACTS {
             return None;
         }
         let mut w = BitWriter::new(buf);
@@ -111,7 +113,7 @@ impl<I: Record, A: Record> InputPacket<I, A> {
         w.write_u32(self.ack.2);
         w.write_u16(self.time_ms);
         w.write_u32(self.tick);
-        w.write_bits(self.n_inputs as u32 - 1, 3);
+        w.write_bits(self.n_inputs as u32, 4);
         // Each against the one after it: held keys cost a bit a tick.
         let mut base = [0; MAX_FIELDS];
         for i in &self.inputs[..self.n_inputs] {
@@ -145,9 +147,12 @@ impl<I: Record, A: Record> InputPacket<I, A> {
             ack: (r.read_u8(), r.read_u16(), r.read_u32()),
             time_ms: r.read_u16(),
             tick: r.read_u32(),
-            n_inputs: r.read_bits(3) as usize + 1,
+            n_inputs: r.read_bits(4) as usize,
             ..Self::default()
         };
+        if p.n_inputs > MAX_TICKS {
+            return Err(DecodeError::Invalid);
+        }
         let mut base = [0; MAX_FIELDS];
         for i in &mut p.inputs[..p.n_inputs] {
             base = record::read::<I>(&mut r, &base)?;
@@ -213,6 +218,24 @@ mod tests {
         let n = p.encode(&mut buf).unwrap();
         assert_eq!(InputPacket::decode(&buf[..n]).unwrap(), p);
         assert!(n < 32, "{n} bytes");
+    }
+
+    #[test]
+    fn a_packet_with_no_input_says_what_the_player_has_and_what_they_did() {
+        let mut p = packet();
+        p.n_inputs = 0;
+        p.inputs = Default::default();
+        let mut buf = [0u8; 256];
+        let n = p.encode(&mut buf).unwrap();
+        assert_eq!(InputPacket::decode(&buf[..n]).unwrap(), p);
+        p.n_acts = 0;
+        p.acts = Default::default();
+        let n = p.encode(&mut buf).unwrap();
+        assert_eq!(InputPacket::decode(&buf[..n]).unwrap(), p);
+        assert!(n <= 15, "{n} bytes");
+        // More inputs than a packet has is not one of ours.
+        p.n_inputs = MAX_TICKS + 1;
+        assert_eq!(p.encode(&mut buf), None);
     }
 
     #[test]

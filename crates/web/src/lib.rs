@@ -100,6 +100,12 @@ impl<G: Game> Door<G> {
         self.client.packet(now, &mut self.bytes).unwrap_or(0)
     }
 
+    /// An ack alone into the bytes, when a datagram was taken and the page's frames have stopped
+    /// ([`Client::ack`]): its length, or 0 for none.
+    pub fn ack(&mut self, now: f64) -> usize {
+        self.client.ack(now, &mut self.bytes).unwrap_or(0)
+    }
+
     /// What to draw, into the floats: whether there is a player yet, the player, how many things,
     /// then each one's number and fields. Returns how many things.
     pub fn frame(&mut self, now: f64) -> usize {
@@ -264,6 +270,10 @@ macro_rules! export {
             #[unsafe(no_mangle)]
             pub extern "C" fn nk_packet(now: f64) -> u32 {
                 with(|d| d.packet(now) as u32)
+            }
+            #[unsafe(no_mangle)]
+            pub extern "C" fn nk_ack(now: f64) -> u32 {
+                with(|d| d.ack(now) as u32)
             }
             #[unsafe(no_mangle)]
             pub extern "C" fn nk_frame(now: f64) -> u32 {
