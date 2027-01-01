@@ -94,16 +94,19 @@ pub const UNI_STREAMS: u32 = 8;
 /// player is a hello of a kilobyte.
 pub const STREAM_WINDOW: u32 = 64 << 10;
 pub const CONNECTION_WINDOW: u32 = 4 * STREAM_WINDOW;
-/// How many ticks of snapshots may wait to go out to one player. When a line can't carry what a
-/// room sends, the oldest waiting is dropped for the newest: a snapshot is worth sending for a few
-/// ticks and worthless after. The library's megabyte held minutes of them at an ordinary match's
-/// pace, each delivered in its turn, late.
+/// How many ticks may wait to go out to one player, each the largest a tick can be. What waits
+/// is counted in bytes ([`DATAGRAM_SEND_BUFFER`]), not in ticks: of an ordinary match's small
+/// snapshots many more ticks than this fit. When a line can't carry what a room sends, the oldest
+/// waiting is dropped for the newest: a snapshot is worth sending for a few ticks and worthless
+/// after. The library's megabyte held minutes of them at an ordinary match's pace, each
+/// delivered in its turn, late.
 pub const SNAPSHOT_TICKS: usize = 4;
-/// That, in bytes: every datagram a tick may have ([`MAX_PARTS`]) at its largest, with the few
-/// bytes each is wrapped in and kept under.
+/// That, in bytes (13,776): every datagram a tick may have ([`MAX_PARTS`]) at its largest, with
+/// the few bytes each is wrapped in and kept under.
 pub const DATAGRAM_SEND_BUFFER: usize = SNAPSHOT_TICKS * MAX_PARTS * (MAX_DATAGRAM + 48);
-/// Datagrams from a player that may wait to be read, in bytes: several dozen inputs, read as they
-/// come. (It is also the largest datagram a peer is told it may send.)
+/// Datagrams from a player that may wait to be read, in bytes: 59 of the largest there may be,
+/// and of a page's inputs, each a small part of that, many times as many, read as they come. (It
+/// is also the largest datagram a peer is told it may send.)
 pub const DATAGRAM_RECEIVE_BUFFER: usize = 64 << 10;
 
 // A hello fits in what a stream takes unread, a whole tick in what waits to go out, and a
@@ -311,6 +314,13 @@ mod tests {
     use wtransport::ClientConfig;
 
     use super::*;
+
+    #[test]
+    fn what_may_wait_is_as_many_bytes_as_is_said() {
+        assert_eq!(DATAGRAM_SEND_BUFFER, 13_776);
+        assert_eq!(DATAGRAM_SEND_BUFFER / (MAX_DATAGRAM + 48), SNAPSHOT_TICKS * MAX_PARTS);
+        assert_eq!(DATAGRAM_RECEIVE_BUFFER / MAX_DATAGRAM, 59);
+    }
 
     /// A server's end of a connection from this machine, with the page's end kept open.
     async fn a_line() -> (wtransport::Connection, wtransport::Connection) {
