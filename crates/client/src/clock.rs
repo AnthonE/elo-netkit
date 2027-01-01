@@ -234,6 +234,10 @@ impl Clock {
     /// the ticks before it is the page's doing, not the line's.
     pub fn resumed(&mut self, tick: u32, now: f64) {
         self.steer_from = self.steer_from.max(tick);
+        self.forget(now);
+    }
+
+    fn forget(&mut self, now: f64) {
         self.depths = [(i64::MIN, 0); PARTS];
         self.since = now;
         (self.short, self.weighed) = (None, now);
@@ -324,6 +328,11 @@ impl Clock {
         // Both go where they are put at the bounded pace, so neither ever goes back.
         let to = arrive + half + self.lead;
         let jump = first || to - own > SNAP * hz;
+        if jump {
+            // Input is made from somewhere else at once: what is said of the ticks before
+            // there was never the lead's to answer for.
+            self.resumed((now * hz + to).floor().max(0.0) as u32, now);
+        }
         self.own.aim(now, if jump { to } else { own }, to);
         self.draw.aim(now, if jump { to } else { draw }, to);
         // A view that waited for want of snapshots is where it waited, if it must now be further
@@ -346,9 +355,13 @@ impl Clock {
     /// to spare for a while, the lead gives some back.
     fn steer(&mut self, tick: u32, now: f64, dt: f64, said: Said, settled: bool) {
         // While the input's time is on its way to where it was put (the server's time moved),
-        // what the server has in hand says nothing of the lead. Nor does what is said of ticks
-        // from before the page last stopped.
-        if !settled || tick < self.steer_from {
+        // what the server has in hand says nothing of the lead, and nor does what it had before.
+        // Nor does what is said of ticks from before the page last stopped.
+        if !settled {
+            self.forget(now);
+            return;
+        }
+        if tick < self.steer_from {
             return;
         }
         let depth = f64::from(said.depth);

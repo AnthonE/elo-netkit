@@ -443,6 +443,20 @@ fn a_line_that_was_slow_for_a_while_is_as_it_was_once_it_is_quick_again() {
     assert!(f.lead <= 7.0, "{f:?}");
 }
 
+/// The same at 60 ticks a second and 80 ms each way: the input's time is put somewhere at once
+/// as the line comes back, and what the server said of the ticks before is not the lead's to
+/// answer for, nor is what it says while the input's time is on its way there. (Weighed, the lead
+/// went 15 ticks over its rest where it now goes 10, 111 ticks were stood in for where 109 are,
+/// and the player's own figure was still for 18 frames where it is for 15.)
+#[test]
+fn a_lead_is_not_raised_for_what_was_said_before_the_inputs_time_was_put_elsewhere() {
+    let f = felt::<60>(80.0, |rig, me, t| {
+        rig.pages[me].down.shape = Shape::clean(if (1.0..4.0).contains(&t) { 1000.0 } else { 80.0 });
+    });
+    println!("80 ms, the way down a second long for three, at 60 ticks a second: {f:?}");
+    assert!(f.lead <= 11.0 && f.stood <= 109 && f.still <= 15, "{f:?}");
+}
+
 /// A way down that got 0.4 s shorter at once leaves the lead with more than it needs: it is
 /// given back at a pace the player's own figure does not show.
 #[test]
@@ -488,7 +502,7 @@ fn a_lead_is_no_more_ticks_than_the_server_keeps_at_any_rate() {
 
 /// A player who joins over a long line has the lead it takes from the first round trip timed:
 /// their first input is there 1.2 s after they are seated at 300 ms each way, where a lead
-/// raised only as the server ran short had it there 0.6 s later.
+/// raised only as the server ran short had it there 0.3 s later.
 #[test]
 fn a_player_on_a_far_line_is_heard_as_soon_as_the_line_allows() {
     let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
