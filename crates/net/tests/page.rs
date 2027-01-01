@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-#[test]
-fn the_page_gives_up_on_a_server_that_does_not_answer_and_never_on_one_that_does() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e/dial.mjs");
+/// Runs one of the page's tests, and fails with what it said.
+fn node(script: &str) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e").join(script);
     let ran = match Command::new("node").arg(&script).output() {
         Ok(ran) => ran,
         // (`cargo play check` needs Node too, and says so: this is not where to learn of it.)
@@ -13,4 +13,14 @@ fn the_page_gives_up_on_a_server_that_does_not_answer_and_never_on_one_that_does
     };
     let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
     assert!(ran.status.success(), "{said}");
+}
+
+#[test]
+fn the_page_gives_up_on_a_server_that_does_not_answer_and_never_on_one_that_does() {
+    node("dial.mjs");
+}
+
+#[test]
+fn the_page_says_why_a_match_ended_and_why_a_join_was_refused_in_the_servers_words() {
+    node("line.mjs");
 }

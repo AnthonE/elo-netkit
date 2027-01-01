@@ -108,6 +108,13 @@ needs changing.
 - The player is pulled about: rule 2 or 3. `game.match.health().correction`
   should stay at 0.
 - To try it on a bad line in one tab: `?ping=150&loss=0.1`.
+- A match online ended, or never began: the page is told why, in the
+  server's words. `match.onend(why, code)` has a sentence for the player and
+  a code for the page (`stopping`, `closed`, or `lost` for a line that went
+  with no word); `match.onstopping(why, seconds)` comes first when the server
+  was asked to stop. `connect` throws the reason a join was refused (`that
+  room is full`), with `error.code` and, when the server knows, the seconds
+  to wait in `error.retry`.
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0

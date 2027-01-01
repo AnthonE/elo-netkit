@@ -19,6 +19,15 @@
 // `frame()`'s `missed` is that count for the frame it is learnt in (0 otherwise), `match.onmissed`
 // is called with it, and `match.health()` has the totals. Nobody is dropped for it. An event is an
 // instant: draw what lasts from `me` and `things`, and a missed one leaves nothing wrong.
+//
+// When a match on a server ends, `match.onend(why, code)` is called once: `why` is a sentence for
+// the player, the server's own when it said one ("the server is stopping", "the match closed"),
+// and `code` tells them apart for the page ("stopping", "closed", or "lost" for a line that went
+// with no word). Before a server stops it says so: `match.onstopping(why, seconds)`, and
+// `match.stopping` after. `connect` throws an Error whose message is the reason, in the server's
+// words when it refused ("that room is full"); `error.code` is then its code ("room_full",
+// "server_full", "address_rooms", "not_answering", "stopping", "other_rules") and `error.retry`
+// the seconds to wait before asking again, when the server knows.
 
 const now = () => performance.now() / 1000;
 
@@ -82,10 +91,12 @@ function by(until, what, late) {
 }
 
 /**
- * Dials a server and says hello: its transport and its answer (`seat`, `room`), or an error that
- * says what went wrong. Nothing here waits on the server for longer than `timeout` seconds in
- * all: a UDP port that is blocked, or a server that is up and stuck, answers nothing, and a
- * browser left to itself waits on that for as long as it likes.
+ * Dials a server and says hello: its transport, its answer (`seat`, `room`), and the stream the
+ * two were said on (`said()` is the server's next line on it, `say` writes one), or an error that
+ * says what went wrong: in the server's own words if it refused, with its `code` and the seconds
+ * to `retry` after. Nothing here waits on the server for longer than `timeout` seconds in all: a
+ * UDP port that is blocked, or a server that is up and stuck, answers nothing, and a browser left
+ * to itself waits on that for as long as it likes.
  */
 export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
   if (!("WebTransport" in globalThis)) throw new Error("this browser can't play online (no WebTransport)");
@@ -115,24 +126,32 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
   // However it ends, it is told through the match, or thrown from here.
   wt.closed.catch(() => {});
   try {
-    await by(
-      until,
-      wt.ready,
-      `no answer from the server on UDP port ${at.port} in ${timeout} seconds: the port may be blocked, on this network or at the server`,
-    );
+    const late = `no answer from the server on UDP port ${at.port} in ${timeout} seconds: the port may be blocked, on this network or at the server`;
+    await by(until, wt.ready, late).catch((e) => {
+      if (e.message === late) throw e;
+      // Turned away before a word could be said (QUIC has no words for a page here): a server
+      // with all the connections it takes, or all it takes from one address, does this.
+      throw Object.assign(
+        new Error("the server did not take the connection: it may be full, or have too many from your address. Try again in a moment"),
+        { code: "refused" },
+      );
+    });
     const hello = await by(until, wt.createBidirectionalStream(), "the server didn't open a stream in time");
     const w = hello.writable.getWriter();
+    const say = (words) => w.write(new TextEncoder().encode(JSON.stringify(words) + "\n"));
     // (Not waited on: a server that takes nothing is the deadline's to find, below.)
-    w.write(new TextEncoder().encode(JSON.stringify({ rules: kit.rules, room }) + "\n")).catch(() => {});
+    say({ rules: kit.rules, room }).catch(() => {});
+    const said = lines(hello.readable);
     const answer = JSON.parse(
-      await by(
+      (await by(
         until,
-        firstLine(hello.readable),
+        said(),
         `the server took the connection and gave no seat in ${timeout} seconds: try again in a moment`,
-      ),
+      )) ?? '{"error":"the server hung up"}',
     );
-    if (answer.error) throw new Error(answer.error);
-    return { wt, answer };
+    // Its reason in its own words; and for the page, which reason, and how long to wait.
+    if (answer.error) throw Object.assign(new Error(answer.error), { code: answer.code, retry: answer.retry });
+    return { wt, answer, said, say, done: () => w.close() };
   } catch (e) {
     try {
       wt.close();
@@ -147,7 +166,7 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
  * (ten, unless you say), or this throws an error that says why not.
  */
 export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}) {
-  const { wt, answer } = await dial(kit, url, { room, timeout });
+  const { wt, answer, said } = await dial(kit, url, { room, timeout });
   const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
   const line = {
     // Never waits: a datagram there is no room for is one the next will cover.
@@ -164,9 +183,31 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
       match.receive(value);
     }
   })().catch(() => {});
+  // What the server says after its answer comes on the same stream: that it is stopping, and
+  // its last word before it closes the line. (Why a connection was closed, a browser tells no
+  // page: without these every ending would read as a line that was lost.)
+  (async () => {
+    for (let line; (line = await said()) !== null; ) {
+      let word;
+      try {
+        word = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (word.stopping) {
+        match.stopping = { why: word.stopping, at: now() + (word.in ?? 0) };
+        if (match.open) match.onstopping?.(word.stopping, word.in ?? 0);
+      }
+      if (word.bye) {
+        match.ended(word.bye, word.code ?? "closed");
+        // Heard: hanging up spares the server its wait for us.
+        return wt.close();
+      }
+    }
+  })().catch(() => {});
   wt.closed.then(
-    (c) => match.ended(c?.reason || "the server closed the match"),
-    () => match.ended("the connection was lost"),
+    (c) => match.ended(c?.reason || "the server closed the match", "lost"),
+    () => match.ended("the connection was lost", "lost"),
   );
   return match;
 }
@@ -176,6 +217,7 @@ class Match {
   static async on(kit, line, about) {
     const m = new Match();
     Object.assign(m, await open(kit.module), about, { line, open: true, onend: null, onmissed: null });
+    Object.assign(m, { onstopping: null, stopping: null });
     m.eventsMissed = 0;
     m.things = new Map();
     m.me = null;
@@ -260,10 +302,10 @@ class Match {
     this.nk.nk_receive(b.length, now());
   }
 
-  ended(why) {
+  ended(why, code) {
     if (!this.open) return;
     this.open = false;
-    this.onend?.(why);
+    this.onend?.(why, code);
   }
 
   #write(fields, from) {
@@ -283,15 +325,22 @@ class Match {
 
 const unhex = (s) => Uint8Array.from(s.match(/../g), (h) => parseInt(h, 16));
 
-async function firstLine(readable) {
+/** A stream's text a line at a time: each call is the next line, or null once it has ended. */
+function lines(readable) {
   const r = readable.getReader();
-  let text = "";
   const decoder = new TextDecoder();
-  while (!text.includes("\n")) {
-    const { value, done } = await r.read();
-    if (done) break;
-    text += decoder.decode(value, { stream: true });
-  }
-  r.releaseLock();
-  return text || '{"error":"the server hung up"}';
+  let text = "";
+  return async () => {
+    for (;;) {
+      const at = text.indexOf("\n");
+      if (at >= 0) {
+        const line = text.slice(0, at);
+        text = text.slice(at + 1);
+        return line;
+      }
+      const { value, done } = await r.read();
+      if (done) return null;
+      text += decoder.decode(value, { stream: true });
+    }
+  };
 }

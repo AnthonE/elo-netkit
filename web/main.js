@@ -152,9 +152,10 @@ async function play(online) {
     match?.close();
     game.match = next;
     next.onend = (why) => {
-      say(`${why}. Playing here instead.`);
+      say(`${why[0].toUpperCase()}${why.slice(1)}. Playing here instead.`);
       play(false);
     };
+    next.onstopping = (why, seconds) => say(`${why[0].toUpperCase()}${why.slice(1)} in ${seconds} s.`);
     $("play").textContent = online ? "Play here with bots" : "Play online";
   } catch (e) {
     say(`Can't play online: ${e.message}.`);
