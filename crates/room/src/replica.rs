@@ -23,8 +23,11 @@ use netkit_sim::{Game, Record, Slate};
 
 use crate::Stats;
 
-/// Datagrams remembered while their acks are awaited.
-const SENT: usize = 128;
+/// Datagrams remembered while their acks are awaited: all a player may be sent in as many ticks
+/// as an entity's records reach back (`snapshot::KEPT`), so an ack that late still finds its
+/// datagram, at three a tick as at one. (A bit an entity number for each: 48 bytes a player for
+/// every number, where 128 datagrams took 16, beside the few hundred its records take.)
+const SENT: usize = MAX_PARTS * 128;
 /// Datagrams a player is sent in one tick, at most.
 pub const MAX_PARTS: usize = 3;
 /// Events a player may have waiting: sent and not yet known to have arrived, or not yet sent. As

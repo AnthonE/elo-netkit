@@ -16,13 +16,14 @@ record! { struct Mover { x: range(-50.0, 50.0, 14), y: range(-50.0, 50.0, 14), f
 
 record! { struct Own { x: float, y: float } }
 
-/// Forty things that all move every tick, in everyone's sight; a score of theirs changes now and
-/// then. At `HZ` ticks a second.
-struct Herd<const HZ: u32>(u32);
+/// `N` things that all move every tick, in everyone's sight; a score of theirs changes now and
+/// then. At `HZ` ticks a second. Forty go in one datagram a tick, three hundred take all three.
+struct Herd<const HZ: u32, const N: usize = HERD>(u32);
 
 const HERD: usize = 40;
+const CROWD: usize = 300;
 
-impl<const HZ: u32> Herd<HZ> {
+impl<const HZ: u32, const N: usize> Herd<HZ, N> {
     fn mover(&self, k: usize) -> Mover {
         let a = self.0 as f32 * 0.9 / HZ as f32 + k as f32;
         Mover {
@@ -35,11 +36,11 @@ impl<const HZ: u32> Herd<HZ> {
     }
 }
 
-impl<const HZ: u32> Game for Herd<HZ> {
+impl<const HZ: u32, const N: usize> Game for Herd<HZ, N> {
     const NAME: &'static str = "herd";
     const SEATS: usize = 2;
     const TICK_HZ: u32 = HZ;
-    const MAX_ENTITIES: usize = 64;
+    const MAX_ENTITIES: usize = if N <= 64 { 64 } else { 512 };
     type Input = ();
     type Act = ();
     type Me = Own;
@@ -53,7 +54,7 @@ impl<const HZ: u32> Game for Herd<HZ> {
         self.0 += 1;
     }
     fn view(&self, _: usize, see: &mut View<'_, Mover>) {
-        (0..HERD).for_each(|k| see.put(k, &self.mover(k)));
+        (0..N).for_each(|k| see.put(k, &self.mover(k)));
     }
     fn me(&self, _: usize) -> Own {
         Own { x: self.0 as f32 * 0.1, y: 1.0 }
@@ -67,10 +68,10 @@ impl<const HZ: u32> Game for Herd<HZ> {
 /// carries it (their input is on time: only what the server knows they have is late). Bytes a
 /// tick and bits a record (a datagram's, over the records in it) once the match has settled,
 /// and whether the page has every mover as the server had it at the end.
-fn cost<const HZ: u32>(lag: usize, secs: u32) -> (f64, f64, f64, u64) {
-    let mut room = Room::<Herd<HZ>>::new(11, false);
+fn cost<const HZ: u32, const N: usize>(lag: usize, secs: u32) -> (f64, f64, f64, u64) {
+    let mut room = Room::<Herd<HZ, N>>::new(11, false);
     let seat = room.join().unwrap();
-    let mut client = Client::<Herd<HZ>>::new();
+    let mut client = Client::<Herd<HZ, N>>::new();
     let mut acks = VecDeque::new();
     let (mut now, mut mail) = (1.0, Vec::new());
     let settle = 4 * HZ;
@@ -97,9 +98,11 @@ fn cost<const HZ: u32>(lag: usize, secs: u32) -> (f64, f64, f64, u64) {
     }
     // Whatever the acks did, what the page holds is what was sent: the newest of every mover.
     let held: Vec<_> = client.newest_things().collect();
-    assert_eq!(held.len(), HERD, "lag {lag}");
+    assert_eq!(held.len(), N, "lag {lag}");
     for (k, tick, e) in held {
-        assert_eq!((tick, e), (room.tick(), room.game().mover(k).crossed()), "lag {lag}, mover {k}");
+        // (Of a crowd not every one fits in a tick: the newest said of each is what is held.)
+        assert!(N > HERD || tick == room.tick(), "lag {lag}, mover {k}");
+        assert_eq!(e, Herd::<HZ, N>(tick).mover(k).crossed(), "lag {lag}, mover {k}");
     }
     let s = room.stats();
     let bytes = (s.bytes - from.bytes) as f64;
@@ -119,7 +122,7 @@ fn bytes_a_tick_against_ack_lag() {
     );
     let mut last: Option<[(f64, f64, f64, u64); 2]> = None;
     for lag in [0, 2, 4, 6, 7, 8, 9, 10, 12, 16, 24, 32, 48, 64, 72, 80, 96, 112, 128, 160] {
-        let at = [cost::<30>(lag, 30), cost::<60>(lag, 30)];
+        let at = [cost::<30, HERD>(lag, 30), cost::<60, HERD>(lag, 30)];
         let ms = |hz: f64| lag as f64 * 1000.0 / hz;
         println!(
             "{lag:4} ({:5.0} {:5.0}): {:7.1} {:6.1} {:5.2}  {:7.1} {:6.1} {:5.2}",
@@ -148,6 +151,33 @@ fn bytes_a_tick_against_ack_lag() {
             }
         }
         last = Some(at);
+    }
+}
+
+/// The same for a player sent three datagrams a tick: an ack finds its datagram remembered as
+/// many ticks back as one's would be, so the curve has no cliff there either. (It had: 128
+/// datagrams were remembered, 42 ticks of three, and past that everything went whole at once,
+/// the player's own state too.)
+#[test]
+fn bytes_a_tick_against_ack_lag_at_three_datagrams_a_tick() {
+    println!("ack lag in ticks (ms at 60 Hz): bytes a tick, bits a record, share whole, own state whole");
+    let mut last: Option<(f64, f64, f64, u64)> = None;
+    for lag in [0, 8, 16, 32, 40, 42, 44, 48, 56, 64, 80, 96, 112, 128, 160] {
+        let now = cost::<60, CROWD>(lag, 15);
+        println!(
+            "{lag:4} ({:5.0}): {:7.1} {:6.1} {:5.2} {:4}",
+            lag as f64 * 1000.0 / 60.0,
+            now.0,
+            now.1,
+            now.2,
+            now.3
+        );
+        assert!(lag > 64 || now.2 == 0.0, "lag {lag}: {:.2} of the records went whole", now.2);
+        assert!(lag > 48 || now.3 == 0, "lag {lag}: their own state went whole {} times", now.3);
+        if let Some(last) = last {
+            assert!(now.0 < last.0 * 1.10, "lag {lag}: {:.1} bytes a tick after {:.1}", now.0, last.0);
+        }
+        last = Some(now);
     }
 }
 
