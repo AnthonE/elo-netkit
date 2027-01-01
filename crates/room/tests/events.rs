@@ -1,7 +1,7 @@
 //! Events are never lost unseen. Each arrives once and in order, far more of them a second than a
 //! round trip used to let through; a player owed more than a room keeps is told how many they
 //! missed, in their place, and the game may tell again what still holds; nobody is removed, and
-//! nobody else waits.
+//! nobody else waits. And an event reaches only those the game says may hear it.
 
 use std::collections::VecDeque;
 
@@ -14,19 +14,23 @@ record! { pub struct Said { by: bits(4), n: bits(24) } }
 
 /// Who `retell` says an event is by: it carries how many have been told.
 const STATE: u32 = 15;
+/// Who a seat is told an event is by when it may hear it and not know whose it was.
+const SOMEONE: u32 = 14;
 
 /// A game that only talks: so many events to everyone every tick, for so many ticks, each numbered
-/// and by the seats in turn.
+/// and by the seats in turn. With `fog`, what an odd seat does is an even seat's to know nothing of
+/// (seat 1) or to hear without a name (seat 3).
 pub struct Loud {
     each: u32,
     until: u32,
+    fog: bool,
     t: u32,
     told: u32,
 }
 
 /// The seed of a [`Loud`] that tells `each` a tick for `until` ticks.
-fn loud(each: u32, until: u32) -> u64 {
-    u64::from(each) | u64::from(until) << 16
+fn loud(each: u32, until: u32, fog: bool) -> u64 {
+    u64::from(each) | u64::from(until) << 16 | u64::from(fog) << 32
 }
 
 impl Game for Loud {
@@ -40,7 +44,13 @@ impl Game for Loud {
     type Event = Said;
 
     fn new(seed: u64) -> Self {
-        Loud { each: seed as u32 & 0xffff, until: (seed >> 16) as u32 & 0xffff, t: 0, told: 0 }
+        Loud {
+            each: seed as u32 & 0xffff,
+            until: (seed >> 16) as u32 & 0xffff,
+            fog: seed >> 32 & 1 == 1,
+            t: 0,
+            told: 0,
+        }
     }
 
     fn step(&mut self, _: &[Nil], events: &mut Events<Said>) {
@@ -50,6 +60,14 @@ impl Game for Loud {
                 events.all(Said { by: self.told % 4, n: self.told });
                 self.told += 1;
             }
+        }
+    }
+
+    fn hears(&self, seat: usize, e: &Said) -> Option<Said> {
+        match (self.fog && seat.is_multiple_of(2), e.by) {
+            (true, 1) => None,
+            (true, 3) => Some(Said { by: SOMEONE, ..*e }),
+            _ => Some(*e),
         }
     }
 
@@ -209,7 +227,7 @@ fn account(heard: &[Heard<Said>]) -> (u32, u32, u32) {
 /// Events a second one player hears of `each` told a tick for 20 seconds, 2% of datagrams lost; and
 /// how many they were told they missed.
 fn carried(each: u32, rtt: f32) -> (u32, u32) {
-    let mut w = World::new(loud(each, 600), rtt, 0.0, 0.02);
+    let mut w = World::new(loud(each, 600, false), rtt, 0.0, 0.02);
     w.ticks(600);
     let (events, _, _) = account(&w.players[0].heard);
     w.ticks(150);
@@ -243,7 +261,7 @@ fn the_most_events_a_second_at_four_round_trips() {
 #[test]
 fn past_what_the_line_carries_events_wait_and_then_a_gap_says_how_many_were_missed() {
     // 7,680 a second for ten seconds, over 300 ms: several times what gets through.
-    let mut w = World::new(loud(256, 300), 300.0, 20.0, 0.02);
+    let mut w = World::new(loud(256, 300, false), 300.0, 20.0, 0.02);
     w.ticks(300);
     for p in &w.players {
         assert_eq!(w.room.who(p.seat), Some(Who::Person));
@@ -267,7 +285,7 @@ fn past_what_the_line_carries_events_wait_and_then_a_gap_says_how_many_were_miss
 #[test]
 fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits_on_them() {
     // Two a tick for two minutes: 7,200 events, and one page is hidden for the first minute.
-    let mut w = World::new(loud(2, 3_600), 100.0, 10.0, 0.02);
+    let mut w = World::new(loud(2, 3_600, false), 100.0, 10.0, 0.02);
     w.ticks(60);
     w.players[0].silent = true;
     let sent_before = w.players[0].datagrams;
@@ -302,7 +320,7 @@ fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits
 fn a_player_who_answers_on_a_bad_line_hears_everything_and_is_told_of_no_gap() {
     // 300 ms there and back, ±40 ms, one datagram in ten lost each way, and 240 events a second:
     // more than twice what that round trip once carried.
-    let mut w = World::new(loud(8, 1_800), 300.0, 40.0, 0.1);
+    let mut w = World::new(loud(8, 1_800, false), 300.0, 40.0, 0.1);
     w.ticks(900);
     // And the line goes for two seconds.
     w.cut = true;
@@ -320,7 +338,7 @@ fn a_player_who_answers_on_a_bad_line_hears_everything_and_is_told_of_no_gap() {
 
 #[test]
 fn a_step_that_tells_more_than_a_step_may_is_counted_for_everyone() {
-    let mut w = World::new(loud(3_000, 1), 100.0, 0.0, 0.0);
+    let mut w = World::new(loud(3_000, 1, false), 100.0, 0.0, 0.0);
     w.ticks(120);
     for p in &w.players {
         let (events, missed, gaps) = account(&p.heard);
@@ -329,8 +347,43 @@ fn a_step_that_tells_more_than_a_step_may_is_counted_for_everyone() {
 }
 
 #[test]
+fn an_event_reaches_only_those_the_game_says_may_hear_it() {
+    let mut w = World::new(loud(4, 900, true), 100.0, 20.0, 0.05);
+    w.ticks(900 + 120);
+    let heard = |k: usize| {
+        let all = w.players[k].heard.iter().map(|h| match h {
+            Heard::Event(e) => *e,
+            Heard::Missed(_) => panic!("nothing was missed"),
+        });
+        all.collect::<Vec<_>>()
+    };
+    let (even, odd) = (heard(0), heard(1));
+    assert_eq!((w.players[0].seat % 2, w.players[1].seat % 2), (0, 1));
+    // The odd seat hears all of it, as told.
+    assert_eq!(odd.len(), 3_600);
+    assert!(odd.iter().enumerate().all(|(k, e)| (e.n, e.by) == (k as u32, k as u32 % 4)));
+    // The even seat: nothing of seat 1's, seat 3's with no name on it, the rest whole, in order.
+    assert_eq!(even.len(), 2_700);
+    assert!(even.iter().all(|e| e.by != 1 && e.by != 3), "a hidden seat's event got out");
+    let should = (0..3_600u32).filter(|n| n % 4 != 1).map(|n| (n, if n % 4 == 3 { SOMEONE } else { n % 4 }));
+    assert!(even.iter().map(|e| (e.n, e.by)).eq(should));
+    assert_eq!(w.room.stats().events_dropped, 0);
+}
+
+/// Without a rule of its own a game's events go to whoever they were told to, as they always have.
+#[test]
+fn a_game_with_no_rule_tells_everyone_as_before() {
+    let mut w = World::new(loud(4, 300, false), 100.0, 20.0, 0.05);
+    w.ticks(300 + 120);
+    for p in &w.players {
+        assert_eq!(account(&p.heard), (1_200, 0, 0));
+        assert!(p.heard.iter().any(|h| matches!(h, Heard::Event(e) if e.by == 1)));
+    }
+}
+
+#[test]
 fn a_datagram_of_any_bits_is_refused_whole_or_taken_and_never_panics() {
-    let mut w = World::new(loud(64, 200), 50.0, 0.0, 0.0);
+    let mut w = World::new(loud(64, 200, false), 50.0, 0.0, 0.0);
     let mut odd = Client::<Loud>::new();
     let mut dice = Pcg32::new(4, 4);
     for _ in 0..200 {

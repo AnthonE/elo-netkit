@@ -76,6 +76,15 @@ pub trait Game: Sized + 'static {
     /// One step. `inputs` has one for every seat; an empty seat's is `Input::default()`.
     fn step(&mut self, inputs: &[Self::Input], events: &mut Events<Self::Event>);
 
+    /// What `seat` hears of an event it is told: all of it (as here), a form with less in it (a
+    /// shot heard and not placed), or `None`. Asked for each player an event is for, on the tick
+    /// it happened, whether it was told to all or to one: so one rule says who may know, and
+    /// [`Events::all`] of something a hidden player did gives nobody away. Like
+    /// [`view`](Self::view), what is left out here never leaves the server.
+    fn hears(&self, _seat: usize, event: &Self::Event) -> Option<Self::Event> {
+        Some(*event)
+    }
+
     /// `seat` was owed more events than a player may have waiting (they answered nothing for a
     /// long while, or a step told more than there is room for), so some were never sent. Their
     /// page has been told how many, in their place; nobody is removed for it. Tell here, again,
@@ -139,7 +148,7 @@ impl<E: Record> Events<E> {
         Self { list: Vec::with_capacity(n), room: n, lost: 0 }
     }
 
-    /// Tells everyone. Ask first whether everyone may know.
+    /// Tells everyone [`Game::hears`] lets hear it. Ask first whether everyone may know.
     pub fn all(&mut self, e: E) {
         self.push(None, e);
     }

@@ -47,6 +47,7 @@ error names the field.
 | what everyone may know: the round's clock, who leads | also `Me`, the same for all. What didn't change costs almost nothing |
 | players, coins, shots | `Entity`: one record for all of them, with a `kind`, and each kind its own run of numbers |
 | something that happened: a goal, a hit | `Event`, told to all or to one seat |
+| who may hear of it, and how much | `hears(seat, event)`: the event, one with less in it, or `None`. Asked for each player an event is for |
 | what a player who missed events must still know | `retell(seat, events)`: the score, whose turn. Better: keep what lasts in `Me` or an `Entity` |
 | a number the page needs too | `PAGE`, then `kit.facts.name` |
 
@@ -76,6 +77,10 @@ somewhere for events to go (its `lost()` counts any there was no room for).
 4. **`view` is the only way out.** Leave out what a player shouldn't know. Never
    send it and hide it on the page. Remember what else gives it away: a
    scoreboard made from who you can see will be missing whoever is hidden.
+   An event is a way out too: one that names or places a hidden player is
+   kept from those who can't see them in `hears`, which without a rule of
+   yours lets everyone it was told to hear all of it. `Me` goes to its own
+   seat as `me` returns it.
 5. **`Input` is what is held, not what was pressed.** Send `fire` while the
    button is down, and in `step` act on the tick it wasn't down before.
 6. **An entity keeps its number for life.** If a number is used again, or a

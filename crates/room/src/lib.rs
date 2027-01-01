@@ -256,8 +256,11 @@ impl<G: Game> Room<G> {
         self.tick = next;
         for (to, e) in self.events.iter() {
             for (k, s) in self.seats.iter_mut().enumerate() {
-                if s.who == Some(Who::Person) && to.is_none_or(|t| t == k) {
-                    s.replica.event(next, e, &mut self.stats);
+                if s.who == Some(Who::Person)
+                    && to.is_none_or(|t| t == k)
+                    && let Some(e) = self.game.hears(k, e)
+                {
+                    s.replica.event(next, &e, &mut self.stats);
                 }
             }
         }
@@ -276,7 +279,9 @@ impl<G: Game> Room<G> {
                 self.again.clear();
                 self.game.retell(k, &mut self.again);
                 for (_, e) in self.again.iter() {
-                    s.replica.event(next, e, &mut self.stats);
+                    if let Some(e) = self.game.hears(k, e) {
+                        s.replica.event(next, &e, &mut self.stats);
+                    }
                 }
                 if self.again.lost() > 0 {
                     s.replica.miss(self.again.lost(), &mut self.stats);
