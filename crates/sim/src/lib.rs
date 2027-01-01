@@ -230,15 +230,14 @@ impl<E: Record> Events<E> {
 
 /// What one player sees: filled by [`Game::view`].
 pub struct View<'a, E: Record> {
-    slate: &'a mut Slate,
-    _of: core::marker::PhantomData<E>,
+    slate: &'a mut Slate<E>,
 }
 
 impl<'a, E: Record> View<'a, E> {
     /// Over a wiped `slate`.
-    pub fn new(slate: &'a mut Slate) -> Self {
+    pub fn new(slate: &'a mut Slate<E>) -> Self {
         slate.wipe();
-        Self { slate, _of: core::marker::PhantomData }
+        Self { slate }
     }
 
     /// Shows entity `id`. The same thing keeps the same number.
@@ -256,45 +255,40 @@ impl<'a, E: Record> View<'a, E> {
             s.put.push(id as u32);
         }
         s.weight[id] = weight.max(1e-6);
-        // Shown to someone else this tick as the very same record, its words are made already:
-        // what most players see of a thing is what the others do.
-        let last = s.last.downcast_mut::<Vec<E>>().map(|last| &mut last[id]);
-        if s.packed[id] == s.tick && last.as_ref().is_some_and(|last| **last == *e) {
+        // Shown before as the very same record, its words are made already: what most players
+        // see of a thing is what the others do, and a thing at rest is what it was last tick.
+        if s.packed[id] && s.last[id] == *e {
             return;
         }
         let w = pack(e);
         s.words[id * s.stride..][..s.stride].copy_from_slice(&w[..s.stride]);
-        if let Some(last) = last {
-            (*last, s.packed[id]) = (*e, s.tick);
-        }
+        (s.last[id], s.packed[id]) = (*e, true);
     }
 }
 
 /// Where a [`View`] is written: every entity's words, and a weight for each that is there.
-pub struct Slate {
+pub struct Slate<E: Record> {
     stride: usize,
     words: Vec<u32>,
     weight: Vec<f32>,
     /// The entities that are there, in the order they were put.
     put: Vec<u32>,
-    /// The record each entity's words were last made from (a `Vec` of the game's entities), and
-    /// in which tick: one put again in the same tick as the same record is not packed again.
-    last: Box<dyn core::any::Any + Send>,
-    packed: Vec<u32>,
-    tick: u32,
+    /// The record each entity's words were last made from, and whether they ever were: one put
+    /// again as the same record, in this tick or a later one, is not packed again.
+    last: Vec<E>,
+    packed: Vec<bool>,
 }
 
-impl Slate {
-    pub fn new<G: Game>() -> Self {
+impl<E: Record> Slate<E> {
+    pub fn new<G: Game<Entity = E>>() -> Self {
         let stride = <G::Entity as Record>::LEN;
         Self {
             stride,
             words: vec![0; stride * G::MAX_ENTITIES],
             weight: vec![0.0; G::MAX_ENTITIES],
             put: Vec::with_capacity(G::MAX_ENTITIES),
-            last: Box::new(vec![G::Entity::default(); G::MAX_ENTITIES]),
-            packed: vec![0; G::MAX_ENTITIES],
-            tick: 1,
+            last: vec![E::default(); G::MAX_ENTITIES],
+            packed: vec![false; G::MAX_ENTITIES],
         }
     }
 
@@ -302,15 +296,6 @@ impl Slate {
     fn wipe(&mut self) {
         for id in self.put.drain(..) {
             self.weight[id as usize] = 0.0;
-        }
-    }
-
-    /// The game has taken a step: what was packed for the last is of the last.
-    pub fn stepped(&mut self) {
-        self.tick = self.tick.wrapping_add(1);
-        if self.tick == 0 {
-            self.packed.fill(0);
-            self.tick = 1;
         }
     }
 

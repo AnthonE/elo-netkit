@@ -471,7 +471,7 @@ impl<G: Game> Replica<G> {
         mut head: Header,
         now_us: u64,
         me: &G::Me,
-        slate: &Slate,
+        slate: &Slate<G::Entity>,
         stats: &mut Stats,
         emit: &mut dyn FnMut(&[u8]),
     ) {

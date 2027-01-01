@@ -104,7 +104,7 @@ pub struct Room<G: Game> {
     events: Events<G::Event>,
     /// What the game tells again to a player who missed events.
     again: Events<G::Event>,
-    slate: Slate,
+    slate: Slate<G::Entity>,
     stats: Stats,
 }
 
@@ -404,7 +404,6 @@ impl<G: Game> Room<G> {
 
     /// Hands `emit` what each player is sent after a step: a seat, and a datagram for it.
     pub fn send(&mut self, now_us: u64, emit: &mut dyn FnMut(usize, &[u8])) {
-        self.slate.stepped();
         for (k, s) in self.seats.iter_mut().enumerate() {
             // (Nobody on a seat's line: nothing is made for it.)
             if s.who != Some(Who::Person) || s.away {
