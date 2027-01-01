@@ -36,6 +36,12 @@ pub trait Game: Sized + 'static {
     /// Numbers the page needs too (how big the field is, how long a dash lasts), so they are
     /// written once: `kit.facts.field` there.
     const PAGE: &'static [(&'static str, f32)] = &[];
+    /// How many [`act`](Self::act)s a second a seat is let do, and how many at once when it has
+    /// done none for a while. One that comes faster waits its turn, in order, and none is dropped:
+    /// so a page can't run a tick's worth of acts thirty times a tick. Raise them for a game whose
+    /// players do act faster (at least one of each).
+    const ACTS_A_SECOND: u32 = 10;
+    const ACTS_AT_ONCE: u32 = 4;
 
     /// What a player is holding this tick: a stick, keys down. Sent every tick, many times over.
     /// For a press, say the key is down and act on the tick it wasn't down before. No `float` field

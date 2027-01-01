@@ -1,5 +1,6 @@
 //! What a player sent, ready for the step it is for: each tick's input from a short buffer (or a
-//! stand-in for one that never came), and each act done once, in order, at its tick.
+//! stand-in for one that never came), and each act done once, in order, at its tick or as soon
+//! after as the seat's pace allows.
 
 use netkit_sim::Game;
 use netkit_sim::wire::input::{InputPacket, Stamped};
@@ -19,6 +20,15 @@ pub struct Inputs<G: Game> {
     acts: [Option<Stamped<G::Act>>; ACT_WINDOW],
     /// The next act expected; every one before it is done.
     pub act_next: u16,
+    /// What the seat may still spend on acts: an act costs a second's ticks, a tick brings
+    /// [`Game::ACTS_A_SECOND`], and no more is kept than [`Game::ACTS_AT_ONCE`] acts' worth. In
+    /// whole numbers, so every machine paces alike.
+    budget: u32,
+    /// The tick the budget was last brought up to.
+    paid: u32,
+    /// The act that is next is due and waits for the budget; and how many have, not yet told.
+    waits: bool,
+    deferred: u32,
     /// The newest packet's clock, and when it came (µs).
     pub echo: (u16, u64),
 }
@@ -32,12 +42,23 @@ impl<G: Game> Default for Inputs<G> {
             missed: 0,
             acts: [None; ACT_WINDOW],
             act_next: 0,
+            budget: Self::ACT_MOST,
+            paid: 0,
+            waits: false,
+            deferred: 0,
             echo: (0, 0),
         }
     }
 }
 
 impl<G: Game> Inputs<G> {
+    const ACT_COST: u32 = if G::TICK_HZ == 0 { 1 } else { G::TICK_HZ };
+    const ACT_MOST: u32 = {
+        // With nothing coming in, an act that waits would wait for ever: a drop by another name.
+        assert!(G::ACTS_A_SECOND > 0, "ACTS_A_SECOND is at least 1: an act may wait, and is never dropped");
+        (if G::ACTS_AT_ONCE == 0 { 1 } else { G::ACTS_AT_ONCE }).saturating_mul(Self::ACT_COST)
+    };
+
     /// A packet that came at `now_us`, with tick `next` about to be stepped (1 or later).
     pub fn take(&mut self, p: &InputPacket<G::Input, G::Act>, now_us: u64, next: u32) {
         for (back, i) in p.inputs[..p.n_inputs].iter().enumerate() {
@@ -72,13 +93,30 @@ impl<G: Game> Inputs<G> {
         }
     }
 
-    /// The next act due by tick `t`, if there is one.
+    /// The next act due by tick `t` that the seat's pace allows, if there is one. One the pace
+    /// holds back stays where it is, first in line, and is done at a later tick: the player's page
+    /// sends it until it is.
     pub fn act(&mut self, t: u32) -> Option<G::Act> {
+        let due = G::ACTS_A_SECOND.saturating_mul(t.saturating_sub(self.paid));
+        self.budget = self.budget.saturating_add(due).min(Self::ACT_MOST);
+        self.paid = self.paid.max(t);
         let slot = &mut self.acts[usize::from(self.act_next) % ACT_WINDOW];
         let a = slot.filter(|a| a.seq == self.act_next && (a.tick <= t || a.tick > t + ACT_AHEAD))?;
+        if self.budget < Self::ACT_COST {
+            self.deferred += u32::from(!self.waits);
+            self.waits = true;
+            return None;
+        }
+        self.budget -= Self::ACT_COST;
+        self.waits = false;
         *slot = None;
         self.act_next = self.act_next.wrapping_add(1);
         Some(a.act)
+    }
+
+    /// Acts the pace has made wait past their tick since this was last asked, each counted once.
+    pub fn deferred(&mut self) -> u32 {
+        core::mem::take(&mut self.deferred)
     }
 
     /// Ticks after `t` whose input is in hand.
@@ -123,6 +161,55 @@ mod tests {
         assert_eq!(s.act(14), None, "never twice");
         s.take(&packet(20, &[(2, 15)]), 0, 20);
         assert_eq!(s.act(20).map(|a| a.what), Some(2), "late is done at once");
+    }
+
+    #[test]
+    fn acts_faster_than_the_pace_wait_in_order_and_none_is_lost() {
+        let mut s = Inputs::<Toy>::default();
+        let mut done = vec![];
+        // Sixty-four, as fast as the window takes them, all due at once.
+        for t in 1..=400u32 {
+            let next = s.act_next;
+            for first in (0..32).step_by(8) {
+                let acts: Vec<_> = (first..first + 8)
+                    .map(|k| next.wrapping_add(k))
+                    .filter(|q| *q < 64)
+                    .map(|q| (q, 1))
+                    .collect();
+                s.take(&packet(t, &acts), 0, t);
+            }
+            let before = done.len();
+            while let Some(a) = s.act(t) {
+                done.push((a.what, t));
+            }
+            assert!(done.len() - before <= Toy::ACTS_AT_ONCE as usize, "tick {t}");
+        }
+        assert_eq!(done.iter().map(|d| d.0).collect::<Vec<_>>(), (0..64).collect::<Vec<_>>());
+        // Four at once, then one every three ticks: ten a second at thirty ticks.
+        assert_eq!(done[3].1, 1);
+        for (k, d) in done.iter().enumerate().skip(4) {
+            assert_eq!(d.1, 1 + 3 * (k as u32 - 3), "act {k}");
+        }
+        assert_eq!(s.deferred(), 60, "each that waited, once");
+        assert_eq!(s.deferred(), 0);
+    }
+
+    #[test]
+    fn a_seat_that_rested_may_do_a_few_at_once_and_no_more_than_that() {
+        let mut s = Inputs::<Toy>::default();
+        // A long rest buys no more than the few.
+        s.take(&packet(9_000, &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)]), 0, 9_000);
+        assert_eq!((0..8).filter_map(|_| s.act(9_000)).count(), 4);
+        assert_eq!(s.act(9_002), None);
+        assert_eq!(s.act(9_003).map(|a| a.what), Some(4));
+        assert_eq!(s.act(9_003), None);
+        assert_eq!(s.deferred(), 2);
+        // And one done alone, at the pace, is done at its tick and counted nowhere.
+        s.take(&packet(9_100, &[(5, 9_006), (6, 9_100)]), 0, 9_006);
+        assert_eq!(s.act(9_006).map(|a| a.what), Some(5));
+        assert_eq!(s.act(9_099), None, "not yet its tick: that is not waiting on the pace");
+        assert_eq!(s.act(9_100).map(|a| a.what), Some(6));
+        assert_eq!(s.deferred(), 0);
     }
 
     #[test]

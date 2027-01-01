@@ -34,6 +34,9 @@ pub struct Stats {
     pub events_dropped: u64,
     /// Packets that weren't ones a page of ours writes.
     pub malformed: u64,
+    /// Acts done later than their tick because their seat had done its share
+    /// ([`Game::ACTS_A_SECOND`]): none is dropped. A page of ours makes few; many is a page that isn't.
+    pub acts_deferred: u64,
 }
 
 struct Seat<G: Game> {
@@ -132,9 +135,11 @@ impl<G: Game> Room<G> {
         }
         self.events.clear();
         for (k, s) in self.seats.iter_mut().enumerate() {
+            // As many as the seat's pace allows; the rest wait their turn, and are counted.
             while let Some(a) = s.inputs.act(next) {
                 self.game.act(k, &a, &mut self.events);
             }
+            self.stats.acts_deferred += u64::from(s.inputs.deferred());
             if s.who == Some(Who::Bot)
                 && let Some(a) = self.game.bot_act(k)
             {

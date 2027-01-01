@@ -107,7 +107,9 @@ needs changing.
 
 A record has 32 fields at most, a room 65,536 entities, a player's datagrams
 about 1.1 KB each and three a tick. If a tick doesn't fit, what waits goes
-next: give what matters more weight with `put_first`.
+next: give what matters more weight with `put_first`. A seat's acts are run
+10 a second and 4 at once (`ACTS_A_SECOND` and `ACTS_AT_ONCE` in your
+`impl Game`); faster ones wait their turn, and none is dropped.
 
 There is no lag compensation, no saved games and no accounts here. Don't tell
 the person there is.
