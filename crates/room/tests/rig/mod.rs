@@ -3,6 +3,8 @@
 //!
 //! A [`Link`] is one way along a line: it delays, jitters, loses, shuffles, doubles, fades (a
 //! burst of loss), goes down altogether for a while, or holds everything and lets it land at once.
+//! It may carry only so many bytes a second, what is over waiting in a buffer that drops what it
+//! has no room for.
 //! A [`Page`] is a player's: it makes frames at its own rate, and may be hidden (frames stop,
 //! datagrams are still taken as they come, and acked) or frozen (nothing runs, and what queued is read at
 //! once when it is back, stamped then). All of it can be set while a match runs.
@@ -60,6 +62,9 @@ impl Shape {
     }
 }
 
+/// What a line's own headers add to a datagram (bytes): IP's, UDP's and QUIC's, about.
+pub const WRAP: usize = 48;
+
 /// One way along a line.
 pub struct Link {
     pub shape: Shape,
@@ -70,6 +75,13 @@ pub struct Link {
     cut: f64,
     /// Until when nothing lands.
     stalled: f64,
+    /// The bytes a second it carries (0: all it is given), and the bytes that may wait for it.
+    rate: f64,
+    room: f64,
+    /// When it will have carried all that waits.
+    clear: f64,
+    /// Datagrams lost for want of room to wait in: they are among `lost` too.
+    pub full: u64,
     /// Datagrams given to it, those it lost, and the bytes given.
     pub offered: u64,
     pub lost: u64,
@@ -87,6 +99,10 @@ impl Link {
             faded: 0.0,
             cut: 0.0,
             stalled: 0.0,
+            rate: 0.0,
+            room: 0.0,
+            clear: 0.0,
+            full: 0,
             offered: 0,
             lost: 0,
             bytes: 0,
@@ -114,6 +130,18 @@ impl Link {
         }
     }
 
+    /// From here on it carries `rate` bytes a second, and `room` bytes may wait for it: one
+    /// that finds no room is lost, as at the end of a router's queue. Every datagram weighs
+    /// [`WRAP`] more than it holds. (A rate of 0: it carries all it is given again.)
+    pub fn slow(&mut self, rate: f64, room: usize) {
+        (self.rate, self.room) = (rate, room as f64);
+    }
+
+    /// How long one sent at `now` would wait its turn (s).
+    pub fn waits(&self, now: f64) -> f64 {
+        (self.clear - now).max(0.0)
+    }
+
     pub fn send(&mut self, now: f64, b: &[u8]) {
         let s = self.shape;
         self.offered += 1;
@@ -126,6 +154,18 @@ impl Link {
             self.lost += 1;
             return;
         }
+        // Its turn on a slow line comes when all that waits has gone, and it takes its own time.
+        let mut waited = 0.0;
+        if self.rate > 0.0 {
+            let weight = (b.len() + WRAP) as f64;
+            if self.waits(now) * self.rate + weight > self.room {
+                self.lost += 1;
+                self.full += 1;
+                return;
+            }
+            self.clear = self.clear.max(now) + weight / self.rate;
+            waited = self.clear - now;
+        }
         let copies = if s.twice > 0.0 && self.r.unit() < s.twice { 2 } else { 1 };
         for _ in 0..copies {
             let mut ms = s.ms;
@@ -135,7 +175,7 @@ impl Link {
             if s.shuffle > 0.0 && self.r.unit() < s.shuffle {
                 ms += s.shuffle_ms;
             }
-            let at = (now + f64::from(ms.max(0.0)) / 1000.0).max(self.stalled);
+            let at = (now + waited + f64::from(ms.max(0.0)) / 1000.0).max(self.stalled);
             self.going.push_back((at, b.to_vec()));
         }
     }

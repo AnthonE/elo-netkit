@@ -97,6 +97,53 @@ fn a_link_fades_goes_down_and_stalls() {
     assert!(got.windows(2).all(|w| w[0].0 < w[1].0));
 }
 
+#[test]
+fn a_slow_link_makes_what_is_over_its_rate_wait_and_drops_what_has_no_room() {
+    // A datagram every 10 ms weighs 52 bytes with what the line puts round it: 5,200 a second.
+    assert_eq!(rig::WRAP, 48);
+    // A line that carries more than that is no slower for it.
+    let (l, got) = thousand(Shape::clean(40.0), |l, now| {
+        if now == 0.0 {
+            l.slow(10_000.0, 5_200);
+        }
+    });
+    assert_eq!((got.len(), l.full), (1_000, 0));
+    assert!(got.iter().all(|(k, at)| at - f64::from(*k) / 100.0 < 0.0453), "its own 5 ms and the 40");
+
+    // One that carries half of it, with a second's worth of room: the wait grows to two seconds,
+    // and from then on every other one is dropped at the tail. What lands is in order, 20 ms apart.
+    let (l, got) = thousand(Shape::clean(40.0), |l, now| {
+        if now == 0.0 {
+            l.slow(2_600.0, 5_200);
+        }
+    });
+    let late = |(k, at): &(u32, f64)| at - f64::from(*k) / 100.0;
+    let most = got.iter().map(late).fold(0.0, f64::max);
+    println!(
+        "half the rate, 5,200 bytes of room: {} landed, {} dropped, {most:.2} s at most",
+        got.len(),
+        l.full
+    );
+    assert!((590..=610).contains(&got.len()) && l.full == l.lost && l.full == 1_000 - got.len() as u64);
+    assert!((2.0..2.05).contains(&most), "{most}");
+    assert!(got.windows(2).all(|w| w[0].0 < w[1].0 && (w[1].1 - w[0].1 - 0.02).abs() < 1e-6));
+    let dropped: Vec<u32> = got.windows(2).map(|w| w[1].0 - w[0].0 - 1).collect();
+    assert!(dropped[..190].iter().all(|d| *d == 0) && dropped[250..].iter().all(|d| *d <= 1), "the tail's");
+
+    // Slow for three seconds and then not: what waited goes at the slow line's pace, what is sent
+    // after takes its 40 ms, and nothing more is dropped.
+    let (l, got) = thousand(Shape::clean(40.0), |l, now| {
+        if now == 0.0 {
+            l.slow(2_600.0, 5_200);
+        } else if now == 3.0 {
+            l.slow(0.0, 0);
+        }
+    });
+    println!("the same for 3 s: {} dropped", l.full);
+    assert!((40..=60).contains(&l.full), "{}", l.full);
+    assert!(got.iter().filter(|(k, _)| *k >= 300).all(|g| (late(g) - 0.04).abs() < 1e-6));
+}
+
 /// A match over lines with a little of everything, and all that came of it.
 fn played(seed: u64) -> (u64, Vec<[u64; 5]>) {
     let mut rig = Rig::new(Room::<Toy>::new(7, true), seed);
