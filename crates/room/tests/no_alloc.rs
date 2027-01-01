@@ -129,3 +129,47 @@ fn a_full_outbox_its_gap_and_what_is_told_again_allocate_nothing() {
     let s = room.stats();
     assert!(s.events_dropped > 0 && s.event_gaps == 1, "{s:?}");
 }
+
+#[test]
+fn a_page_out_of_view_and_back_allocates_nothing() {
+    let mut room = Room::<Chatty>::new(3, false);
+    let seat = room.join().unwrap();
+    let mut c = Client::<Chatty>::new();
+    let mut mail = [([0u8; 1200], 0usize); 4];
+    let (mut now, mut heard, mut missed) = (1.0, 0, 0);
+    for n in 0..900 {
+        let mut k = 0;
+        room.step();
+        room.send((now * 1e6) as u64, &mut |_, b| {
+            mail[k].0[..b.len()].copy_from_slice(b);
+            mail[k].1 = b.len();
+            k += 1;
+        });
+        now += 1.0 / 30.0;
+        // Out of view from the 150th tick to the 700th: no frames, and it answers for what comes
+        // until it holds as many events as it may, then holds the server's as many again.
+        let hidden = (150..700).contains(&n);
+        let mut buf = [0; 1200];
+        let (len, heap) = count(|| {
+            for (b, len) in &mail[..k] {
+                c.receive(&b[..*len], now).unwrap();
+            }
+            if hidden {
+                return c.ack(now, &mut buf);
+            }
+            while let Some(e) = c.heard(now) {
+                match e {
+                    netkit_client::Heard::Event(_) => heard += 1,
+                    netkit_client::Heard::Missed(n) => missed += n,
+                }
+            }
+            c.update(now, wander(n, seat)).then(|| c.packet(now, &mut buf).unwrap())
+        });
+        assert_eq!(heap, 0, "tick {n}");
+        if let Some(len) = len {
+            room.receive(seat, &buf[..len], (now * 1e6) as u64).unwrap();
+        }
+    }
+    // (All it held was heard at its first frame back: two thousand, and word of the rest.)
+    assert!(heard > 2_000 && missed > 10_000, "{heard} {missed}");
+}
