@@ -59,7 +59,9 @@ pub trait Game: Sized + 'static {
     /// A thing in the world, as someone else sees it. There is one record for every sort of thing:
     /// give it a `kind`, and each sort its own run of numbers.
     type Entity: Record;
-    /// Something that happened: a goal, a hit. Each arrives, once, in order. `()` for none.
+    /// Something that happened: a goal, a hit. Each arrives, once, in order, or the player is told
+    /// how many did not ([`retell`](Self::retell)). It is an instant: what must still be true
+    /// later goes in [`Me`](Self::Me) or an entity. `()` for none.
     type Event: Record;
 
     fn new(seed: u64) -> Self;
@@ -73,6 +75,14 @@ pub trait Game: Sized + 'static {
 
     /// One step. `inputs` has one for every seat; an empty seat's is `Input::default()`.
     fn step(&mut self, inputs: &[Self::Input], events: &mut Events<Self::Event>);
+
+    /// `seat` was owed more events than a player may have waiting (they answered nothing for a
+    /// long while, or a step told more than there is room for), so some were never sent. Their
+    /// page has been told how many, in their place; nobody is removed for it. Tell here, again,
+    /// what those events carried that is still so (the score, whose turn it is): it goes to that
+    /// seat alone, after the gap, whoever it is addressed to, and there is room for 63. The game
+    /// can't be changed from here, so it plays the same whatever the line did.
+    fn retell(&self, _seat: usize, _events: &mut Events<Self::Event>) {}
 
     /// What `seat` may see now. **What isn't put here never leaves the server**, so hidden things
     /// stay hidden however a player changes their page.
@@ -121,11 +131,12 @@ pub trait Game: Sized + 'static {
 pub struct Events<E> {
     list: Vec<(Option<usize>, E)>,
     room: usize,
+    lost: u32,
 }
 
 impl<E: Record> Events<E> {
     pub fn with_room_for(n: usize) -> Self {
-        Self { list: Vec::with_capacity(n), room: n }
+        Self { list: Vec::with_capacity(n), room: n, lost: 0 }
     }
 
     /// Tells everyone. Ask first whether everyone may know.
@@ -139,14 +150,23 @@ impl<E: Record> Events<E> {
     }
 
     fn push(&mut self, to: Option<usize>, e: E) {
-        // Full means hundreds in one step; the rest are dropped rather than grow in the tick.
+        // Full means hundreds in one step; the rest are counted rather than grow in the tick.
         if self.list.len() < self.room {
             self.list.push((to, e));
+        } else {
+            self.lost = self.lost.saturating_add(1);
         }
+    }
+
+    /// Events there was no room for since the list was cleared. A room tells its players so; a
+    /// test that finds any here wants a longer list.
+    pub fn lost(&self) -> u32 {
+        self.lost
     }
 
     pub fn clear(&mut self) {
         self.list.clear();
+        self.lost = 0;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(Option<usize>, E)> {

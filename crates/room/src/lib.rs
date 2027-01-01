@@ -11,7 +11,7 @@ mod replica;
 pub mod toy;
 
 pub use inputs::Inputs;
-pub use replica::{MAX_PARTS, OUTBOX, Replica};
+pub use replica::{GAP_ROOM, MAX_PARTS, OUTBOX, Replica};
 
 use std::any::TypeId;
 use std::sync::Mutex;
@@ -30,8 +30,12 @@ pub struct Stats {
     pub datagrams: u64,
     pub bytes: u64,
     pub records: u64,
-    /// Events there was no room to keep for a player who has stopped answering.
+    /// Events there was no room to keep: for a player with [`OUTBOX`] waiting already (one who
+    /// has answered nothing for a long while), or past what one step may tell. Each is counted
+    /// for every player it was for, and each of them is told how many they missed.
     pub events_dropped: u64,
+    /// Times a player was told they missed events: once for each run of them.
+    pub event_gaps: u64,
     /// Packets that weren't ones a page of ours writes.
     pub malformed: u64,
     /// Acts done later than their tick because their seat had spent all the pace gives it
@@ -54,6 +58,8 @@ pub struct Room<G: Game> {
     seats: Vec<Seat<G>>,
     held: Vec<G::Input>,
     events: Events<G::Event>,
+    /// What the game tells again to a player who missed events.
+    again: Events<G::Event>,
     slate: Slate,
     stats: Stats,
 }
@@ -169,6 +175,7 @@ impl<G: Game> Room<G> {
                 .collect(),
             held: vec![G::Input::default(); G::SEATS],
             events: Events::with_room_for(EVENTS_A_STEP),
+            again: Events::with_room_for(GAP_ROOM - 1),
             slate: Slate::new::<G>(),
             stats: Stats::default(),
         };
@@ -251,6 +258,28 @@ impl<G: Game> Room<G> {
             for (k, s) in self.seats.iter_mut().enumerate() {
                 if s.who == Some(Who::Person) && to.is_none_or(|t| t == k) {
                     s.replica.event(next, e, &mut self.stats);
+                }
+            }
+        }
+        for (k, s) in self.seats.iter_mut().enumerate() {
+            if s.who != Some(Who::Person) {
+                continue;
+            }
+            // Past what a step may tell, nobody knows who the rest were for: everyone missed them.
+            if self.events.lost() > 0 {
+                s.replica.miss(self.events.lost(), &mut self.stats);
+            }
+            // A player who missed events is told so once there is room to, and then whatever the
+            // game has to say again. Nobody waits on them, and they keep their seat.
+            if s.replica.gap_due() {
+                s.replica.gap(next, &mut self.stats);
+                self.again.clear();
+                self.game.retell(k, &mut self.again);
+                for (_, e) in self.again.iter() {
+                    s.replica.event(next, e, &mut self.stats);
+                }
+                if self.again.lost() > 0 {
+                    s.replica.miss(self.again.lost(), &mut self.stats);
                 }
             }
         }

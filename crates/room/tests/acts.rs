@@ -48,12 +48,11 @@ fn a_flood_of_acts_is_paced_and_none_is_lost() {
     assert_eq!(room.game().picks, sent, "none was dropped");
 }
 
-/// What the pace buys someone else, and no more than that: a listener who answers nothing is
-/// owed every event, and has room for [`OUTBOX`] of them. Unpaced, one loud seat filled that in
-/// 8 ticks. Paced, it takes one seat over 20 seconds; it is still filled in the end, and sooner
-/// by several seats together (a few seconds by 8), and what then finds no room is counted in
-/// `events_dropped` and not sent. The pace does not close that: it wants a bound on the events
-/// of a step, or on a listener who answers nothing.
+/// What the pace buys someone else: a listener who answers nothing is owed every event, and has
+/// room for [`OUTBOX`] of them. Unpaced, one loud seat ran 32 acts a tick at them. Paced, twenty
+/// seconds of one page doing its worst leaves that room mostly empty. (When it does fill, as it
+/// will for a listener silent long enough, they are told what they missed and keep their seat:
+/// `tests/events.rs`.)
 #[test]
 fn one_loud_seat_takes_many_seconds_not_ticks_to_fill_a_silent_listeners_events() {
     let mut room = Room::<Toy>::new(1, false);

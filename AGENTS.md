@@ -47,6 +47,7 @@ error names the field.
 | what everyone may know: the round's clock, who leads | also `Me`, the same for all. What didn't change costs almost nothing |
 | players, coins, shots | `Entity`: one record for all of them, with a `kind`, and each kind its own run of numbers |
 | something that happened: a goal, a hit | `Event`, told to all or to one seat |
+| what a player who missed events must still know | `retell(seat, events)`: the score, whose turn. Better: keep what lasts in `Me` or an `Entity` |
 | a number the page needs too | `PAGE`, then `kit.facts.name` |
 
 `MAX_ENTITIES` counts everything `view` may put. Raise it when you add a kind.
@@ -56,7 +57,7 @@ player in that seat could see.
 
 **Tests** of a game: `netkit_room::seen(&game, seat)` is what a player sees,
 `Room::new(seed, true)` a match of bots, and `Events::with_room_for(8)`
-somewhere for events to go.
+somewhere for events to go (its `lost()` counts any there was no room for).
 
 ## The rules that matter
 
@@ -112,6 +113,16 @@ next: give what matters more weight with `put_first`. A seat's acts are run
 `impl Game`); faster ones wait their turn, and none is dropped. What a seat
 didn't use it keeps, up to 32 acts: those a bad line held up are done when
 they come, and a seat that did nothing for 3 seconds may do 32 in a row.
+
+Events arrive once and in order, a few thousand a second to a player if a
+game tells that many. A step may tell 1,024, and a player may have 1,024
+waiting: one whose page answers nothing for long enough (a hidden tab, while
+events keep coming) is not sent what there was no room for, and is told how
+many in their place, once: `missed` in what `match.frame()` returns,
+`match.onmissed`, and `eventsMissed` in `match.health()`. They keep their
+seat, and nobody else waits. The game's `retell` then says again what still
+holds. So an event is an instant (a sound, a flash, a line of text): what
+must still be true later is a field of `Me` or an `Entity`.
 
 There is no lag compensation, no saved games and no accounts here. Don't tell
 the person there is.

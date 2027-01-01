@@ -74,6 +74,8 @@ what you want to play. [`AGENTS.md`](AGENTS.md) tells it the rules.
 - **Hidden things stay hidden.** What `view` leaves out never leaves the
   server, so there is nothing on the page for a cheat to find.
 - **Presses and events arrive once, in order**, however many packets are lost.
+  A page that answered nothing for so long that the server stopped keeping
+  events for it is told how many it missed; nobody is dropped for it.
 - **Small.** Tag's game and netcode are 54 KB gzipped. Watching 23 others move
   is about 5 KB/s.
 - **Quick.** A room allocates nothing once it's made. 200 bots in nine rooms on

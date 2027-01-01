@@ -4,9 +4,15 @@
 //! have arrived; then it costs nothing until it changes again. It goes as a change against the
 //! newest record the player confirmed, however old. What was in a datagram known lost goes again.
 //! An entity out of sight is a record like any other, so it is never left behind on a page.
+//!
+//! An event is numbered and kept until it is known to have arrived. It is sent once, and again
+//! only when the datagram that carried it is known lost, so new ones go out while old ones are
+//! still on their way. When more wait than there is room to keep, the ones that don't fit are
+//! counted, and the count is sent in their place: a player is told what they missed, never cut.
 
 use netkit_sim::wire::snapshot::{
-    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, Header, KEPT, MAX_EVENTS, ME_BACK_BITS, ME_KEPT, id_bits,
+    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, MAX_EVENTS,
+    ME_BACK_BITS, ME_KEPT, id_bits,
 };
 use netkit_sim::wire::{BitWriter, MAX_DATAGRAM, MAX_FIELDS, Words, ack, record};
 use netkit_sim::{Game, Record, Slate};
@@ -17,14 +23,19 @@ use crate::Stats;
 const SENT: usize = 128;
 /// Datagrams a player is sent in one tick, at most.
 pub const MAX_PARTS: usize = 3;
-/// Events a player may have waiting.
-pub const OUTBOX: usize = 256;
+/// Events a player may have waiting: sent and not yet known to have arrived, or not yet sent. As
+/// many as one step may tell, so a step alone never overflows a player who has kept up.
+pub const OUTBOX: usize = EVENT_WINDOW;
+/// Room there must be again before a player is told of a gap: for the word of it, and for what
+/// the game then tells again ([`Game::retell`]).
+pub const GAP_ROOM: usize = 64;
 
 #[derive(Clone, Copy, Default)]
 struct Sent {
     seq: u32,
     waiting: bool,
-    events_end: u16,
+    /// The events it carried are among these numbers: the first, and one past the last.
+    events: (u16, u16),
     /// The tick of the player's own state it carried (0: none).
     me: u32,
 }
@@ -46,6 +57,29 @@ struct Told {
     twice: bool,
     /// How long it has waited, by its weight.
     pressing: f32,
+}
+
+/// Where an event waiting for a player is.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Post {
+    /// Not sent, or in a datagram known lost: it goes in the next there is room in.
+    #[default]
+    Owed,
+    /// In a datagram not yet heard of.
+    Flying,
+    /// Arrived.
+    Got,
+}
+
+/// One event waiting for a player, all but its words.
+#[derive(Clone, Copy, Default)]
+struct Waiting {
+    tick: u32,
+    /// Not an event but a gap where this many were never kept (0: an event).
+    gap: u32,
+    /// The datagram that last carried it.
+    seq: u32,
+    post: Post,
 }
 
 /// What the page has of an entity.
@@ -76,9 +110,14 @@ pub struct Replica<G: Game> {
     me: [(u32, Words); ME_KEPT as usize],
     me_base: u32,
 
-    events: Vec<(u32, Words)>,
+    /// The events waiting, by number, and each one's words.
+    events: Vec<Waiting>,
+    event_words: Vec<u32>,
+    /// The oldest not known to have arrived, and the next one's number.
     event_first: u16,
     event_next: u16,
+    /// Events there was no room to keep since the player was last told of a gap.
+    missed: u32,
 
     queue: Vec<(f32, u16)>,
     _of: core::marker::PhantomData<G>,
@@ -86,6 +125,7 @@ pub struct Replica<G: Game> {
 
 impl<G: Game> Replica<G> {
     const LEN: usize = <G::Entity as Record>::LEN;
+    const EVENT_LEN: usize = <G::Event as Record>::LEN;
     const HELD: usize = G::MAX_ENTITIES.div_ceil(64);
     const ID_BITS: u32 = id_bits(G::MAX_ENTITIES);
 
@@ -102,9 +142,11 @@ impl<G: Game> Replica<G> {
             base: vec![0; G::MAX_ENTITIES * Self::LEN],
             me: [(0, [0; MAX_FIELDS]); ME_KEPT as usize],
             me_base: 0,
-            events: vec![(0, [0; MAX_FIELDS]); OUTBOX],
+            events: vec![Waiting::default(); OUTBOX],
+            event_words: vec![0; OUTBOX * Self::EVENT_LEN],
             event_first: 0,
             event_next: 0,
+            missed: 0,
             queue: Vec::with_capacity(G::MAX_ENTITIES),
             _of: core::marker::PhantomData,
         }
@@ -117,17 +159,64 @@ impl<G: Game> Replica<G> {
         self.sent.fill(Sent::default());
         self.told.fill(Told::default());
         self.me.fill((0, [0; MAX_FIELDS]));
-        (self.event_first, self.event_next) = (0, 0);
+        (self.event_first, self.event_next, self.missed) = (0, 0, 0);
     }
 
-    /// An event of tick `tick` for this player.
+    /// Events waiting.
+    pub fn waiting(&self) -> usize {
+        usize::from(self.event_next.wrapping_sub(self.event_first))
+    }
+
+    /// An event of tick `tick` for this player. When there is no room it is counted, and so is
+    /// every one after it until the player has been told of the gap ([`gap`](Self::gap)): what
+    /// they hear stays in order, with the count where the missing ones were.
     pub fn event(&mut self, tick: u32, e: &G::Event, stats: &mut Stats) {
-        if usize::from(self.event_next.wrapping_sub(self.event_first)) >= OUTBOX {
-            stats.events_dropped += 1;
+        if self.missed > 0 || self.waiting() >= OUTBOX {
+            self.miss(1, stats);
             return;
         }
-        self.events[usize::from(self.event_next) % OUTBOX] = (tick, record::pack(e));
+        self.keep(tick, 0, &record::pack(e));
+    }
+
+    /// `n` events for this player were never kept.
+    pub fn miss(&mut self, n: u32, stats: &mut Stats) {
+        self.missed = self.missed.saturating_add(n);
+        stats.events_dropped += u64::from(n);
+    }
+
+    /// Whether the player is owed word of a gap, and there is room again to give it.
+    pub fn gap_due(&self) -> bool {
+        self.missed > 0 && OUTBOX - self.waiting() >= GAP_ROOM
+    }
+
+    /// Puts word of the gap among the events, where what was missed would have been: once for the
+    /// gap, and it arrives as an event does.
+    pub fn gap(&mut self, tick: u32, stats: &mut Stats) {
+        self.keep(tick, self.missed, &[0; MAX_FIELDS]);
+        self.missed = 0;
+        stats.event_gaps += 1;
+    }
+
+    fn keep(&mut self, tick: u32, gap: u32, words: &Words) {
+        let k = usize::from(self.event_next) % OUTBOX;
+        self.events[k] = Waiting { tick, gap, seq: 0, post: Post::Owed };
+        self.event_words[k * Self::EVENT_LEN..][..Self::EVENT_LEN].copy_from_slice(&words[..Self::EVENT_LEN]);
         self.event_next = self.event_next.wrapping_add(1);
+    }
+
+    /// The events datagram `seq` carried, among the numbers `from` to `to`, are now at `post`.
+    fn posted(&mut self, (from, to): (u16, u16), seq: u32, post: Post) {
+        let mut n = from;
+        while n != to {
+            // (One the player has had since is no longer among those waiting.)
+            if n.wrapping_sub(self.event_first) < self.event_next.wrapping_sub(self.event_first) {
+                let e = &mut self.events[usize::from(n) % OUTBOX];
+                if e.post == Post::Flying && e.seq == seq {
+                    e.post = post;
+                }
+            }
+            n = n.wrapping_add(1);
+        }
     }
 
     /// What the player says they have.
@@ -163,8 +252,13 @@ impl<G: Game> Replica<G> {
         }
         self.sent[k].waiting = false;
         self.me_base = self.me_base.max(s.me);
-        if s.events_end.wrapping_sub(self.event_first) <= self.event_next.wrapping_sub(self.event_first) {
-            self.event_first = s.events_end;
+        // The page keeps whatever it is sent until the ones before have come, so these have
+        // arrived; there is room again for as many as have arrived with none missing before them.
+        self.posted(s.events, seq, Post::Got);
+        while self.event_first != self.event_next
+            && self.events[usize::from(self.event_first) % OUTBOX].post == Post::Got
+        {
+            self.event_first = self.event_first.wrapping_add(1);
         }
         for i in ids(&self.held[k * Self::HELD..][..Self::HELD]) {
             let t = &mut self.told[i];
@@ -184,6 +278,7 @@ impl<G: Game> Replica<G> {
     fn lose(&mut self, k: usize) {
         self.sent[k].waiting = false;
         let seq = self.sent[k].seq;
+        self.posted(self.sent[k].events, seq, Post::Owed);
         for i in ids(&self.held[k * Self::HELD..][..Self::HELD]) {
             let t = &mut self.told[i];
             if t.count > 0 && t.seq[((t.count - 1) % KEPT) as usize] == seq {
@@ -261,10 +356,10 @@ impl<G: Game> Replica<G> {
             head.stream = self.stream;
             head.has_me = part == 0;
             head.write(&mut w);
-            let mut events_end = self.event_first;
+            let mut events = (self.event_first, self.event_first);
             if part == 0 {
                 self.write_me(&mut w, now, me);
-                events_end = self.write_events(&mut w, now);
+                events = self.write_events(&mut w, now, self.queue.is_empty());
             }
             self.held[k * Self::HELD..][..Self::HELD].fill(0);
             while let Some(&(_, i)) = self.queue.get(next) {
@@ -279,8 +374,7 @@ impl<G: Game> Replica<G> {
             w.write_bool(false);
             debug_assert!(!w.overflowed());
             let n = w.bytes_written();
-            self.sent[k] =
-                Sent { seq: self.seq, waiting: true, events_end, me: if part == 0 { now } else { 0 } };
+            self.sent[k] = Sent { seq: self.seq, waiting: true, events, me: if part == 0 { now } else { 0 } };
             self.seq += 1;
             stats.datagrams += 1;
             stats.bytes += n as u64;
@@ -303,31 +397,68 @@ impl<G: Game> Replica<G> {
         self.me[(now % ME_KEPT) as usize] = (now, cur);
     }
 
-    /// The oldest waiting events, in at most half of what is left. Returns one past the last.
-    fn write_events(&mut self, w: &mut BitWriter<'_>, now: u32) -> u16 {
-        let waiting = usize::from(self.event_next.wrapping_sub(self.event_first)).min(MAX_EVENTS);
-        let at = |k: usize| usize::from(self.event_first.wrapping_add(k as u16)) % OUTBOX;
-        let mut room = w.bits_remaining() / 2;
-        let mut n = 0;
-        while n < waiting {
-            let bits =
-                EVENT_BACK_BITS as usize + record::bits::<G::Event>(&self.events[at(n)].1, &[0; MAX_FIELDS]);
-            if bits > room {
+    /// The events owed, oldest first, in runs: in half of what is left, or all of it when nothing
+    /// else waits (`alone`). One already on its way is not sent again unless its datagram is known
+    /// lost, so what is new is not held up behind it. Returns the numbers they are among.
+    fn write_events(&mut self, w: &mut BitWriter<'_>, now: u32, alone: bool) -> (u16, u16) {
+        let first = self.event_first;
+        let waiting = self.waiting();
+        let at = |k: usize| usize::from(first.wrapping_add(k as u16)) % OUTBOX;
+        let zero = [0; MAX_FIELDS];
+        // Less the empty run that ends them, and the bit that ends the entities.
+        let room = if alone { w.bits_remaining().saturating_sub(1) } else { w.bits_remaining() / 2 };
+        let mut room = room.saturating_sub(EVENT_COUNT_BITS as usize);
+        let (mut from, mut to) = (None, first);
+        let mut k = 0;
+        while k < waiting {
+            if self.events[at(k)].post != Post::Owed {
+                k += 1;
+                continue;
+            }
+            // A run: as many as are owed from here on, and fit.
+            let (mut n, mut bits) = (0, (EVENT_COUNT_BITS + 16) as usize);
+            while k + n < waiting && n < MAX_EVENTS {
+                let e = self.events[at(k + n)];
+                if e.post != Post::Owed {
+                    break;
+                }
+                let body = match e.gap {
+                    0 => {
+                        let words = &self.event_words[at(k + n) * Self::EVENT_LEN..][..Self::EVENT_LEN];
+                        record::bits::<G::Event>(words, &zero)
+                    }
+                    _ => EVENT_GAP_BITS as usize,
+                };
+                if bits + EVENT_BACK_BITS as usize + 1 + body > room {
+                    break;
+                }
+                bits += EVENT_BACK_BITS as usize + 1 + body;
+                n += 1;
+            }
+            if n == 0 {
                 break;
             }
             room -= bits;
-            n += 1;
+            w.write_bits(n as u32, EVENT_COUNT_BITS);
+            w.write_u16(first.wrapping_add(k as u16));
+            for j in k..k + n {
+                let e = &mut self.events[at(j)];
+                (e.post, e.seq) = (Post::Flying, self.seq);
+                w.write_bits((now - e.tick).min((1 << EVENT_BACK_BITS) - 1), EVENT_BACK_BITS);
+                w.write_bool(e.gap > 0);
+                if e.gap > 0 {
+                    w.write_bits(e.gap.min((1 << EVENT_GAP_BITS) - 1), EVENT_GAP_BITS);
+                } else {
+                    let words = &self.event_words[at(j) * Self::EVENT_LEN..][..Self::EVENT_LEN];
+                    record::write::<G::Event>(w, words, &zero);
+                }
+            }
+            from.get_or_insert(first.wrapping_add(k as u16));
+            k += n;
+            to = first.wrapping_add(k as u16);
         }
-        w.write_bits(n as u32, EVENT_COUNT_BITS);
-        if n > 0 {
-            w.write_u16(self.event_first);
-        }
-        for k in 0..n {
-            let (tick, words) = &self.events[at(k)];
-            w.write_bits((now - tick).min((1 << EVENT_BACK_BITS) - 1), EVENT_BACK_BITS);
-            record::write::<G::Event>(w, words, &[0; MAX_FIELDS]);
-        }
-        self.event_first.wrapping_add(n as u16)
+        w.write_bits(0, EVENT_COUNT_BITS);
+        (from.unwrap_or(to), to)
     }
 
     /// Writes entity `i`, if it fits.

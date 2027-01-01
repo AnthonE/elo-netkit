@@ -1,5 +1,6 @@
 //! Server to player: the front of a snapshot datagram. What follows it (`netkit-room`'s `send`,
-//! `netkit-client`'s `receive`): the player's own state, events, then entities until a zero bit.
+//! `netkit-client`'s `receive`): the player's own state, runs of
+//! events until an empty one, then entities until a zero bit.
 
 use crate::{BitReader, BitWriter, DecodeError, KIND_BITS, KIND_SNAPSHOT};
 
@@ -10,10 +11,18 @@ pub const COUNT_BITS: u32 = 4;
 /// Ticks of the player's own states kept, and the bits that say which one a change is against.
 pub const ME_KEPT: u32 = 32;
 pub const ME_BACK_BITS: u32 = 5;
-/// Events in a datagram, and how many ticks old one can say it is.
-pub const MAX_EVENTS: usize = 31;
-pub const EVENT_COUNT_BITS: u32 = 5;
+/// Events are numbered as they are told to a player, and go in runs: a count, the first one's
+/// number, then each one's age in ticks, whether it is a gap, and the gap's size or the event. A
+/// count of zero ends the runs.
+pub const MAX_EVENTS: usize = 255;
+pub const EVENT_COUNT_BITS: u32 = 8;
 pub const EVENT_BACK_BITS: u32 = 8;
+/// Events a player may have waiting, so how far past the next one wanted a number can be: what
+/// the room keeps for each, and what a page keeps to put them back in order. (It divides 65,536,
+/// as the numbers wrap there.)
+pub const EVENT_WINDOW: usize = 1024;
+/// Bits of a gap's size: how many events there was no room to keep. More is said as the most.
+pub const EVENT_GAP_BITS: u32 = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Header {

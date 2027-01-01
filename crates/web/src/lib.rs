@@ -131,10 +131,11 @@ impl<G: Game> Door<G> {
     }
 
     /// Round trip (ms), ticks ahead, ticks behind, ticks missed of 30, the last correction, the
-    /// newest snapshot's tick, and the newest input's.
+    /// newest snapshot's tick, the newest input's, and the events the server never sent and the
+    /// times it said so.
     pub fn health(&mut self) {
         let (h, (snapshot, input)) = (self.client.health(), self.client.ticks());
-        self.floats[..7].copy_from_slice(&[
+        self.floats[..9].copy_from_slice(&[
             h.rtt_ms,
             h.lead,
             h.behind,
@@ -142,6 +143,8 @@ impl<G: Game> Door<G> {
             h.correction,
             snapshot as f32,
             input as f32,
+            h.events_missed as f32,
+            h.event_gaps as f32,
         ]);
     }
 

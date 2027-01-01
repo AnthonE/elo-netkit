@@ -17,7 +17,8 @@ use std::collections::VecDeque;
 use netkit_sim::wire::ack::{AckWindow, Verdict};
 use netkit_sim::wire::input::{InputPacket, MAX_ACTS, MAX_TICKS, Stamped};
 use netkit_sim::wire::snapshot::{
-    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, Header, KEPT, ME_BACK_BITS, ME_KEPT, id_bits,
+    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, ME_BACK_BITS,
+    ME_KEPT, id_bits,
 };
 use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_FIELDS, Words, record};
 use netkit_sim::{Game, Record, floats};
@@ -91,10 +92,24 @@ impl<E: Record> Thing<E> {
     }
 }
 
+/// What the server said happened, in the order it happened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heard<E> {
+    Event(E),
+    /// This many events were never sent, here where they would have been: the player was owed
+    /// more than the server keeps for one (their page answered nothing for a long while, or the
+    /// game told a great many at once). What they carried that is still so, the game tells again
+    /// after this, if it has a [`Game::retell`].
+    Missed(u32),
+}
+
+/// An event as it crossed: its number, its tick, and its words or the size of a gap.
+type Crossed = (u16, u32, Result<Words, u32>);
+
 /// What a snapshot said, read whole before any of it is believed.
 struct Scratch {
     things: Vec<(u16, u8, Option<Words>)>,
-    events: Vec<(u32, Words)>,
+    events: Vec<Crossed>,
 }
 
 /// How the connection is doing, for a corner of the screen.
@@ -108,6 +123,10 @@ pub struct Health {
     pub missed: u8,
     /// How far off the last correction was, summed over the player's drawn fields.
     pub correction: f32,
+    /// Events the server never sent this player, all told, and the times it said so
+    /// ([`Heard::Missed`]). Both stay at 0 on any line whose page keeps answering.
+    pub events_missed: u32,
+    pub event_gaps: u32,
 }
 
 pub struct Client<G: Game> {
@@ -127,8 +146,13 @@ pub struct Client<G: Game> {
     error: ([f32; MAX_FIELDS], f64),
 
     things: Vec<Thing<G::Entity>>,
-    events: VecDeque<(u32, G::Event)>,
+    /// What happened, in order, with its tick: waiting for what is drawn to get to it.
+    events: VecDeque<(u32, Heard<G::Event>)>,
+    /// Events that came before one numbered lower had, by number: kept until it has.
+    early: Vec<Option<(u32, Heard<G::Event>)>>,
     event_next: u16,
+    events_missed: u32,
+    event_gaps: u32,
     scratch: Scratch,
     missed: u8,
     correction: f32,
@@ -155,8 +179,11 @@ impl<G: Game> Client<G> {
             error: ([0.0; MAX_FIELDS], 0.0),
             things: vec![Thing::new(); G::MAX_ENTITIES],
             events: VecDeque::with_capacity(256),
+            early: vec![None; EVENT_WINDOW],
             event_next: 0,
-            scratch: Scratch { things: Vec::with_capacity(G::MAX_ENTITIES), events: Vec::with_capacity(32) },
+            events_missed: 0,
+            event_gaps: 0,
+            scratch: Scratch { things: Vec::with_capacity(G::MAX_ENTITIES), events: Vec::with_capacity(256) },
             missed: 0,
             correction: 0.0,
         }
@@ -174,7 +201,10 @@ impl<G: Game> Client<G> {
             Verdict::Next(_) | Verdict::Unsequenced => false,
         };
         let me = if h.has_me { Some(self.read_me(&mut r, h.tick, fresh)?) } else { None };
-        let first = if h.has_me { self.read_events(&mut r, h.tick)? } else { 0 };
+        self.scratch.events.clear();
+        if h.has_me {
+            self.read_events(&mut r, h.tick)?;
+        }
         self.read_things(&mut r, fresh)?;
 
         // All of it is good.
@@ -182,11 +212,18 @@ impl<G: Game> Client<G> {
             self.start_over();
         }
         self.ack.commit(h.stream, verdict, h.tick);
-        for (k, (tick, w)) in self.scratch.events.drain(..).enumerate() {
-            if first.wrapping_add(k as u16) == self.event_next {
-                self.event_next = self.event_next.wrapping_add(1);
-                self.events.push_back((tick, G::Event::from_words(&w)));
+        // One that came before an earlier one is kept, whatever its number past the next, so
+        // taking this datagram is having every event in it. One had already is passed over.
+        for (n, tick, what) in self.scratch.events.drain(..) {
+            let slot = &mut self.early[usize::from(n) % EVENT_WINDOW];
+            if usize::from(n.wrapping_sub(self.event_next)) < EVENT_WINDOW && slot.is_none() {
+                *slot =
+                    Some((tick, what.map_or_else(Heard::Missed, |w| Heard::Event(G::Event::from_words(&w)))));
             }
+        }
+        while let Some(e) = self.early[usize::from(self.event_next) % EVENT_WINDOW].take() {
+            self.event_next = self.event_next.wrapping_add(1);
+            self.events.push_back(e);
         }
         for (id, number, w) in self.scratch.things.drain(..) {
             self.things[usize::from(id)].take(h.tick, number, w.as_ref());
@@ -220,15 +257,28 @@ impl<G: Game> Client<G> {
         record::read::<G::Me>(r, &base)
     }
 
-    fn read_events(&mut self, r: &mut BitReader<'_>, tick: u32) -> Result<u16, DecodeError> {
-        self.scratch.events.clear();
-        let n = r.read_bits(EVENT_COUNT_BITS);
-        let first = if n > 0 { r.read_u16() } else { 0 };
-        for _ in 0..n {
-            let at = tick.saturating_sub(r.read_bits(EVENT_BACK_BITS));
-            self.scratch.events.push((at, record::read::<G::Event>(r, &[0; MAX_FIELDS])?));
+    /// Runs of events, until an empty one.
+    fn read_events(&mut self, r: &mut BitReader<'_>, tick: u32) -> Result<(), DecodeError> {
+        loop {
+            let n = r.read_bits(EVENT_COUNT_BITS);
+            if n == 0 {
+                return if r.overflowed() { Err(DecodeError::Truncated) } else { Ok(()) };
+            }
+            let first = r.read_u16();
+            for k in 0..n {
+                // More than are ever waiting is not a datagram of ours.
+                if self.scratch.events.len() == EVENT_WINDOW {
+                    return Err(DecodeError::Invalid);
+                }
+                let at = tick.saturating_sub(r.read_bits(EVENT_BACK_BITS));
+                let what = if r.read_bool() {
+                    Err(r.read_bits(EVENT_GAP_BITS))
+                } else {
+                    Ok(record::read::<G::Event>(r, &[0; MAX_FIELDS])?)
+                };
+                self.scratch.events.push((first.wrapping_add(k as u16), at, what));
+            }
         }
-        Ok(first)
     }
 
     fn read_things(&mut self, r: &mut BitReader<'_>, fresh: bool) -> Result<(), DecodeError> {
@@ -268,6 +318,7 @@ impl<G: Game> Client<G> {
         self.error.0 = [0.0; MAX_FIELDS];
         self.things.fill(Thing::new());
         self.events.clear();
+        self.early.fill(None);
         self.event_next = 0;
         self.acts.clear();
         self.act_seq = 0;
@@ -437,10 +488,26 @@ impl<G: Game> Client<G> {
         })
     }
 
-    /// The next thing that happened, once what is drawn has got to it.
+    /// The next thing that happened, once what is drawn has got to it. Events the server never
+    /// sent are passed over here and counted in [`health`](Self::health): [`heard`](Self::heard)
+    /// says where they were.
     pub fn event(&mut self, now: f64) -> Option<G::Event> {
+        loop {
+            if let Heard::Event(e) = self.heard(now)? {
+                return Some(e);
+            }
+        }
+    }
+
+    /// The next thing that happened or that this player missed, once what is drawn has got to it.
+    pub fn heard(&mut self, now: f64) -> Option<Heard<G::Event>> {
         let due = self.events.front().is_some_and(|(t, _)| f64::from(*t) <= self.clock.view_tick(now));
-        if due { self.events.pop_front().map(|e| e.1) } else { None }
+        let heard = if due { self.events.pop_front()?.1 } else { return None };
+        if let Heard::Missed(n) = heard {
+            self.events_missed = self.events_missed.saturating_add(n);
+            self.event_gaps += 1;
+        }
+        Some(heard)
     }
 
     /// The tick of the newest snapshot, and of the newest input.
@@ -459,6 +526,8 @@ impl<G: Game> Client<G> {
             behind: self.clock.behind as f32,
             missed: self.missed,
             correction: self.correction,
+            events_missed: self.events_missed,
+            event_gaps: self.event_gaps,
         }
     }
 }

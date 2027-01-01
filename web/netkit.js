@@ -10,9 +10,15 @@
 //   match.act({ what: 2 });                      // something done once: buy this, pick that
 //
 // `me` is you, `things` a Map of everything else you can see by its number, and `events` what has
-// happened since the last frame. Their fields are the ones your game's records declare, as numbers
+// happened since the last frame, each once and in order. Their fields are the ones your game's records declare, as numbers
 // (a `flag` is 0 or 1); a name none of them has is an error. `kit.facts` has the numbers the game
 // shares with the page (`PAGE`).
+//
+// If the server ever had more events for this player than it keeps for one (the tab was hidden for
+// a long while, say), the ones it had no room for are not sent and the page is told how many:
+// `frame()`'s `missed` is that count for the frame it is learnt in (0 otherwise), `match.onmissed`
+// is called with it, and `match.health()` has the totals. Nobody is dropped for it. An event is an
+// instant: draw what lasts from `me` and `things`, and a missed one leaves nothing wrong.
 
 const now = () => performance.now() / 1000;
 
@@ -169,7 +175,8 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
 class Match {
   static async on(kit, line, about) {
     const m = new Match();
-    Object.assign(m, await open(kit.module), about, { line, open: true, onend: null });
+    Object.assign(m, await open(kit.module), about, { line, open: true, onend: null, onmissed: null });
+    m.eventsMissed = 0;
     m.things = new Map();
     m.me = null;
     m.stats = { bytesIn: 0, bytesOut: 0, packetsIn: 0, since: now() };
@@ -178,7 +185,8 @@ class Match {
 
   /**
    * Call once a frame with what the player holds. Returns what to draw: `me` (null until the match
-   * has begun), `things`, and `events`.
+   * has begun), `things`, `events`, and `missed`: how many events the server said, since the last
+   * frame, that it never sent (0 but for a page that answered nothing for a long while).
    */
   frame(held = {}) {
     const t = now();
@@ -209,7 +217,12 @@ class Match {
     for (const id of gone) this.things.delete(id);
     const events = [];
     while (nk.nk_event(t)) events.push(this.#read(schema.event, this.floats(), 0, {}));
-    return { me: this.me, things: this.things, events };
+    // What the server had no room to keep for this player it says so of, among the events.
+    nk.nk_health();
+    const missed = Math.max(0, this.floats()[7] - this.eventsMissed);
+    this.eventsMissed += missed;
+    if (missed) this.onmissed?.(missed);
+    return { me: this.me, things: this.things, events, missed };
   }
 
   /**
@@ -224,11 +237,13 @@ class Match {
   /** How the connection is doing. */
   health() {
     this.nk.nk_health();
-    const [rtt, ahead, behind, missed, correction, snapshot, input] = this.floats();
+    const [rtt, ahead, behind, missed, correction, snapshot, input, eventsMissed, eventGaps] = this.floats();
     const s = this.stats;
     const secs = Math.max(now() - s.since, 0.001);
     return {
       rtt, ahead, behind, missed, correction, snapshot, input,
+      // Events the server never sent this player, and the times it said so: 0 on any line that answers.
+      eventsMissed, eventGaps,
       kbIn: s.bytesIn / secs / 1000, kbOut: s.bytesOut / secs / 1000,
     };
   }
