@@ -7,7 +7,6 @@ use netkit_sim::{Events, Game, Hasher, Pcg32, Record, View, Who, record};
 pub const HALF: f32 = 50.0;
 pub const SIGHT: f32 = 20.0;
 const SPEED: f32 = 6.0;
-const DT: f32 = 1.0 / 30.0;
 pub const SEATS: usize = 16;
 pub const ROCKS: usize = 60;
 
@@ -24,7 +23,8 @@ record! {
 }
 record! { pub struct Picked { seat: bits(8), what: bits(16) } }
 
-pub struct Toy {
+/// The toy at `HZ` ticks a second: its walkers cover the same ground in a second at any.
+pub struct Walkers<const HZ: u32> {
     pub at: [Me; SEATS],
     pub here: [bool; SEATS],
     pub rocks: [Thing; ROCKS],
@@ -33,15 +33,19 @@ pub struct Toy {
     t: u32,
 }
 
-impl Toy {
+/// As the kit's tests play it but where they ask how another rate does.
+pub type Toy = Walkers<30>;
+
+impl<const HZ: u32> Walkers<HZ> {
     pub fn near(&self, seat: usize, x: f32, y: f32) -> bool {
         hypot(self.at[seat].x - x, self.at[seat].y - y) < SIGHT
     }
 }
 
-impl Game for Toy {
+impl<const HZ: u32> Game for Walkers<HZ> {
     const NAME: &'static str = "toy";
     const SEATS: usize = SEATS;
+    const TICK_HZ: u32 = HZ;
     const MAX_ENTITIES: usize = SEATS + ROCKS;
     type Input = Push;
     type Act = Pick;
@@ -52,7 +56,7 @@ impl Game for Toy {
     fn new(seed: u64) -> Self {
         let mut r = Pcg32::new(seed, 1);
         let mut spot = || (r.between(-HALF, HALF), r.between(-HALF, HALF));
-        Toy {
+        Walkers {
             at: std::array::from_fn(|_| {
                 let (x, y) = spot();
                 Me { x, y, picked: 0 }
@@ -114,8 +118,9 @@ impl Game for Toy {
     }
 
     fn predict(me: &mut Me, i: &Push) {
-        me.x = (me.x + i.x * SPEED * DT).clamp(-HALF, HALF);
-        me.y = (me.y + i.y * SPEED * DT).clamp(-HALF, HALF);
+        let dt = 1.0 / HZ as f32;
+        me.x = (me.x + i.x * SPEED * dt).clamp(-HALF, HALF);
+        me.y = (me.y + i.y * SPEED * dt).clamp(-HALF, HALF);
     }
 
     fn bot(&self, seat: usize) -> Push {
