@@ -60,6 +60,103 @@ pub struct Room<G: Game> {
 
 impl<G: Game> Room<G> {
     /// A new match. With `bots`, every seat nobody holds is played by one.
+    ///
+    /// There is no room for a game whose players would send a `float`, in what they hold or in
+    /// what they do: it does not compile.
+    ///
+    /// ```compile_fail
+    /// # use netkit_sim::record as sent;
+    /// sent! { struct Stick { x: float } }
+    /// sent! { struct Throw { power: range(0.0, 1.0, 8) } }
+    /// # use netkit_room::Room;
+    /// # use netkit_sim::{Events, Game, View, record};
+    /// record! { struct Thing { x: range(-1.0, 1.0, 8) } }
+    /// struct Drift;
+    /// impl Game for Drift {
+    ///     const NAME: &'static str = "drift";
+    ///     const SEATS: usize = 2;
+    ///     type Input = Stick;
+    ///     type Act = Throw;
+    ///     type Me = Thing;
+    ///     type Entity = Thing;
+    ///     type Event = ();
+    ///     fn new(_: u64) -> Self {
+    ///         Drift
+    ///     }
+    ///     fn step(&mut self, _: &[Stick], _: &mut Events<()>) {}
+    ///     fn view(&self, _: usize, _: &mut View<'_, Thing>) {}
+    ///     fn me(&self, _: usize) -> Thing {
+    ///         Thing::default()
+    ///     }
+    ///     fn hash(&self) -> u64 {
+    ///         0
+    ///     }
+    /// }
+    /// let _ = Room::<Drift>::new(1, false);
+    /// ```
+    /// ```compile_fail
+    /// # use netkit_sim::record as sent;
+    /// sent! { struct Stick { x: range(-1.0, 1.0, 8) } }
+    /// sent! { struct Throw { power: float } }
+    /// # use netkit_room::Room;
+    /// # use netkit_sim::{Events, Game, View, record};
+    /// record! { struct Thing { x: range(-1.0, 1.0, 8) } }
+    /// struct Drift;
+    /// impl Game for Drift {
+    ///     const NAME: &'static str = "drift";
+    ///     const SEATS: usize = 2;
+    ///     type Input = Stick;
+    ///     type Act = Throw;
+    ///     type Me = Thing;
+    ///     type Entity = Thing;
+    ///     type Event = ();
+    ///     fn new(_: u64) -> Self {
+    ///         Drift
+    ///     }
+    ///     fn step(&mut self, _: &[Stick], _: &mut Events<()>) {}
+    ///     fn view(&self, _: usize, _: &mut View<'_, Thing>) {}
+    ///     fn me(&self, _: usize) -> Thing {
+    ///         Thing::default()
+    ///     }
+    ///     fn hash(&self) -> u64 {
+    ///         0
+    ///     }
+    /// }
+    /// let _ = Room::<Drift>::new(1, false);
+    /// ```
+    ///
+    /// The same game with a `range` in the float's place does:
+    ///
+    /// ```
+    /// # use netkit_sim::record as sent;
+    /// sent! { struct Stick { x: range(-1.0, 1.0, 8) } }
+    /// sent! { struct Throw { power: range(0.0, 1.0, 8) } }
+    /// # use netkit_room::Room;
+    /// # use netkit_sim::{Events, Game, View, record};
+    /// record! { struct Thing { x: range(-1.0, 1.0, 8) } }
+    /// struct Drift;
+    /// impl Game for Drift {
+    ///     const NAME: &'static str = "drift";
+    ///     const SEATS: usize = 2;
+    ///     type Input = Stick;
+    ///     type Act = Throw;
+    ///     type Me = Thing;
+    ///     type Entity = Thing;
+    ///     type Event = ();
+    ///     fn new(_: u64) -> Self {
+    ///         Drift
+    ///     }
+    ///     fn step(&mut self, _: &[Stick], _: &mut Events<()>) {}
+    ///     fn view(&self, _: usize, _: &mut View<'_, Thing>) {}
+    ///     fn me(&self, _: usize) -> Thing {
+    ///         Thing::default()
+    ///     }
+    ///     fn hash(&self) -> u64 {
+    ///         0
+    ///     }
+    /// }
+    /// let _ = Room::<Drift>::new(1, false);
+    /// ```
     pub fn new(seed: u64, bots: bool) -> Self {
         // What players send comes inside its bounds, or there is no room to send it to.
         let () = InputPacket::<G::Input, G::Act>::BOUNDED;

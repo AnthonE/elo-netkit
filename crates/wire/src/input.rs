@@ -67,24 +67,36 @@ impl<I: Record, A: Record> InputPacket<I, A> {
     /// let _ = p.encode(&mut [0; 64]);
     /// ```
     ///
-    /// The same with a `range` does, and a record that goes the other way keeps its floats:
+    /// Each of those with a `range` where its `float` was, and nothing else changed, does (so it
+    /// is the float they are refused for), and a record that goes the other way keeps its floats:
     ///
     /// ```
     /// netkit_wire::record! { struct Stick { x: range(-1.0, 1.0, 8), speed: range(0.0, 40.0, 32) } }
+    /// let _ = netkit_wire::input::InputPacket::<Stick, ()>::decode(&[]);
+    /// ```
+    /// ```
     /// netkit_wire::record! { struct Throw { power: range(0.0, 1.0, 12) } }
+    /// let _ = netkit_wire::input::InputPacket::<(), Throw>::decode(&[]);
+    /// ```
+    /// ```
+    /// netkit_wire::record! { struct Stick { speed: range(0.0, 40.0, 32) } }
+    /// let p = netkit_wire::input::InputPacket::<Stick, ()> { n_inputs: 1, ..Default::default() };
+    /// let _ = p.encode(&mut [0; 64]);
+    /// ```
+    /// ```
     /// netkit_wire::record! { struct Me { x: float } }
     /// use netkit_wire::Record;
-    /// assert!(netkit_wire::input::InputPacket::<Stick, Throw>::decode(&[]).is_err());
     /// assert_eq!(Me { x: 0.1 }.crossed().x, 0.1);
     /// ```
     pub const BOUNDED: () = {
-        if let Some(why) = I::FLOAT {
-            panic!("{}", why);
-        }
-        if let Some(why) = A::FLOAT {
+        if let Some(why) = Self::REFUSED {
             panic!("{}", why);
         }
     };
+
+    /// Why [`BOUNDED`](Self::BOUNDED) stops the build, if it does: the input's first float, or
+    /// else the act's. Here to be read where a test can, as a build that stops can't be.
+    pub const REFUSED: Option<&'static str> = record::first(&[I::FLOAT, A::FLOAT]);
 
     /// Into `buf`: the bytes written, or `None` if it doesn't fit or isn't well made.
     pub fn encode(&self, buf: &mut [u8]) -> Option<usize> {
@@ -159,6 +171,23 @@ impl<I: Record, A: Record> InputPacket<I, A> {
 
 #[cfg(test)]
 mod tests {
+    crate::record! { struct Grip { x: range(-1.0, 1.0, 8), down: flag } }
+    crate::record! { struct Done { what: bits(4), turn: angle(8), by: int(6) } }
+    crate::record! { struct Sway { x: range(-1.0, 1.0, 8), speed: float } }
+    crate::record! { struct Lob { power: float } }
+
+    #[test]
+    fn a_float_in_what_a_player_sends_is_refused_by_name_and_nothing_else_is() {
+        let why = |s: Option<&'static str>| s.map(|s| s.split(' ').next().unwrap());
+        assert_eq!(InputPacket::<Grip, Done>::REFUSED, None);
+        assert_eq!(InputPacket::<(), ()>::REFUSED, None);
+        assert_eq!(why(InputPacket::<Sway, Done>::REFUSED), Some("`Sway.speed`"));
+        assert_eq!(why(InputPacket::<Grip, Lob>::REFUSED), Some("`Lob.power`"));
+        assert_eq!(why(InputPacket::<Sway, Lob>::REFUSED), Some("`Sway.speed`"));
+        // And what is not refused is what is checked where it is sent and where it arrives.
+        let () = InputPacket::<Grip, Done>::BOUNDED;
+    }
+
     use super::*;
 
     crate::record! { struct Held { turn: range(-1.0, 1.0, 8), fire: flag } }
@@ -191,7 +220,7 @@ mod tests {
         let mut buf = [0u8; 256];
         let n = packet().encode(&mut buf).unwrap();
         for cut in 0..n {
-            assert!(InputPacket::<Held, Buy>::decode(&buf[..cut]).is_err(), "cut at {cut}");
+            assert!(InputPacket::<Grip, Buy>::decode(&buf[..cut]).is_err(), "cut at {cut}");
         }
         let mut x = 1u32;
         for _ in 0..20_000 {
@@ -200,7 +229,7 @@ mod tests {
                 x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 *b = (x >> 24) as u8;
             }
-            let _ = InputPacket::<Held, Buy>::decode(&junk);
+            let _ = InputPacket::<Grip, Buy>::decode(&junk);
         }
     }
 }

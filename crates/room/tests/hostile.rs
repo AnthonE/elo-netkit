@@ -85,3 +85,18 @@ fn what_an_honest_page_holds_arrives_as_it_was_held() {
         assert_eq!(InputPacket::decode(&buf[..len]).unwrap(), p);
     }
 }
+
+/// What the tests above stand on. The toy sends no `float`, so they can't show what one would
+/// do: a game that sent one has no room at all (`Room::new`'s examples, which don't compile),
+/// and this is the reason it would be given, read here where it can be.
+#[test]
+fn a_float_is_what_a_room_refuses_and_the_toy_sends_none() {
+    netkit_sim::record! { struct Shove { x: range(-1.0, 1.0, 12), speed: float } }
+    netkit_sim::record! { struct Hurl { power: float } }
+    assert_eq!(InputPacket::<Push, Pick>::REFUSED, None);
+    assert!(InputPacket::<Shove, Pick>::REFUSED.unwrap().starts_with("`Shove.speed` is a float"));
+    assert!(InputPacket::<Push, Hurl>::REFUSED.unwrap().starts_with("`Hurl.power` is a float"));
+    // Through a float field a page's bits arrive as they are: what the refusal keeps out.
+    assert!(Shove::from_words(&[0, 0x7FC0_0000]).speed.is_nan());
+    assert!(Hurl::from_words(&[0x7F80_0000]).power.is_infinite());
+}
