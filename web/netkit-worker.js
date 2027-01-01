@@ -32,7 +32,9 @@ async function start({ module, seed, bots, hz }) {
       const n = g.nk.nk_room_step(now());
       for (let k = 0; k < n; k++) {
         const b = g.bytes().slice(0, g.nk.nk_room_mail(k) & 0xffff);
-        postMessage(b, [b.buffer]);
+        // With when it left, on a clock the page shares: a page that is busy reads it late, and
+        // must not take that for the line's doing.
+        postMessage({ b, at: performance.timeOrigin + performance.now() }, [b.buffer]);
       }
       next += 1 / hz;
     }

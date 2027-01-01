@@ -81,17 +81,24 @@ export async function local(kit, { seed = Date.now(), bots = true, ping = 0, los
     send: (b) => over(() => worker.postMessage(b, [b.buffer])),
     close: () => worker.terminate(),
   };
-  const over = (deliver) => {
+  // `left` is when it set off, in `now()`'s seconds: it has come when the line would have
+  // brought it, however long after that the page gets round to it.
+  const over = (deliver, left = now()) => {
     if (loss && Math.random() < loss) return;
-    if (ping) setTimeout(deliver, (ping / 2) * (0.8 + 0.4 * Math.random()));
-    else deliver();
+    const ms = ping ? (ping / 2) * (0.8 + 0.4 * Math.random()) : 0;
+    const came = () => deliver(Math.min(now(), left + ms / 1000));
+    if (ping) setTimeout(came, ms);
+    else came();
   };
   const seat = await new Promise((ok, no) => {
     worker.onmessage = (e) => ok(e.data.seat);
     worker.onerror = (e) => no(new Error(`the match stopped: ${e.message}`));
   });
   const match = await Match.on(kit, line, { seat, where: "local" });
-  worker.onmessage = (e) => over(() => match.receive(e.data));
+  // The worker says when each datagram left it, on its own clock: the same one as this page's
+  // but for where it starts.
+  const left = (at) => (at - performance.timeOrigin) / 1000;
+  worker.onmessage = (e) => over((came) => match.receive(e.data.b, came), left(e.data.at));
   worker.onerror = (e) => match.ended(`the match stopped: ${e.message}`);
   return match;
 }
@@ -426,11 +433,16 @@ class Match {
     this.line?.close();
   }
 
-  receive(b) {
+  /**
+   * Takes a datagram that came at `came` (`now()`'s seconds), where the page knows when: a
+   * match in this tab does. Online it is read as soon as the page runs, and that is all a
+   * page can know: what it reads in one go after it stopped for a while moves no clock.
+   */
+  receive(b, came = now()) {
     this.stats.bytesIn += b.length;
     this.stats.packetsIn++;
     this.bytes().set(b);
-    this.nk.nk_receive(b.length, now());
+    this.nk.nk_receive(b.length, came);
   }
 
   ended(why, code) {

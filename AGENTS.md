@@ -115,6 +115,10 @@ needs changing.
   `stale` (true from then on): draw "reconnecting" from them if you like. Their
   input goes up all the while, nobody is removed for it, and when word comes
   they are where the server has them. A shorter outage is walked through.
+- A page that stopped (a hidden tab, a long frame) or a line that held
+  everything and let it go at once changes no clock: the player is aimed
+  where they were, and nothing drawn goes back in time. If the server's own
+  tick came late, what is drawn waits or slows for it, never steps back.
 - A match online ended, or never began: the page is told why, in the
   server's words. `match.onend(why, code)` has a sentence for the player and
   a code for the page (`stopping`, `closed`, or `lost` for a line that went
