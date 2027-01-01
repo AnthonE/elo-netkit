@@ -122,11 +122,14 @@ impl<'a> BitReader<'a> {
         // As the writer: the field is in the word of the eight bytes from its first.
         let byte = self.bit_pos >> 3;
         let offset = (self.bit_pos & 7) as u32;
-        let mut word = [0u8; 8];
-        let src = &self.buf[byte..(byte + 8).min(self.buf.len())];
-        word[..src.len()].copy_from_slice(src);
+        // (Whole where there are eight; the last few of a buffer a byte at a time.)
+        let src = &self.buf[byte..];
+        let word = match src.first_chunk::<8>() {
+            Some(whole) => u64::from_le_bytes(*whole),
+            None => src.iter().rev().fold(0, |w, b| w << 8 | u64::from(*b)),
+        };
         self.bit_pos += bits as usize;
-        ((u64::from_le_bytes(word) >> offset) & ((1u64 << bits) - 1)) as u32
+        ((word >> offset) & ((1u64 << bits) - 1)) as u32
     }
 
     #[inline]
