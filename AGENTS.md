@@ -115,7 +115,8 @@ needs changing.
   that `overran`, and the `worst_us` a step took lately. The
   server's terminal gets a `status:` line every ten seconds in which any of
   them moved. A room whose `step` does not come back for 3 seconds is
-  `stalled` there: nobody new is put in it, and nobody in it is removed.
+  `stalled` there (`new` has 10): nobody new is put in it, and nobody in it
+  is removed.
 
 ## Limits
 

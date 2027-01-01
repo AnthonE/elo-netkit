@@ -26,6 +26,10 @@ pub const INBOX: usize = 4_096;
 /// and offered to nobody who is joining. It is not ended, and nobody in it is touched: if its
 /// thread comes back, so does the room.
 pub const STALLED: Duration = Duration::from_secs(3);
+/// How long a room has to make its game ([`Game::new`]) before it is called stalled for not
+/// having: longer than a tick may take, since a world may take a while to make, and whoever asks
+/// for a room still being made is better kept waiting for their seat than told it isn't answering.
+pub const STARTING: Duration = Duration::from_secs(10);
 /// The window a room's worst tick is kept over ([`Gauge::worst_us`]).
 pub const WORST_OVER: Duration = Duration::from_secs(10);
 
@@ -121,8 +125,11 @@ pub struct Gauge {
     /// The longest step in the last whole [`WORST_OVER`], and in the one under way (µs).
     worst_was_us: AtomicU64,
     worst_now_us: AtomicU64,
-    /// When its thread last finished a tick ([`now_us`]).
+    /// When its thread last finished a tick, or made its game, or before that when the room was
+    /// opened ([`now_us`]).
     ticked_us: AtomicU64,
+    /// Its game is made: from then on its thread has ticks to finish.
+    made: AtomicBool,
     /// Found stalled, and not yet seen ticking again.
     stalled: AtomicBool,
     over: AtomicBool,
@@ -151,6 +158,12 @@ impl Gauge {
         self.worst_was_us.load(Ordering::Relaxed).max(self.worst_now_us.load(Ordering::Relaxed))
     }
 
+    /// The room's thread has made its game, and starts to tick: a stall is counted from here.
+    fn made(&self) {
+        self.ticked_us.store(now_us(), Ordering::Release);
+        self.made.store(true, Ordering::Release);
+    }
+
     /// The room's thread finished a tick whose work took `took`, of the `period` a tick lasts;
     /// `turn`: a [`WORST_OVER`] ends with it.
     fn ticked(&self, took: Duration, period: Duration, turn: bool) {
@@ -168,9 +181,14 @@ impl Gauge {
         }
     }
 
-    /// Whether its thread has gone `after` µs without finishing a tick, as of `now`. The first
-    /// to find it so counts it, once for each time it stalls.
+    /// Whether its thread has gone `after` µs without finishing a tick, as of `now` (or
+    /// [`STARTING`], if that is longer, without so much as making its game). The first to find
+    /// it so counts it, once for each time it stalls.
     fn stalled(&self, now: u64, after: u64) -> bool {
+        // (Read first: a room made between the two reads is judged by its new time and the
+        // longer allowance, never by its old time and the shorter.)
+        let after =
+            if self.made.load(Ordering::Acquire) { after } else { after.max(STARTING.as_micros() as u64) };
         let stalled = !self.over.load(Ordering::Acquire)
             && now.saturating_sub(self.ticked_us.load(Ordering::Acquire)) > after;
         if stalled && !self.stalled.swap(true, Ordering::AcqRel) {
@@ -473,7 +491,9 @@ impl<G: Game> Rooms<G> {
                 }
             }
             let _over = Over(g.clone());
-            run(Table::<G, Connection>::new(Room::new(seed, bots)), &mail, &g, EMPTY);
+            let table = Table::<G, Connection>::new(Room::new(seed, bots));
+            g.made();
+            run(table, &mail, &g, EMPTY);
         };
         if let Err(e) = thread::Builder::new().name(format!("room {}", handle.code)).spawn(run) {
             tracing::error!("no thread for a room: {e}");
@@ -1016,8 +1036,19 @@ mod tests {
     fn a_room_whose_thread_stops_ticking_is_found_stalled_once_and_found_again_when_it_ticks() {
         let all = Arc::<Counts>::default();
         let gauge = Gauge::new(all.clone());
-        let (t0, after) = (now_us(), STALLED.as_micros() as u64);
+        let after = STALLED.as_micros() as u64;
         let read = || (count(&all.server.rooms_stalled), count(&all.server.rooms_recovered));
+        // A room still making its game is not one that has stopped ticking: past the time a
+        // stall is called at it is not stalled, however often it is looked at...
+        let opened = now_us();
+        assert!((0..5).all(|_| !gauge.stalled(opened + after + 100_000, after)) && !gauge.is_stalled());
+        // ...nor up to the time a room has to start in.
+        let starting = STARTING.as_micros() as u64;
+        assert!(!gauge.stalled(opened + starting - 1_000, after));
+        assert_eq!(read(), (0, 0), "a room being made was counted stalled");
+        // Its game is made: from then, it has a tick's allowance.
+        gauge.made();
+        let t0 = now_us();
         // Just under the time: not stalled, however often it is looked at.
         assert!(!gauge.stalled(t0 + after - 1_000, after) && !gauge.is_stalled());
         assert_eq!(read(), (0, 0));
@@ -1050,6 +1081,20 @@ mod tests {
         drop(room);
         run(table, &mail, &gauge, EMPTY);
         assert_eq!(read(), (1, 1));
+    }
+
+    #[test]
+    fn a_room_that_never_makes_its_game_is_found_stalled_in_the_end() {
+        let all = Arc::<Counts>::default();
+        let gauge = Gauge::new(all.clone());
+        let (t0, starting) = (now_us(), STARTING.as_micros() as u64);
+        assert!(gauge.stalled(t0 + starting + 100_000, STALLED.as_micros() as u64) && gauge.is_stalled());
+        assert_eq!(count(&all.server.rooms_stalled), 1);
+        // Made after all, it is a room again at its first tick.
+        gauge.made();
+        gauge.ticked(Duration::from_millis(1), Duration::from_millis(33), false);
+        assert!(!gauge.is_stalled());
+        assert_eq!(count(&all.server.rooms_recovered), 1);
     }
 
     #[test]
