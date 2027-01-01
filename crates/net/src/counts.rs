@@ -138,8 +138,12 @@ counted! {
         join_room_stalled,
         /// Joins refused: the room did not answer in time.
         join_no_answer,
-        /// Joins whose answer could not be written to the line in time: the seat was taken back.
+        /// Joins given a seat whose answer could not be written to the line in time: the seat was
+        /// taken back.
         join_answer_unsent,
+        /// Joins given a seat whose line had gone before they could be told (play pressed, and
+        /// the page closed): the seat was taken back.
+        join_line_gone,
         /// Sessions that were seated, and played.
         sessions_seated,
         /// Seated sessions that ended: the player closed the line.

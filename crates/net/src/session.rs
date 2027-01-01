@@ -53,7 +53,8 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
 }
 
 /// However a session ends, and whatever it is refused, is counted by its cause: each way out of
-/// here adds one to a count of its own.
+/// here adds one to a count of its own. Every hello is one of: never come, out of time, refused
+/// for one reason, seated and never told, or seated; and every one seated ends one way.
 async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()> {
     let counts = &rooms.counts.server;
     up(&counts.hellos);
@@ -101,12 +102,22 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     };
     // Their seat is taken by now, and a line that lets nothing be written to it (no credit on the
     // stream, while it answers pings) would hold it without playing: the answer goes in time, or
-    // the seat goes to someone who is there.
+    // the seat goes to someone who is there. A join given a seat and never told of it is counted
+    // by why it was not; one refused has its count already, whether or not they heard.
     match tokio::time::timeout(HELLO, tx.write_all(format!("{answer}\n").as_bytes())).await {
-        Ok(written) => written?,
+        Ok(Ok(())) => {}
+        // The line went between their hello and its answer: someone who pressed play and closed
+        // the page. (The seat is given back as this returns.)
+        Ok(Err(e)) => {
+            if seated.is_ok() {
+                up(&counts.join_line_gone);
+            }
+            return Err(e.into());
+        }
         Err(_) => {
-            // (Counted as seated too, if it was: the seat is given back as this returns.)
-            up(&counts.join_answer_unsent);
+            if seated.is_ok() {
+                up(&counts.join_answer_unsent);
+            }
             line.close(VarInt::from_u32(2), b"the answer to your hello could not be sent");
             anyhow::bail!("the hello's answer could not be written in {HELLO:?}");
         }

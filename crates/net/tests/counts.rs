@@ -98,6 +98,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "join_room_stalled",
     "join_no_answer",
     "join_answer_unsent",
+    "join_line_gone",
     "ended_line_lost",
     "ended_room_closed",
     "ended_by_server",
