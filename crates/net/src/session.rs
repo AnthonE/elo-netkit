@@ -11,7 +11,7 @@ use crate::rooms::{Full, Handle, Rooms, Seating};
 
 /// How long someone has to say hello, and how much they may say.
 const HELLO: Duration = Duration::from_secs(5);
-const HELLO_MOST: usize = 1_024;
+pub(crate) const HELLO_MOST: usize = 1_024;
 /// Datagrams a second a page may send, and at once. Ours sends about [`Game::TICK_HZ`].
 const RATE: f64 = 200.0;
 const BURST: f64 = 200.0;

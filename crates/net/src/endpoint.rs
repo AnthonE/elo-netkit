@@ -3,8 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use netkit_room::MAX_PARTS;
+use netkit_sim::wire::MAX_DATAGRAM;
 use wtransport::config::states::WantsIdentity;
-use wtransport::config::{IpBindConfig, ServerConfigBuilder};
+use wtransport::config::{IpBindConfig, QuicTransportConfig, ServerConfigBuilder};
 use wtransport::endpoint::endpoint_side::Server;
 use wtransport::{Endpoint, Identity, ServerConfig};
 
@@ -81,13 +83,57 @@ pub async fn kept_self_signed_identity(
     Ok((identity, hash))
 }
 
-/// The endpoint's configuration: its bind, its identity, its keep-alive and idle timeout.
+/// Streams a player may have open towards the server at once, each way. WebTransport's session
+/// is one that goes both ways and the hello another; HTTP/3 has three that go one way (its
+/// control stream and QPACK's two). The rest is room to spare, and far from the library's hundred
+/// of each: what a peer parks on a stream nobody reads is memory until its line goes.
+pub const BIDI_STREAMS: u32 = 4;
+pub const UNI_STREAMS: u32 = 8;
+/// What a peer may send on one stream before it is read, and on all of them together. The
+/// library's are 1.25 MB a stream and no limit at all; the most the server ever reads from a
+/// player is a hello of a kilobyte.
+pub const STREAM_WINDOW: u32 = 64 << 10;
+pub const CONNECTION_WINDOW: u32 = 4 * STREAM_WINDOW;
+/// How many ticks of snapshots may wait to go out to one player. When a line can't carry what a
+/// room sends, the oldest waiting is dropped for the newest: a snapshot is worth sending for a few
+/// ticks and worthless after. The library's megabyte held minutes of them at an ordinary match's
+/// pace, each delivered in its turn, late.
+pub const SNAPSHOT_TICKS: usize = 4;
+/// That, in bytes: every datagram a tick may have ([`MAX_PARTS`]) at its largest, with the few
+/// bytes each is wrapped in and kept under.
+pub const DATAGRAM_SEND_BUFFER: usize = SNAPSHOT_TICKS * MAX_PARTS * (MAX_DATAGRAM + 48);
+/// Datagrams from a player that may wait to be read, in bytes: several dozen inputs, read as they
+/// come. (It is also the largest datagram a peer is told it may send.)
+pub const DATAGRAM_RECEIVE_BUFFER: usize = 64 << 10;
+
+// A hello fits in what a stream takes unread, a whole tick in what waits to go out, and a
+// player's largest datagram in what may come in.
+const _: () = assert!(crate::session::HELLO_MOST * 4 <= STREAM_WINDOW as usize);
+const _: () = assert!(DATAGRAM_SEND_BUFFER >= 2 * MAX_PARTS * MAX_DATAGRAM);
+const _: () = assert!(DATAGRAM_RECEIVE_BUFFER >= 16 * MAX_DATAGRAM && DATAGRAM_RECEIVE_BUFFER <= 65_536);
+
+/// QUIC as this server uses it, each number chosen: the library's defaults are a general server's,
+/// and this one reads one hello and then datagrams.
+pub fn transport() -> QuicTransportConfig {
+    let mut t = QuicTransportConfig::default();
+    t.max_concurrent_bidi_streams(BIDI_STREAMS.into())
+        .max_concurrent_uni_streams(UNI_STREAMS.into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(CONNECTION_WINDOW.into())
+        .send_window(u64::from(CONNECTION_WINDOW))
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    t
+}
+
+/// The endpoint's configuration: its bind, its identity, its transport ([`transport`]), its
+/// keep-alive and idle timeout.
 fn server_config(
     bind: ServerConfigBuilder<WantsIdentity>,
     identity: Identity,
 ) -> anyhow::Result<ServerConfig> {
     Ok(bind
-        .with_identity(identity)
+        .with_custom_transport(identity, transport())
         .keep_alive_interval(Some(Duration::from_secs(3)))
         .max_idle_timeout(Some(Duration::from_secs(10)))?
         .build())
@@ -257,5 +303,46 @@ pub async fn rotate(
                 TlsSource::Pem { .. } => "read again and taken up",
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wtransport::ClientConfig;
+
+    use super::*;
+
+    /// A server's end of a connection from this machine, with the page's end kept open.
+    async fn a_line() -> (wtransport::Connection, wtransport::Connection) {
+        crate::install_crypto();
+        let (identity, _) = self_signed_identity().unwrap();
+        let (door, _) = make_endpoint(0, identity).unwrap();
+        let port = door.local_addr().unwrap().port();
+        let page = ClientConfig::builder()
+            .with_bind_config(IpBindConfig::InAddrAnyV4)
+            .with_no_cert_validation()
+            .build();
+        let page = Endpoint::client(page).unwrap();
+        let (theirs, ours) = tokio::join!(page.connect(format!("https://127.0.0.1:{port}{PATH}")), async {
+            door.accept().await.await.unwrap().accept().await.unwrap()
+        });
+        (ours, theirs.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_waits_to_go_out_to_a_player_is_a_few_ticks_and_sending_never_waits() {
+        let (line, _page) = a_line().await;
+        let quic = line.quic_connection();
+        // What QUIC itself says it will hold for this player: ours, not the library's megabyte.
+        // (Less what it keeps for its own count of one datagram.)
+        let room = quic.datagram_send_buffer_space();
+        assert!((DATAGRAM_SEND_BUFFER - 64..=DATAGRAM_SEND_BUFFER).contains(&room), "{room}");
+        // Far more than a line carries at once, as a room does when the line has slowed: sending
+        // never waits, never fails, and never holds more than those few ticks.
+        let tick = [0u8; MAX_DATAGRAM];
+        for _ in 0..400 * MAX_PARTS {
+            line.send_datagram(tick).unwrap();
+            assert!(quic.datagram_send_buffer_space() <= DATAGRAM_SEND_BUFFER);
+        }
     }
 }

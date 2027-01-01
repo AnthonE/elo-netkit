@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use netkit_net::admit::{HANDSHAKE, Limits, QUIC_HEADROOM};
 use netkit_net::bot::Bot;
+use netkit_net::endpoint::{BIDI_STREAMS, STREAM_WINDOW, UNI_STREAMS};
 use netkit_net::{Config, Server, serve};
 use netkit_room::toy::Toy;
 use rustls::DigitallySignedStruct;
@@ -62,8 +63,16 @@ impl ServerCertVerifier for Anyones {
 /// A raw QUIC peer at `ip` that speaks HTTP/3's ALPN but grants the server no unidirectional
 /// streams (so its control stream and SETTINGS can never go), and keeps its line alive every
 /// 200 ms.
-#[allow(deprecated)] // `ring`, as the server (`install_crypto`)
 fn stingy_peer(ip: [u8; 4]) -> anyhow::Result<quinn::Endpoint> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    peer(ip, transport)
+}
+
+/// A raw QUIC peer at `ip` that speaks HTTP/3's ALPN, and otherwise does as `transport` says.
+#[allow(deprecated)] // `ring`, as the server (`install_crypto`)
+fn peer(ip: [u8; 4], transport: quinn::TransportConfig) -> anyhow::Result<quinn::Endpoint> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -71,9 +80,6 @@ fn stingy_peer(ip: [u8; 4]) -> anyhow::Result<quinn::Endpoint> {
         .with_custom_certificate_verifier(Arc::new(Anyones(provider)))
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_concurrent_uni_streams(0u32.into());
-    transport.keep_alive_interval(Some(Duration::from_millis(200)));
     let mut client =
         quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(tls)?));
     client.transport_config(Arc::new(transport));
@@ -168,5 +174,57 @@ async fn an_address_opening_and_closing_cant_shut_the_others_out() -> anyhow::Re
     // ...so a player at another address still gets in.
     let player = Bot::<Toy>::join("127.0.0.1", server.udp, server.cert.as_deref(), "").await;
     assert!(player.is_ok(), "shut out after one address came and went {opened} times: {:?}", player.err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_opens_the_few_streams_a_player_needs_and_no_more() -> anyhow::Result<()> {
+    let (_server, at) = server(Limits::default()).await;
+    let conn = peer(HERE, quinn::TransportConfig::default())?.connect(at, "localhost")?.await?;
+    // As many as it is let, each kept open: the server says how many that is.
+    let soon = Duration::from_millis(300);
+    let (mut both_ways, mut one_way) = (vec![], vec![]);
+    while let Ok(Ok(s)) = tokio::time::timeout(soon, conn.open_bi()).await {
+        both_ways.push(s);
+        assert!(both_ways.len() <= 50, "it is let open streams without end");
+    }
+    while let Ok(Ok(s)) = tokio::time::timeout(soon, conn.open_uni()).await {
+        one_way.push(s);
+        assert!(one_way.len() <= 50, "it is let open streams without end");
+    }
+    assert_eq!((both_ways.len(), one_way.len()), (BIDI_STREAMS as usize, UNI_STREAMS as usize));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_player_parks_on_a_stream_nobody_reads_is_bounded() -> anyhow::Result<()> {
+    let (server, _) = server(Limits::default()).await;
+    // A player in their seat, by the book.
+    let config = wtransport::ClientConfig::builder()
+        .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
+        .with_no_cert_validation()
+        .build();
+    let line = wtransport::Endpoint::client(config)?
+        .connect(format!("https://127.0.0.1:{}/play", server.udp))
+        .await?;
+    let (mut tx, mut rx) = line.open_bi().await?.await?;
+    let hello = format!("{{\"rules\":\"{:016x}\",\"room\":\"\"}}\n", netkit_room::rules::<Toy>());
+    tx.write_all(hello.as_bytes()).await?;
+    let mut answer = [0u8; 256];
+    let n = rx.read(&mut answer).await?.unwrap_or(0);
+    assert!(std::str::from_utf8(&answer[..n])?.contains("\"seat\""), "an honest hello is answered");
+    // Then they pour a megabyte down the hello's stream, which the server has done reading. It
+    // takes what one stream may hold unread, and the rest stays with whoever is sending it.
+    let (mut taken, chunk) = (0usize, [0u8; 4096]);
+    while taken < 1 << 20 {
+        match tokio::time::timeout(Duration::from_millis(500), tx.write(&chunk)).await {
+            Ok(n) => taken += n?,
+            Err(_) => break,
+        }
+    }
+    assert!(taken <= STREAM_WINDOW as usize, "the server took {taken} bytes it will never read");
+    // It costs them nothing else: their line is up and the match still comes down it.
+    let datagram = tokio::time::timeout(Duration::from_secs(2), line.receive_datagram()).await;
+    assert!(matches!(datagram, Ok(Ok(_))), "a player lost their match for it");
     Ok(())
 }
