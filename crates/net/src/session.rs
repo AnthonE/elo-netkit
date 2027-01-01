@@ -20,9 +20,9 @@ const BURST: f64 = 200.0;
 const OTHER_RULES: &str =
     "this page and the server are different versions of the game: reload, or build both again";
 
-/// Said to someone whose address has opened all the rooms one address may.
-const OWN_SHARE: &str =
-    "too many rooms were opened from your address: play in one that is open, or try again in a minute";
+/// Said to someone whose address has opened, by their codes, all the rooms one address may.
+/// (Playing with anyone is never refused for it: `Rooms::find`.)
+const OWN_SHARE: &str = "too many rooms were opened from your address: join one by its code, play with anyone, or try again in a minute";
 
 const NO_ANSWER: &str = "that room is not answering: try another, or again in a minute";
 

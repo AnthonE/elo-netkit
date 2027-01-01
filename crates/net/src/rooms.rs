@@ -87,7 +87,8 @@ pub struct Handle<L: Line = Connection> {
     pub code: String,
     /// Asked for by its code: strangers aren't put in it.
     pub private: bool,
-    /// Whose share of the rooms it is one of, until it ends: the address it was opened for.
+    /// Whose share of the rooms it is one of, until it ends: the address it was opened for by
+    /// its code. (Nobody's, if it was opened for whoever comes.)
     by: Option<IpAddr>,
     door: Sender<Door<L>>,
     inbox: SyncSender<Heard<L>>,
@@ -254,16 +255,24 @@ impl<G: Game> Rooms<G> {
     /// A room for a player at `from` who asked for `code`, or for anyone's (an empty code): the
     /// fullest with a seat, or a new one. Their seat is kept until [`Kept::join`] is done.
     ///
-    /// A room that exists is anyone's to join. A new one is charged to the address it is opened
-    /// for, until it ends: an address has a share of the rooms ([`Limits::rooms_per_address`]),
-    /// or sixteen hellos would take every room there is and leave none for anyone else.
+    /// A room that exists is anyone's to join. One opened by its code is charged to the address
+    /// it is opened for, until it ends: an address has a share of those
+    /// ([`Limits::rooms_per_address`]), or sixteen hellos would take every room there is and
+    /// leave none for anyone else.
+    ///
+    /// A room opened for whoever comes (no code) is charged to nobody. One is opened only when
+    /// every such room is full, so what an address can make of them is what its connections can
+    /// fill ([`Limits::per_address`], already its share of the seats), and it is anyone's from
+    /// the moment a seat in it is free. Charged, it would turn strangers away from a server with
+    /// room: the third to press play behind one school's address, where two groups had each
+    /// opened a room of their own.
     pub fn find(&self, code: &str, from: IpAddr) -> Result<Kept, Full> {
         self.find_at(code, from, Instant::now())
     }
 
     fn find_at(&self, code: &str, from: IpAddr, now: Instant) -> Result<Kept, Full> {
         let from = from.to_canonical();
-        let by = (!(from.is_loopback() && self.loopback_excepted)).then(|| whose(from));
+        let by = (!code.is_empty() && !(from.is_loopback() && self.loopback_excepted)).then(|| whose(from));
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let Open { rooms, openers } = &mut *open;
         rooms.retain(|_, r| !r.gauge.over.load(Ordering::Acquire));
@@ -734,17 +743,14 @@ mod tests {
         let find = |code: &str, from: u8| rooms.find_at(code, ip(from), now).map(|k| k.room.code.clone());
         assert_eq!(find("ours", 1).unwrap(), "ours");
         assert_eq!(find("theirs", 1).unwrap(), "theirs");
-        // Its two are open: it is let open no third, by a code or by asking for anyone's.
+        // Its two are open: it is let open no third by a code.
         assert_eq!(find("more", 1).err(), Some(Full::Share));
-        assert_eq!(find("", 1).err(), Some(Full::Share));
         assert_eq!(rooms.list().len(), 2, "a room refused was opened");
-        // An honest player there is not turned away from what is open: their own rooms, a
-        // friend's by its code, and anyone's.
+        // An honest player there is not turned away from what is open: their own rooms, and a
+        // friend's by its code.
         assert_eq!(find("ours", 1).unwrap(), "ours");
         assert_eq!(find("friends", 2).unwrap(), "friends");
         assert_eq!(find("friends", 1).unwrap(), "friends");
-        let anyones = find("", 2).unwrap();
-        assert_eq!(find("", 1).unwrap(), anyones);
         // And every other address still has rooms to open, however many the first asks for.
         for k in 0..40 {
             assert_eq!(find(&format!("again-{k}"), 1).err(), Some(Full::Share));
@@ -753,8 +759,58 @@ mod tests {
             find(&format!("a-{from}"), from).unwrap();
             find(&format!("b-{from}"), from).unwrap();
         }
+        find("last", 9).unwrap();
         assert_eq!(rooms.list().len(), 16);
-        assert_eq!(find("late", 9).err(), Some(Full::Server), "all sixteen are open, for eight addresses");
+        assert_eq!(find("late", 9).err(), Some(Full::Server), "all sixteen are open");
+    }
+
+    #[test]
+    fn playing_with_anyone_is_never_charged_to_an_address() {
+        let rooms = Rooms::<Toy>::new(16, false, Limits::default());
+        let now = Instant::now();
+        let find = |code: &str, from: u8| rooms.find_at(code, ip(from), now);
+        // Two groups behind one address each open a room of their own: its whole share.
+        let _theirs = [find("one", 1).unwrap(), find("two", 1).unwrap()];
+        assert_eq!(find("three", 1).err(), Some(Full::Share));
+        // A third person there presses play, with no room for anyone open yet: one is opened.
+        let mut kept = vec![find("", 1).unwrap()];
+        let anyones = kept[0].room.code.clone();
+        assert!(!kept[0].room.private && kept[0].room.by.is_none());
+        // Everyone after them, there or elsewhere, is put in it while it has a seat...
+        for k in 1..Toy::SEATS {
+            kept.push(find("", 1 + (k % 2) as u8).unwrap());
+            assert_eq!(kept[k].room.code, anyones);
+        }
+        assert_eq!(rooms.list().len(), 3);
+        // ...and the one after it is full is not refused either, with thirteen rooms free: as
+        // many behind one address as its connections allow play, whatever it opened by code.
+        kept.push(find("", 1).unwrap());
+        assert_ne!(kept[Toy::SEATS].room.code, anyones);
+        assert_eq!(rooms.list().len(), 4);
+        // None of it was taken from the address's own share, or gave it more.
+        assert_eq!(find("three", 1).err(), Some(Full::Share));
+    }
+
+    #[test]
+    fn asking_for_anyones_room_opens_one_only_when_every_seat_in_them_is_taken() {
+        let rooms = Rooms::<Toy>::new(16, false, Limits::default());
+        // One address asks and asks, and leaves each time: the seat it was kept is free again,
+        // so there is one room, however often it asks.
+        for _ in 0..200 {
+            drop(rooms.find("", ip(1)).unwrap());
+        }
+        assert_eq!(rooms.list().len(), 1);
+        // To have a second it must hold every seat of the first, and a third, of both: rooms for
+        // anyone are never more than the seats taken in them (and one), which the share of
+        // connections an address has keeps few.
+        let mut kept: Vec<_> = (0..Toy::SEATS).map(|_| rooms.find("", ip(1)).unwrap()).collect();
+        assert_eq!(rooms.list().len(), 1);
+        kept.push(rooms.find("", ip(1)).unwrap());
+        assert_eq!(rooms.list().len(), 2);
+        // A seat given up in either, and the next to ask gets it: no third.
+        kept.swap_remove(0);
+        kept.push(rooms.find("", ip(2)).unwrap());
+        assert_eq!(rooms.list().len(), 2);
     }
 
     #[test]

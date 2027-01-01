@@ -17,7 +17,8 @@
 //!   connections it opens and closes, at most about `per_address × (1 + 49 s / HANDSHAKE)` of
 //!   them, and the ceiling has room over the passes' for those that close in the ordinary way.
 //! - **A share of the rooms.** One address has at most [`Limits::rooms_per_address`] rooms open
-//!   that were opened for it (`rooms.rs`).
+//!   that were opened for it by a code (`rooms.rs`). A room for whoever comes is opened only when
+//!   every other is full, so those are bounded by the seats an address's connections can take.
 //! - **A deadline.** A handshake, QUIC's and WebTransport's, finishes within [`HANDSHAKE`].
 
 use std::collections::HashMap;
@@ -47,9 +48,10 @@ pub struct Limits {
     pub loopback_excepted: bool,
     /// Handshakes under way past which an unvalidated address is sent a Retry first.
     pub retry_above: u32,
-    /// Rooms one address may have open at once, each charged to it until that room ends, and
-    /// never more than half of [`Config::rooms`](crate::Config::rooms). Joining a room that is
-    /// there is free. (Loopback is excepted from this too.)
+    /// Rooms one address may have open at once that it opened by a code, each charged to it
+    /// until that room ends, and never more than half of [`Config::rooms`](crate::Config::rooms).
+    /// Joining a room that is there is free, and so is playing with anyone. (Loopback is excepted
+    /// from this too.)
     pub rooms_per_address: u32,
 }
 
