@@ -35,8 +35,8 @@ pub struct Inputs<G: Game> {
     /// The act that is next is due and waits for the budget; and how many have, not yet told.
     waits: bool,
     deferred: u32,
-    /// The newest packet's clock, and when it came (µs).
-    pub echo: (u16, u64),
+    /// The newest packet's clock, and when it came (µs): none until one has come on this line.
+    pub echo: Option<(u16, u64)>,
 }
 
 /// What became of a packet ([`Inputs::take`]).
@@ -65,7 +65,7 @@ impl<G: Game> Default for Inputs<G> {
             ran: (0, 0),
             waits: false,
             deferred: 0,
-            echo: (0, 0),
+            echo: None,
         }
     }
 }
@@ -94,7 +94,7 @@ impl<G: Game> Inputs<G> {
     /// still holds has each done once, and a new line is no way past the pace.
     pub fn new_line(&mut self) {
         self.held = [(0, G::Input::default()); SLOTS as usize];
-        (self.last, self.missed_run, self.missed, self.echo) = (G::Input::default(), 0, 0, (0, 0));
+        (self.last, self.missed_run, self.missed, self.echo) = (G::Input::default(), 0, 0, None);
     }
 
     /// A packet that came at `now_us`, with tick `next` about to be stepped (1 or later).
@@ -120,7 +120,7 @@ impl<G: Game> Inputs<G> {
                 took.acts_past += 1;
             }
         }
-        self.echo = (p.time_ms, now_us);
+        self.echo = Some((p.time_ms, now_us));
         took
     }
 

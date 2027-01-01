@@ -390,13 +390,16 @@ impl<G: Game> Room<G> {
                 continue;
             }
             self.game.view(k, &mut View::new(&mut self.slate));
+            // With no packet of theirs to time by yet, the hold says so: as long as can be said.
+            let (time_echo, held_us) =
+                s.inputs.echo.map_or((0, u64::MAX), |(t, at)| (t, now_us.saturating_sub(at)));
             let head = Header {
                 tick: self.tick,
                 act_next: s.inputs.act_next,
                 depth: s.inputs.depth(self.tick),
                 missed: s.inputs.missed(),
-                time_echo: s.inputs.echo.0,
-                hold_ms: (now_us.saturating_sub(s.inputs.echo.1) / 1_000).min(1_023) as u16,
+                time_echo,
+                hold_ms: (held_us / 1_000).min(1_023) as u16,
                 ..Header::default()
             };
             s.replica.send(head, &self.game.me(k), &self.slate, &mut self.stats, &mut |b| emit(k, b));
