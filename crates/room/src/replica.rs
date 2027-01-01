@@ -2,7 +2,9 @@
 //!
 //! An entity is sent when what the player sees of it changes, and once more until it is known to
 //! have arrived; then it costs nothing until it changes again. It goes as a change against the
-//! newest record the player confirmed, however old. What was in a datagram known lost goes again.
+//! newest record the player confirmed that both sides still keep: the newest few, and older ones
+//! further and further apart (`snapshot::KEPT`), so an ack that is late finds its record kept.
+//! What was in a datagram known lost goes again.
 //! An entity out of sight is a record like any other, so it is never left behind on a page.
 //!
 //! An event is numbered and kept until it is known to have arrived. The ones not yet sent, or in
@@ -13,8 +15,8 @@
 //! is sent in their place: a player is told what they missed, never cut.
 
 use netkit_sim::wire::snapshot::{
-    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, MAX_EVENTS,
-    ME_BACK_BITS, ME_KEPT, id_bits,
+    EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, MAX_EVENTS, ME_BACK_BITS,
+    ME_KEPT, PLACE_BITS, Place, SLOT_BITS, id_bits, kept_number,
 };
 use netkit_sim::wire::{BitWriter, MAX_DATAGRAM, MAX_FIELDS, Words, ack, record};
 use netkit_sim::{Game, Record, Slate};
@@ -52,12 +54,14 @@ struct Sent {
 struct Told {
     /// Records sent, all told: the next is number `count`.
     count: u32,
-    /// Which datagram carried each of the last [`KEPT`], and whether it was there (a bit each).
+    /// Which datagram carried the record kept in each slot; and a bit a slot: whether it has a
+    /// record, whether the entity was there in it, and whether it is confirmed.
     seq: [u32; KEPT as usize],
+    held: u8,
     there: u8,
-    /// One past the newest record confirmed (0: none), and whether the entity was there in it.
+    got: u8,
+    /// One past the newest record confirmed (0: none).
     base: u32,
-    base_there: bool,
     /// The newest is known lost.
     lost: bool,
     /// The newest was sent twice.
@@ -110,10 +114,8 @@ pub struct Replica<G: Game> {
     acked: u32,
 
     told: Vec<Told>,
-    /// Each entity's last [`KEPT`] records, by number.
+    /// Each entity's [`KEPT`] records, by slot.
     ring: Vec<u32>,
-    /// The confirmed one, kept however old.
-    base: Vec<u32>,
 
     me: [(u32, Words); ME_KEPT as usize],
     me_base: u32,
@@ -149,7 +151,6 @@ impl<G: Game> Replica<G> {
             acked: 0,
             told: vec![Told::default(); G::MAX_ENTITIES],
             ring: vec![0; G::MAX_ENTITIES * KEPT as usize * Self::LEN],
-            base: vec![0; G::MAX_ENTITIES * Self::LEN],
             me: [(0, [0; MAX_FIELDS]); ME_KEPT as usize],
             me_base: 0,
             events: vec![Waiting::default(); OUTBOX],
@@ -326,12 +327,12 @@ impl<G: Game> Replica<G> {
         }
         for i in ids(&self.held[k * Self::HELD..][..Self::HELD]) {
             let t = &mut self.told[i];
-            for n in t.count.saturating_sub(KEPT)..t.count {
-                if t.seq[(n % KEPT) as usize] == seq && n + 1 > t.base {
-                    t.base = n + 1;
-                    t.base_there = t.there & (1 << (n % KEPT)) != 0;
-                    let from = (i * KEPT as usize + (n % KEPT) as usize) * Self::LEN;
-                    self.base[i * Self::LEN..][..Self::LEN].copy_from_slice(&self.ring[from..][..Self::LEN]);
+            // The record of it that datagram carried, wherever it is still kept. (One no longer
+            // kept anywhere is confirmed too late to be gone against; the next kept one is not.)
+            for slot in 0..KEPT as usize {
+                if t.held & (1 << slot) != 0 && t.seq[slot] == seq {
+                    t.got |= 1 << slot;
+                    t.base = t.base.max(kept_number(t.count, slot).map_or(0, |n| n + 1));
                 }
             }
         }
@@ -345,7 +346,7 @@ impl<G: Game> Replica<G> {
         self.posted(self.sent[k].events, seq, Post::Owed);
         for i in ids(&self.held[k * Self::HELD..][..Self::HELD]) {
             let t = &mut self.told[i];
-            if t.count > 0 && t.seq[((t.count - 1) % KEPT) as usize] == seq {
+            if t.count > 0 && t.seq[Self::newest(t.count)] == seq {
                 t.lost = true;
             }
         }
@@ -357,12 +358,10 @@ impl<G: Game> Replica<G> {
         if t.count == 0 {
             return if now.is_none() { Has::All } else { Has::Old };
         }
-        let last = (t.count - 1) % KEPT;
+        let last = Self::newest(t.count);
         let there = t.there & (1 << last) != 0;
         let same = match now {
-            Some(w) => {
-                there && *w == self.ring[(i * KEPT as usize + last as usize) * Self::LEN..][..Self::LEN]
-            }
+            Some(w) => there && *w == self.ring[(i * KEPT as usize + last) * Self::LEN..][..Self::LEN],
             None => !there,
         };
         match () {
@@ -374,10 +373,20 @@ impl<G: Game> Replica<G> {
         }
     }
 
-    /// The confirmed record a change of entity `i` may go against: one the page still keeps.
-    fn against(&self, i: usize) -> Option<u32> {
+    /// The slot of the newest of `count` records: every record is put on the lowest level.
+    fn newest(count: u32) -> usize {
+        ((count - 1) % 2) as usize
+    }
+
+    /// The slot of the record a change of entity `i` may go against: the newest confirmed one
+    /// still kept, if the entity was there in it. The page keeps it in the same slot: it took
+    /// that record, and nothing sent since is kept there, or it would be here too.
+    fn against(&self, i: usize) -> Option<usize> {
         let t = &self.told[i];
-        (t.base_there && t.count - t.base < KEPT).then(|| t.base - 1)
+        let slot = (0..KEPT as usize)
+            .filter(|slot| t.got & (1 << slot) != 0)
+            .max_by_key(|slot| kept_number(t.count, *slot))?;
+        (t.there & (1 << slot) != 0).then_some(slot)
     }
 
     /// This tick's datagrams, each handed to `emit`.
@@ -429,7 +438,7 @@ impl<G: Game> Replica<G> {
             self.held[k * Self::HELD..][..Self::HELD].fill(0);
             while let Some(&(_, i)) = self.queue.get(next) {
                 let i = usize::from(i);
-                if !self.write_entity(&mut w, i, slate.get(i).map(|s| s.0)) {
+                if !self.write_entity(&mut w, i, slate.get(i).map(|s| s.0), stats) {
                     break;
                 }
                 self.held[k * Self::HELD + i / 64] |= 1 << (i % 64);
@@ -584,41 +593,54 @@ impl<G: Game> Replica<G> {
     }
 
     /// Writes entity `i`, if it fits.
-    fn write_entity(&mut self, w: &mut BitWriter<'_>, i: usize, now: Option<&[u32]>) -> bool {
+    fn write_entity(
+        &mut self,
+        w: &mut BitWriter<'_>,
+        i: usize,
+        now: Option<&[u32]>,
+        stats: &mut Stats,
+    ) -> bool {
         let base = self.against(i);
         let repeat = matches!(self.has(i, now), Has::Once);
-        let zero = [0; MAX_FIELDS];
-        let from = match base {
-            Some(_) => &self.base[i * Self::LEN..][..Self::LEN],
-            None => &zero[..Self::LEN],
-        };
+        let mut from = [0; MAX_FIELDS];
+        if let Some(slot) = base {
+            let kept = &self.ring[(i * KEPT as usize + slot) * Self::LEN..][..Self::LEN];
+            from[..Self::LEN].copy_from_slice(kept);
+        }
+        let from = &from[..Self::LEN];
         let body = now.map_or(0, |cur| {
-            1 + if base.is_some() { COUNT_BITS as usize } else { 0 } + record::bits::<G::Entity>(cur, from)
+            1 + if base.is_some() { SLOT_BITS as usize } else { 0 } + record::bits::<G::Entity>(cur, from)
         });
-        // Another entity's bit, its number, its record's number, whether it's there; and the bit
+        // Another entity's bit, its number, its record's place, whether it's there; and the bit
         // that ends the list.
-        if w.bits_remaining() < (1 + Self::ID_BITS + COUNT_BITS + 1) as usize + body + 1 {
+        if w.bits_remaining() < (1 + Self::ID_BITS + PLACE_BITS + 1) as usize + body + 1 {
             return false;
         }
         let t = &mut self.told[i];
+        let place = Place::of(t.count);
         w.write_bool(true);
         w.write_bits(i as u32, Self::ID_BITS);
-        w.write_bits(t.count % (1 << COUNT_BITS), COUNT_BITS);
+        place.write(w);
         w.write_bool(now.is_some());
-        let slot = t.count % KEPT;
         if let Some(cur) = now {
             w.write_bool(base.is_some());
-            if let Some(n) = base {
-                w.write_bits(n % (1 << COUNT_BITS), COUNT_BITS);
+            if let Some(slot) = base {
+                w.write_bits(slot as u32, SLOT_BITS);
             }
             record::write::<G::Entity>(w, cur, from);
-            self.ring[(i * KEPT as usize + slot as usize) * Self::LEN..][..Self::LEN].copy_from_slice(cur);
-            t.there |= 1 << slot;
-        } else {
-            t.there &= !(1 << slot);
+            stats.records_whole += u64::from(base.is_none());
+        }
+        // Kept wherever its number puts it, in place of what was there.
+        for slot in place.slots() {
+            if let Some(cur) = now {
+                self.ring[(i * KEPT as usize + slot) * Self::LEN..][..Self::LEN].copy_from_slice(cur);
+            }
+            t.held |= 1 << slot;
+            t.there = t.there & !(1 << slot) | u8::from(now.is_some()) << slot;
+            t.got &= !(1 << slot);
+            t.seq[slot] = self.seq;
         }
         t.twice = repeat;
-        t.seq[slot as usize] = self.seq;
         t.count += 1;
         t.lost = false;
         t.pressing = 0.0;

@@ -19,7 +19,7 @@ pub use bits::{BitReader, BitWriter};
 pub use record::{Blend, MAX_FIELDS, Record, Words, pack};
 
 /// Raised with any change to the packets. Part of what a page and a server compare when they meet.
-pub const WIRE_VERSION: u32 = 2;
+pub const WIRE_VERSION: u32 = 3;
 
 /// The most bytes in a datagram. QUIC guarantees 1200, less its own headers.
 pub const MAX_DATAGRAM: usize = 1100;

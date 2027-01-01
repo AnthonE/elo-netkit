@@ -17,8 +17,8 @@ use std::collections::VecDeque;
 use netkit_sim::wire::ack::{AckWindow, Verdict};
 use netkit_sim::wire::input::{InputPacket, MAX_ACTS, MAX_TICKS, Stamped};
 use netkit_sim::wire::snapshot::{
-    COUNT_BITS, EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, ME_BACK_BITS,
-    ME_KEPT, id_bits,
+    EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, ME_BACK_BITS, ME_KEPT,
+    Place, SLOT_BITS, id_bits,
 };
 use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_FIELDS, Words, record};
 use netkit_sim::{Game, Record, floats};
@@ -42,9 +42,10 @@ const SETTLE: f64 = 12.0;
 /// One entity, as the page has it.
 #[derive(Clone)]
 struct Thing<E: Record> {
-    /// The newest records taken, by their number: what a change is against.
-    kept: [(u8, Words); KEPT as usize],
-    taken: u32,
+    /// The records taken that a change may be against, each where its number put it
+    /// ([`Place`]), and a bit for each slot that has one.
+    kept: [Words; KEPT as usize],
+    has: u8,
     /// What there was to draw and since when, oldest first (`None`: not there).
     track: [(u32, Option<E>); TRACK],
     n: usize,
@@ -52,20 +53,21 @@ struct Thing<E: Record> {
 
 impl<E: Record> Thing<E> {
     fn new() -> Self {
-        Self { kept: [(u8::MAX, [0; MAX_FIELDS]); KEPT as usize], taken: 0, track: [(0, None); TRACK], n: 0 }
+        Self { kept: [[0; MAX_FIELDS]; KEPT as usize], has: 0, track: [(0, None); TRACK], n: 0 }
     }
 
-    fn base(&self, number: u8) -> Option<&Words> {
-        (1..=self.taken.min(KEPT))
-            .map(|back| &self.kept[((self.taken - back) % KEPT) as usize])
-            .find(|(n, _)| *n == number)
-            .map(|(_, w)| w)
+    fn base(&self, slot: usize) -> Option<&Words> {
+        (self.has & (1 << slot) != 0).then(|| &self.kept[slot])
     }
 
-    fn take(&mut self, tick: u32, number: u8, words: Option<&Words>) {
-        if let Some(w) = words {
-            self.kept[(self.taken % KEPT) as usize] = (number, *w);
-            self.taken += 1;
+    fn take(&mut self, tick: u32, place: Place, words: Option<&Words>) {
+        // As the server keeps it: in every slot its number puts it in, in place of what was
+        // there. One that says the entity is gone leaves nothing there to go against.
+        for slot in place.slots() {
+            match words {
+                Some(w) => (self.kept[slot], self.has) = (*w, self.has | 1 << slot),
+                None => self.has &= !(1 << slot),
+            }
         }
         let new = (tick, words.map(|w| E::from_words(w)));
         if self.n > 0 && self.track[self.n - 1].0 >= tick {
@@ -113,7 +115,7 @@ type Crossed = (u16, u32, Result<Words, u32>);
 
 /// What a snapshot said, read whole before any of it is believed.
 struct Scratch {
-    things: Vec<(u16, u8, Option<Words>)>,
+    things: Vec<(u16, Place, Option<Words>)>,
     events: Vec<Crossed>,
 }
 
@@ -255,8 +257,8 @@ impl<G: Game> Client<G> {
             self.event_next = self.event_next.wrapping_add(1);
             self.events.push_back(e);
         }
-        for (id, number, w) in self.scratch.things.drain(..) {
-            self.things[usize::from(id)].take(h.tick, number, w.as_ref());
+        for (id, place, w) in self.scratch.things.drain(..) {
+            self.things[usize::from(id)].take(h.tick, place, w.as_ref());
         }
         if let Some(w) = me {
             while self.acts.front().is_some_and(|a| h.act_next.wrapping_sub(a.seq) as i16 > 0) {
@@ -316,15 +318,15 @@ impl<G: Game> Client<G> {
         self.scratch.things.clear();
         while r.read_bool() {
             let id = r.read_bits(id_bits(G::MAX_ENTITIES)) as usize;
-            let number = r.read_bits(COUNT_BITS) as u8;
+            let place = Place::read(r);
             let there = r.read_bool();
             if id >= G::MAX_ENTITIES || self.scratch.things.len() == G::MAX_ENTITIES {
                 return Err(DecodeError::Invalid);
             }
             let words = if there {
                 let base = if r.read_bool() {
-                    let n = r.read_bits(COUNT_BITS) as u8;
-                    let held = if fresh { None } else { self.things[id].base(n) };
+                    let slot = r.read_bits(SLOT_BITS) as usize;
+                    let held = if fresh { None } else { self.things[id].base(slot) };
                     *held.ok_or(DecodeError::NoBaseline)?
                 } else {
                     [0; MAX_FIELDS]
@@ -333,7 +335,7 @@ impl<G: Game> Client<G> {
             } else {
                 None
             };
-            self.scratch.things.push((id as u16, number, words));
+            self.scratch.things.push((id as u16, place, words));
         }
         if r.overflowed() { Err(DecodeError::Truncated) } else { Ok(()) }
     }

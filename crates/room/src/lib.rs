@@ -30,6 +30,10 @@ pub struct Stats {
     pub datagrams: u64,
     pub bytes: u64,
     pub records: u64,
+    /// Of those, the ones that went whole: the entity was new to the player, or back in sight,
+    /// or no record they are known to have is still kept to go against (their acks take longer
+    /// than the 64 to 128 records the oldest kept one is behind).
+    pub records_whole: u64,
     /// Events there was no room to keep: for a player with [`OUTBOX`] waiting already (one who
     /// has answered nothing for a long while), past what one step may tell, or while their seat
     /// was kept for them with no line to hear on ([`Room::hold`]). Each is counted for every

@@ -76,6 +76,10 @@ counted! {
         /// Datagrams the room made for its players, and their bytes.
         datagrams_out,
         bytes_out,
+        /// Entities' records in them, and those of them that went whole: new to the player, or
+        /// with no record they are known to have still kept to go against.
+        records_out,
+        records_whole,
         /// Datagrams sent to a line with no room left for them in what waits to go out
         /// ([`DATAGRAM_SEND_BUFFER`](crate::endpoint::DATAGRAM_SEND_BUFFER)): the oldest waiting
         /// was dropped for each. A line slower than the match, for as long as it is.

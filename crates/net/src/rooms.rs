@@ -1048,9 +1048,11 @@ impl<G: Game, L: Line> Drop for Table<G, L> {
 
 /// Adds to the counts outside what a room has counted since it last `told`: each to its own.
 fn tell(now: &Stats, told: &Stats, gauge: &Gauge) {
-    let each: [(u64, Pick); 12] = [
+    let each: [(u64, Pick); 14] = [
         (now.datagrams - told.datagrams, |c| &c.datagrams_out),
         (now.bytes - told.bytes, |c| &c.bytes_out),
+        (now.records - told.records, |c| &c.records_out),
+        (now.records_whole - told.records_whole, |c| &c.records_whole),
         (now.malformed - told.malformed, |c| &c.malformed),
         (now.inputs_late - told.inputs_late, |c| &c.inputs_late),
         (now.inputs_ahead - told.inputs_ahead, |c| &c.inputs_ahead),
@@ -1648,7 +1650,8 @@ mod tests {
         let now = Stats {
             datagrams: 1,
             bytes: 2,
-            records: 0,
+            records: 13,
+            records_whole: 14,
             malformed: 3,
             inputs_late: 4,
             inputs_ahead: 5,
@@ -1681,6 +1684,8 @@ mod tests {
                 ("records_held", 12),
                 ("datagrams_out", 1),
                 ("bytes_out", 2),
+                ("records_out", 13),
+                ("records_whole", 14),
             ];
             assert_eq!(got, want);
         }

@@ -4,10 +4,78 @@
 
 use crate::{BitReader, BitWriter, DecodeError, KIND_BITS, KIND_SNAPSHOT};
 
-/// Records of an entity each side keeps to code changes against.
-pub const KEPT: u32 = 8;
-/// Bits of a record's number (which of an entity's records it is, wrapping).
-pub const COUNT_BITS: u32 = 4;
+/// Records of an entity each side keeps to code changes against: two on each of four levels.
+/// Level 0 has the newest two, level 1 the newest two whose number divides by 4, then by 16, by
+/// 64. So the record an ack confirms is still kept when the ack is late, on a level whose
+/// records come further apart than the ack takes: always, while that is 64 records or fewer (two
+/// seconds of a thing that changes every tick at 30 Hz), some of the time up to 128, and past
+/// that there is nothing to go against and a record goes whole. Eight records whatever the lag.
+pub const KEPT: u32 = 2 * LEVELS;
+pub const LEVELS: u32 = 4;
+/// Bits that say which kept record a change is against: its slot.
+pub const SLOT_BITS: u32 = 3;
+/// The most bits a record's place takes ([`Place::write`]).
+pub const PLACE_BITS: u32 = 4;
+
+/// Where a record is kept, on both sides alike: the highest level its number puts it on, and
+/// which of that level's two slots. (On every level below it has the even slot: its number
+/// divides by 4 there.) It crosses in 2 bits for three records in four.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub level: u32,
+    pub odd: bool,
+}
+
+impl Place {
+    /// Of an entity's record number `n`, counted from 0.
+    pub const fn of(n: u32) -> Self {
+        let by_fours = n.trailing_zeros() / 2;
+        let level = if by_fours < LEVELS - 1 { by_fours } else { LEVELS - 1 };
+        Place { level, odd: (n >> (2 * level)) & 1 == 1 }
+    }
+
+    /// The slots it is kept in, lowest level first: the last is its own.
+    pub fn slots(self) -> impl Iterator<Item = usize> {
+        (0..=self.level).map(move |j| (2 * j + u32::from(j == self.level && self.odd)) as usize)
+    }
+
+    /// The level as that many ones and a zero (none after the last level's), then the slot.
+    pub fn write(self, w: &mut BitWriter<'_>) {
+        for j in 0..LEVELS - 1 {
+            w.write_bool(j < self.level);
+            if j >= self.level {
+                break;
+            }
+        }
+        w.write_bool(self.odd);
+    }
+
+    pub fn read(r: &mut BitReader<'_>) -> Self {
+        let mut level = 0;
+        while level < LEVELS - 1 && r.read_bool() {
+            level += 1;
+        }
+        Place { level, odd: r.read_bool() }
+    }
+}
+
+/// The number of the record in `slot` once `count` records have been sent (`None`: none yet).
+pub const fn kept_number(count: u32, slot: usize) -> Option<u32> {
+    let (level, odd) = (slot as u32 / 2, slot as u32 % 2);
+    if count == 0 {
+        return None;
+    }
+    // The newest whose number divides by this level's step, or the one before it.
+    let newest = (count - 1) >> (2 * level);
+    if newest % 2 == odd {
+        Some(newest << (2 * level))
+    } else if newest > 0 {
+        Some((newest - 1) << (2 * level))
+    } else {
+        None
+    }
+}
+
 /// Ticks of the player's own states kept, and the bits that say which one a change is against.
 pub const ME_KEPT: u32 = 32;
 pub const ME_BACK_BITS: u32 = 5;
@@ -101,5 +169,29 @@ mod tests {
         h.write(&mut BitWriter::new(&mut buf));
         assert_eq!(Header::read(&mut BitReader::new(&buf)), Ok(h));
         assert_eq!((id_bits(2), id_bits(256), id_bits(257)), (1, 8, 9));
+    }
+
+    #[test]
+    fn a_record_is_kept_where_both_sides_look_for_it() {
+        // What each slot holds, by the rule alone: the record last put there.
+        let mut held = [None; KEPT as usize];
+        for n in 0..1_000u32 {
+            for (slot, held) in held.iter().enumerate() {
+                assert_eq!(kept_number(n, slot), *held, "{n} records, slot {slot}");
+            }
+            let place = Place::of(n);
+            let mut buf = [0u8; 4];
+            let mut w = BitWriter::new(&mut buf);
+            place.write(&mut w);
+            assert!(w.bits_written() <= PLACE_BITS as usize);
+            assert_eq!(Place::read(&mut BitReader::new(&buf)), place);
+            place.slots().for_each(|slot| held[slot] = Some(n));
+            // The newest two are always kept, and one as old as each level reaches.
+            assert!(held.contains(&Some(n)) && (n == 0 || held.contains(&Some(n - 1))));
+        }
+        for (level, step) in [(1, 4), (2, 16), (3, 64)] {
+            let oldest = held[2 * level].min(held[2 * level + 1]).unwrap();
+            assert_eq!((oldest % step, (999 - oldest) / step), (0, 1), "level {level}");
+        }
     }
 }
