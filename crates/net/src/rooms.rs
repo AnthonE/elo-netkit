@@ -77,6 +77,11 @@ pub trait Line: Send + 'static {
 
     /// Closes it: the player it was has taken their seat to another.
     fn close(&self) {}
+
+    /// The address at its other end, if it has one: whose share a seat kept for it counts in.
+    fn address(&self) -> Option<IpAddr> {
+        None
+    }
 }
 
 impl Line for Connection {
@@ -98,6 +103,53 @@ impl Line for Connection {
 
     fn close(&self) {
         Connection::close(self, 3u32.into(), b"your seat is on another line now");
+    }
+
+    fn address(&self) -> Option<IpAddr> {
+        Some(self.remote_address().ip())
+    }
+}
+
+/// The seats kept now for players whose lines have gone, by the address each line was at.
+///
+/// A seat in use is charged to its connection, and an address has only so many of those
+/// ([`Limits::per_address`]). A seat that is kept has no connection: uncharged, one address that
+/// joins and cuts its line over and over would leave a kept seat each time and fill the server
+/// with nobody. So an address with as many seats kept as it may have connections is seated
+/// nowhere new until one is taken back or given up. Nobody seated is touched by this, and nobody
+/// taking their own seat back is ever refused by it. (What it bounds: the seats one address has
+/// kept, at that share and whatever it had in use the moment it reached it.)
+#[derive(Default)]
+pub struct KeptFor {
+    by: Mutex<BTreeMap<IpAddr, u32>>,
+    /// Whether this machine's own address is let off, as it is every other share.
+    loopback_excepted: bool,
+}
+
+impl KeptFor {
+    /// Whose share a seat kept for a line at `from` is charged to: nobody's, for one let off.
+    fn whose(&self, from: Option<IpAddr>) -> Option<IpAddr> {
+        let from = from?.to_canonical();
+        (!(from.is_loopback() && self.loopback_excepted)).then(|| whose(from))
+    }
+
+    /// Seats kept now for lines that were at `whose`.
+    fn count(&self, whose: IpAddr) -> u32 {
+        self.by.lock().unwrap_or_else(|e| e.into_inner()).get(&whose).copied().unwrap_or(0)
+    }
+
+    /// One more (`kept`), or one fewer. (Only as a seat is kept and let go: never in a tick
+    /// that does neither.)
+    fn moved(&self, whose: IpAddr, kept: bool) {
+        let mut by = self.by.lock().unwrap_or_else(|e| e.into_inner());
+        if kept {
+            *by.entry(whose).or_insert(0) += 1;
+        } else if let Some(n) = by.get_mut(&whose) {
+            *n -= 1;
+            if *n == 0 {
+                by.remove(&whose);
+            }
+        }
     }
 }
 
@@ -436,6 +488,9 @@ pub enum Full {
     /// Their address has opened its share of rooms for now: it may open one again in this
     /// many seconds.
     Pace(u32),
+    /// Their address has as many seats kept for lines that went as it may have ([`KeptFor`]):
+    /// one is free again within this many seconds.
+    Kept(u32),
     /// The room they asked for is stalled ([`STALLED`]): it answers nobody. Or they asked for
     /// anyone's, the only seats free are in stalled rooms, and no more rooms may be opened.
     Stalled,
@@ -471,6 +526,11 @@ pub struct Rooms<G: Game> {
     share: usize,
     /// Whether this machine's own address is let off that.
     loopback_excepted: bool,
+    /// Seats one address may have kept for lines that went before it is seated nowhere new:
+    /// as many as it may have connections.
+    kept_share: u32,
+    /// The seats kept now, by address: every room adds its own.
+    kept: Arc<KeptFor>,
     bots: bool,
     /// How long a seat is kept for a player whose line has gone ([`Game::HOLD_SECS`], unless
     /// the server was told otherwise).
@@ -505,6 +565,8 @@ impl<G: Game> Rooms<G> {
             // Never more than half of them, however few there are: no one address has them all.
             share: (limits.rooms_per_address as usize).min(most.div_ceil(2)).max(1),
             loopback_excepted: limits.loopback_excepted,
+            kept_share: limits.per_address.max(1),
+            kept: Arc::new(KeptFor { loopback_excepted: limits.loopback_excepted, ..KeptFor::default() }),
             bots,
             hold: Duration::from_secs(u64::from(G::HOLD_SECS)),
             random,
@@ -529,6 +591,9 @@ impl<G: Game> Rooms<G> {
     /// the moment a seat in it is free. Charged, it would turn strangers away from a server with
     /// room: the third to press play behind one school's address, where two groups had each
     /// opened a room of their own.
+    ///
+    /// Where seats are kept for lines that went ([`Game::HOLD_SECS`]), an address with its share
+    /// of seats kept is seated nowhere new until one of them is free ([`KeptFor`]).
     pub fn find(&self, code: &str, from: IpAddr) -> Result<Kept, Full> {
         self.find_at(code, from, Instant::now())
     }
@@ -536,6 +601,13 @@ impl<G: Game> Rooms<G> {
     fn find_at(&self, code: &str, from: IpAddr, now: Instant) -> Result<Kept, Full> {
         let from = from.to_canonical();
         let by = (!code.is_empty() && !(from.is_loopback() && self.loopback_excepted)).then(|| whose(from));
+        if let Some(theirs) = self.kept.whose(Some(from))
+            && self.kept.count(theirs) >= self.kept_share
+        {
+            // (No later than the whole hold: when the oldest of them is given up is the room's
+            // to know, and a page that asks again sooner is told the same.)
+            return Err(Full::Kept((self.hold.as_secs_f64().ceil() as u32).max(1)));
+        }
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         let Open { rooms, openers } = &mut *open;
         rooms.retain(|_, r| !r.gauge.over.load(Ordering::Acquire));
@@ -617,6 +689,7 @@ impl<G: Game> Rooms<G> {
     fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
         let (handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
         let (g, bots, hold, random) = (handle.gauge.clone(), self.bots, self.hold, self.random);
+        let kept = self.kept.clone();
         up(&self.counts.server.rooms_opened);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be, and counted by how it ended: a
@@ -631,7 +704,7 @@ impl<G: Game> Rooms<G> {
                 }
             }
             let _over = Over(g.clone());
-            let table = Table::<G, Connection>::keeping(Room::new(seed, bots), hold, random);
+            let table = Table::<G, Connection>::keeping(Room::new(seed, bots), hold, random).charging(kept);
             g.made();
             run(table, &mail, &g, EMPTY);
         };
@@ -738,6 +811,12 @@ struct Table<G: Game, L: Line> {
     tokens: Vec<Option<Token>>,
     /// Seats kept for players whose lines have gone, and until when.
     kept: Vec<Option<Instant>>,
+    /// Whose share each seat is charged to if it is kept: the address its line was last at.
+    from: Vec<Option<IpAddr>>,
+    /// Whose share each kept seat is charged to now, until it is let go.
+    charged: Vec<Option<IpAddr>>,
+    /// The seats kept, by address, over every room.
+    kept_for: Arc<KeptFor>,
     /// What the room had counted when its counts were last brought up to date outside it.
     told: Stats,
     began: Instant,
@@ -760,8 +839,25 @@ impl<G: Game, L: Line> Table<G, L> {
             random,
             tokens: vec![None; G::SEATS],
             kept: vec![None; G::SEATS],
+            from: vec![None; G::SEATS],
+            charged: vec![None; G::SEATS],
+            kept_for: Arc::default(),
             told: Stats::default(),
             began: Instant::now(),
+        }
+    }
+
+    /// The seats this table keeps are counted in `kept_for`, by address.
+    fn charging(mut self, kept_for: Arc<KeptFor>) -> Self {
+        self.kept_for = kept_for;
+        self
+    }
+
+    /// `seat` is kept no longer (taken back, or given up): nor charged to anyone.
+    fn unkeep(&mut self, seat: usize) {
+        self.kept[seat] = None;
+        if let Some(whose) = self.charged[seat].take() {
+            self.kept_for.moved(whose, false);
         }
     }
 
@@ -782,6 +878,7 @@ impl<G: Game, L: Line> Table<G, L> {
                 Ok(Door::Join { line, answer }) => {
                     let who = self.room.join().map(|seat| {
                         self.sittings[seat] = self.sittings[seat].wrapping_add(1);
+                        self.from[seat] = self.kept_for.whose(line.address());
                         self.lines[seat] = Some(line);
                         // With no token there is no taking a seat back, so none is kept: if the
                         // operating system gives no randomness, a lost line is a leave, as ever.
@@ -836,13 +933,11 @@ impl<G: Game, L: Line> Table<G, L> {
             if !for_good && self.keep(seat, now, gauge) {
                 return;
             }
-            self.free(seat);
-            gauge.add(|c| &c.left, 1);
+            self.free(seat, gauge, |c| &c.left);
         } else if for_good && self.kept[seat].is_some() {
             // Already kept (the room found the line gone before this word of it came), and now
             // known to have been meant: there is nobody to keep it for.
-            self.free(seat);
-            gauge.add(|c| &c.left, 1);
+            self.free(seat, gauge, |c| &c.left);
         }
     }
 
@@ -853,15 +948,26 @@ impl<G: Game, L: Line> Table<G, L> {
             return false;
         }
         self.kept[seat] = Some(now + self.hold);
+        if self.charged[seat].is_none()
+            && let Some(whose) = self.from[seat]
+        {
+            self.charged[seat] = Some(whose);
+            self.kept_for.moved(whose, true);
+        }
         self.room.hold(seat);
         gauge.add(|c| &c.seats_kept, 1);
         true
     }
 
-    /// `seat` is nobody's: its player has left the game, and its token opens nothing.
-    fn free(&mut self, seat: usize) {
+    /// `seat` is nobody's: its player has left the game, and its token opens nothing. Counted
+    /// under `why`, and only once the people in the room are one fewer for whoever reads both:
+    /// nobody sees that a player left and is still counted in.
+    fn free(&mut self, seat: usize, gauge: &Gauge, why: Pick) {
         self.room.leave(seat);
-        (self.lines[seat], self.tokens[seat], self.kept[seat]) = (None, None, None);
+        self.unkeep(seat);
+        (self.lines[seat], self.tokens[seat], self.from[seat]) = (None, None, None);
+        gauge.people.store(self.room.people(), Ordering::Release);
+        gauge.add(why, 1);
     }
 
     /// Whoever shows `seat`'s token takes it to `line`: a new sitting, so nothing of the old
@@ -875,10 +981,13 @@ impl<G: Game, L: Line> Table<G, L> {
             gauge.add(|c| &c.back_refused, 1);
             return None;
         }
+        // (Charged from here to wherever they are now: a player who changed network is at
+        // another address.)
+        self.from[seat] = self.kept_for.whose(line.address());
         if let Some(old) = self.lines[seat].replace(line) {
             old.close();
         }
-        self.kept[seat] = None;
+        self.unkeep(seat);
         self.sittings[seat] = self.sittings[seat].wrapping_add(1);
         gauge.add(|c| &c.seats_taken_back, 1);
         Some((Seating { seat, sitting: self.sittings[seat] }, theirs))
@@ -894,8 +1003,7 @@ impl<G: Game, L: Line> Table<G, L> {
         // be the moment their line went.
         for seat in 0..self.kept.len() {
             if self.kept[seat].is_some_and(|until| at >= until) {
-                self.free(seat);
-                gauge.add(|c| &c.seats_given_up, 1);
+                self.free(seat, gauge, |c| &c.seats_given_up);
             }
         }
         self.room.step();
@@ -918,8 +1026,7 @@ impl<G: Game, L: Line> Table<G, L> {
             if std::mem::take(&mut self.gone[seat]) {
                 self.lines[seat] = None;
                 if !self.keep(seat, at, gauge) {
-                    self.free(seat);
-                    gauge.add(|c| &c.seats_swept, 1);
+                    self.free(seat, gauge, |c| &c.seats_swept);
                 }
             }
         }
@@ -929,6 +1036,13 @@ impl<G: Game, L: Line> Table<G, L> {
         // The room's own counts are brought up to date outside it once a tick, here.
         tell(room.stats(), &self.told, gauge);
         self.told = *room.stats();
+    }
+}
+
+impl<G: Game, L: Line> Drop for Table<G, L> {
+    /// A room that ends (closed, or its game panicked) keeps no seat, and is charged for none.
+    fn drop(&mut self) {
+        (0..self.kept.len()).for_each(|seat| self.unkeep(seat));
     }
 }
 
@@ -1029,6 +1143,14 @@ mod tests {
         says: Arc<Mutex<Sent>>,
         /// Closed by the room: its player is on another.
         closed: Arc<AtomicBool>,
+        /// The address at its other end, if the test gives it one.
+        at: Option<IpAddr>,
+    }
+
+    impl Wire {
+        fn at(at: IpAddr) -> Self {
+            Self { at: Some(at), ..Self::default() }
+        }
     }
 
     impl Line for Wire {
@@ -1044,6 +1166,10 @@ mod tests {
 
         fn close(&self) {
             self.closed.store(true, Ordering::Relaxed);
+        }
+
+        fn address(&self) -> Option<IpAddr> {
+            self.at
         }
     }
 
@@ -1243,6 +1369,101 @@ mod tests {
         desk.room.hear(who, vec![0xFF; 3], Instant::now());
         desk.hear();
         assert_eq!((count(&c.counts.after_leaving), desk.table.room.stats().malformed), (1, 0));
+    }
+
+    /// Whoever reads that a player left, or was swept, or given up on, and then how many are
+    /// in the room, never finds them still counted in: the count of why moves last.
+    #[test]
+    fn a_seat_freed_is_out_of_the_people_counted_by_the_time_its_count_moves() {
+        let mut desk = Desk::keeping(HOLD);
+        let g = desk.room.gauge.clone();
+        let people = || g.people.load(Ordering::Acquire);
+        let (first, second) = (desk.sit(&Wire::default()).unwrap(), desk.sit(&Wire::default()).unwrap());
+        assert_eq!(people(), 2);
+        // As the room's thread does it, part of the way through what is waiting at its door.
+        desk.table.leave(first, true, Instant::now(), &g);
+        assert_eq!((count(&g.counts.left), people()), (1, 1));
+        desk.table.free(second.seat, &g, |c| &c.seats_given_up);
+        assert_eq!((count(&g.counts.seats_given_up), people()), (1, 0));
+    }
+
+    /// A room's desk whose kept seats are charged where `rooms` counts them.
+    fn desk_of(rooms: &Rooms<Toy>) -> Desk {
+        let mut desk = Desk::keeping(rooms.hold);
+        desk.table = Table::keeping(Room::new(7, false), rooms.hold, os).charging(rooms.kept.clone());
+        desk
+    }
+
+    #[test]
+    fn an_address_with_its_share_of_seats_kept_is_seated_nowhere_new_until_one_is_free() {
+        let limits = Limits { loopback_excepted: false, per_address: 2, ..Limits::default() };
+        let mut rooms = Rooms::<Toy>::new(4, false, limits);
+        rooms.hold = HOLD;
+        let mut desk = desk_of(&rooms);
+        let now = Instant::now();
+        let find = |from: u8| rooms.find_at("", ip(from), now).map(|_| ());
+        // One address joins and cuts its line, over and over, a connection at a time: each
+        // leaves a seat kept, with no connection to count it by.
+        let mut theirs = vec![];
+        for k in 0..2 {
+            assert_eq!(find(1), Ok(()), "turned away with {k} seats kept");
+            let line = Wire::at(ip(1));
+            theirs.push(desk.sit(&line).unwrap());
+            line.cut.store(true, Ordering::Relaxed);
+            desk.step_at(1.0 + k as f64);
+        }
+        assert_eq!((desk.people(), rooms.kept.count(ip(1))), (2, 2));
+        // Its share is kept: it is seated nowhere new, and told how long at most.
+        assert_eq!(find(1), Err(Full::Kept(20)));
+        // Nobody else is turned away for it: the server has room, and says so.
+        assert_eq!(find(2), Ok(()));
+        // Nor is anyone of theirs who comes back for a seat: that is what the seats are kept for.
+        let (seat, token) = (theirs[0].seat, desk.tokens[&theirs[0].seat]);
+        let again = Wire::at(ip(1));
+        assert!(desk.back(&again, seat, token).is_some(), "their own seat was refused them");
+        assert_eq!((rooms.kept.count(ip(1)), find(1)), (1, Ok(())));
+        // Their line goes again, from another network this time: the seat is kept there.
+        again.cut.store(true, Ordering::Relaxed);
+        desk.step_at(4.0);
+        assert!(desk.back(&Wire::at(ip(3)), seat, token).is_some());
+        let moved = desk.table.lines[seat].clone().unwrap();
+        moved.cut.store(true, Ordering::Relaxed);
+        desk.step_at(5.0);
+        assert_eq!((rooms.kept.count(ip(1)), rooms.kept.count(ip(3))), (1, 1));
+        // The hold over, the seats are given up and charged to nobody.
+        desk.step_at(6.0 + HOLD.as_secs_f64());
+        assert_eq!((desk.people(), rooms.kept.count(ip(1)), rooms.kept.count(ip(3))), (0, 0, 0));
+        assert!(rooms.kept.by.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_room_that_ends_is_charged_for_no_seat_and_this_machine_for_none_where_it_is_let_off() {
+        let limits = Limits { loopback_excepted: false, per_address: 1, ..Limits::default() };
+        let mut rooms = Rooms::<Toy>::new(4, false, limits);
+        rooms.hold = HOLD;
+        let mut desk = desk_of(&rooms);
+        let line = Wire::at(ip(1));
+        desk.sit(&line).unwrap();
+        line.cut.store(true, Ordering::Relaxed);
+        desk.step_at(1.0);
+        assert_eq!(rooms.find_at("", ip(1), Instant::now()).map(|_| ()), Err(Full::Kept(20)));
+        // The room closes (or its game panics) with the seat still kept.
+        drop(desk);
+        assert_eq!(rooms.find_at("", ip(1), Instant::now()).map(|_| ()), Ok(()));
+
+        // The kit's own default lets this machine off every share, and this one too.
+        let mut rooms = Rooms::<Toy>::new(4, false, Limits { per_address: 1, ..Limits::default() });
+        rooms.hold = HOLD;
+        let mut desk = desk_of(&rooms);
+        let local = IpAddr::from([127, 0, 0, 1]);
+        for k in 0..3 {
+            let line = Wire::at(local);
+            desk.sit(&line).unwrap();
+            line.cut.store(true, Ordering::Relaxed);
+            desk.step_at(1.0 + k as f64);
+        }
+        assert_eq!(desk.people(), 3);
+        assert_eq!(rooms.find_at("", local, Instant::now()).map(|_| ()), Ok(()));
     }
 
     #[test]

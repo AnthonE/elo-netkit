@@ -375,6 +375,12 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
                     &counts.join_address_pace,
                     Refused { why: own_pace(secs).into(), code: "address_rooms", retry: Some(secs) },
                 ),
+                // Seats kept for lines that went from their address, as many as it may have:
+                // one is free within the hold, and that is said.
+                Full::Kept(secs) => (
+                    &counts.join_address_seats,
+                    Refused { why: own_seats(secs).into(), code: "address_seats", retry: Some(secs) },
+                ),
                 // Said at once, as waiting for its answer would say in the end.
                 Full::Stalled if code.is_empty() => {
                     (&counts.join_room_stalled, Refused::new(NONE_ANSWERING, "not_answering").retry(60))
@@ -399,6 +405,14 @@ fn own_pace(secs: u32) -> String {
     format!(
         "too many rooms were opened from your address: join one by its code, play with anyone, or try \
          again in {secs} seconds"
+    )
+}
+
+/// Said to someone new from an address whose lines have gone too often to be seated again yet.
+fn own_seats(secs: u32) -> String {
+    format!(
+        "too many players from your address lost their connection just now, and their seats are being \
+         kept for them: try again in {secs} seconds"
     )
 }
 

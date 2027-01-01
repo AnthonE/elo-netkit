@@ -19,6 +19,9 @@
 //! - **A share of the rooms.** One address has at most [`Limits::rooms_per_address`] rooms open
 //!   that were opened for it by a code (`rooms.rs`). A room for whoever comes is opened only when
 //!   every other is full, so those are bounded by the seats an address's connections can take.
+//! - **A share of the seats kept.** Where a game keeps seats for lines that went, a kept seat has
+//!   no connection to be counted by: an address with [`Limits::per_address`] of them kept is
+//!   seated nowhere new until one is taken back or given up (`rooms.rs`, `KeptFor`).
 //! - **A deadline.** A handshake, QUIC's and WebTransport's, finishes within [`HANDSHAKE`].
 
 use std::collections::HashMap;

@@ -146,6 +146,9 @@ counted! {
         join_address_share,
         /// Joins refused: their address has opened its share of rooms this while.
         join_address_pace,
+        /// Joins refused: their address has as many seats kept for lines that went as it may
+        /// have. (Never someone taking their own seat back.)
+        join_address_seats,
         /// Joins refused at once: the room asked for was stalled, or (asking for anyone's) every
         /// room with a seat was and no more may be opened.
         join_room_stalled,

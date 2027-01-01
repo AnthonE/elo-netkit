@@ -67,6 +67,7 @@ const NOT_SEATED: &[&str] = &[
     "join_server_full",
     "join_address_share",
     "join_address_pace",
+    "join_address_seats",
     "join_room_stalled",
     "join_seat_gone",
     "join_stopping",

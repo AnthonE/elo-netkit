@@ -198,6 +198,56 @@ async fn a_seat_is_taken_back_while_the_server_waits_to_stop_and_its_player_told
     assert!(Bot::<Toy>::join("127.0.0.1", s.udp, s.cert.as_deref(), "").await.is_err());
 }
 
+/// One address that joins and cuts its line over and over, a connection at a time, does not fill
+/// the server with seats kept for nobody: with its share kept it is seated nowhere new until one
+/// is free. And the twin: whoever of theirs comes back for a seat has it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_cannot_fill_the_server_with_kept_seats_and_its_players_still_come_back() {
+    use netkit_net::admit::Limits;
+    const KEPT: Duration = Duration::from_secs(5);
+    // This machine counted as any address, with a share of three.
+    let limits = Limits { loopback_excepted: false, per_address: 3, ..Limits::default() };
+    let config = Config {
+        http: "127.0.0.1:0".parse().unwrap(),
+        udp: 0,
+        bots: false,
+        hold: Some(KEPT),
+        rooms: 2,
+        limits,
+        ..Config::default()
+    };
+    let s = serve::<Toy>(config).await.unwrap();
+    let n = |name: &str| s.counts().get(name).expect(name);
+    let began = Instant::now();
+    let mut gone = vec![];
+    for _ in 0..3 {
+        let player = join(&s, "").await;
+        gone.push((player.room.clone(), player.seat, player.token.clone().unwrap()));
+        player.cut().await;
+    }
+    assert!(until(Duration::from_secs(1), || n("seats_kept") == 3).await);
+    // (An address opens only so many connections in a while: its next is let in after this.)
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    // A fourth: the server has 29 seats free, and this address is not given one of them.
+    let refused = Bot::<Toy>::join("127.0.0.1", s.udp, s.cert.as_deref(), "").await;
+    let why = refused.err().expect("a fourth seat was given to an address with three kept").to_string();
+    assert!(why.contains("their seats are being kept") && why.ends_with("try again in 5 seconds"), "{why}");
+    assert_eq!((n("join_address_seats"), s.players(), n("seated")), (1, 3, 3));
+    // One of theirs comes back for a seat, inside the hold: never refused.
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let (room, seat, token) = &gone[0];
+    let mut again = back(&s, room, *seat, token).await.expect("their own seat was refused them");
+    assert!(began.elapsed() < KEPT, "the test ran late: {:?}", began.elapsed());
+    play(&mut again, 300).await;
+    assert_eq!((again.seat, n("seats_taken_back")), (*seat, 1));
+    // And once the others' holds are over, the address is seated again like any other.
+    assert!(until(KEPT, || n("seats_given_up") == 2).await);
+    tokio::time::sleep(Duration::from_millis(1_800)).await;
+    let mut next = join(&s, "").await;
+    play(&mut next, 200).await;
+    assert_eq!((s.players(), n("join_address_seats")), (2, 1));
+}
+
 /// The twin: keeping seats puts nobody away. A player whose page says nothing for several holds
 /// (a tab in the background) is on their line and in their seat throughout; only a line that
 /// has gone starts a hold.
