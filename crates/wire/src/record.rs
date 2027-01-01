@@ -125,8 +125,8 @@ pub fn read<R: Record>(r: &mut BitReader<'_>, base: &[u32]) -> Result<Words, Dec
 /// ```
 ///
 /// A width that the kind can't cross in does not compile, and the error names the field: a
-/// `range` takes 2 to 32 bits (one bit has no step between its ends) and its ends go up, an
-/// `angle` 1 to 31, `bits` and `int` 1 to 32.
+/// `range` takes 2 to 32 bits (one bit has no step between its ends) and its ends go up and are
+/// both finite, an `angle` 1 to 31, `bits` and `int` 1 to 32.
 ///
 /// ```compile_fail
 /// netkit_wire::record! { struct Bad { x: range(-1.0, 1.0, 1) } }
@@ -136,6 +136,15 @@ pub fn read<R: Record>(r: &mut BitReader<'_>, base: &[u32]) -> Result<Words, Dec
 /// ```
 /// ```compile_fail
 /// netkit_wire::record! { struct Bad { x: range(1.0, 1.0, 8) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(0.0, f32::INFINITY, 32) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(f32::NEG_INFINITY, 0.0, 32) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(0.0, f32::NAN, 32) } }
 /// ```
 /// ```compile_fail
 /// netkit_wire::record! { struct Bad { turn: angle(0) } }
@@ -156,18 +165,50 @@ pub fn read<R: Record>(r: &mut BitReader<'_>, base: &[u32]) -> Result<Words, Dec
 /// netkit_wire::record! { struct Bad { score: int(33) } }
 /// ```
 ///
-/// The narrowest and the widest of each do:
+/// The narrowest and the widest of each do, each of them one of the lines above with only its
+/// numbers changed (so those fail for their numbers, not for how they are written):
 ///
+/// ```
+/// netkit_wire::record! { struct Good { x: range(-1.0, 1.0, 2) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { x: range(-1.0, 1.0, 32) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { x: range(0.0, f32::MAX, 32) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { x: range(f32::MIN, 0.0, 32) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { turn: angle(1) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { turn: angle(31) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { hue: bits(1) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { hue: bits(32) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { score: int(1) } }
+/// ```
+/// ```
+/// netkit_wire::record! { struct Good { score: int(32) } }
+/// ```
 /// ```
 /// netkit_wire::record! {
 ///     struct Ends {
 ///         a: range(-1.0, 1.0, 2), b: range(0.0, 1.0, 32), c: angle(1), d: angle(31),
-///         e: bits(1), f: bits(32), g: int(1), h: int(32),
+///         e: bits(1), f: bits(32), g: int(1), h: int(32), i: range(f32::MIN, f32::MAX, 32),
 ///     }
 /// }
 /// use netkit_wire::Record;
-/// let e = Ends { a: 1.0, b: 1.0, c: 3.0, d: 3.0, e: 1, f: u32::MAX, g: -1, h: i32::MIN }.crossed();
-/// assert_eq!((e.a, e.b, e.e, e.f, e.g, e.h), (1.0, 1.0, 1, u32::MAX, -1, i32::MIN));
+/// let e = Ends { a: 1.0, b: 1.0, c: 3.0, d: 3.0, e: 1, f: u32::MAX, g: -1, h: i32::MIN, i: f32::MAX };
+/// let e = e.crossed();
+/// assert_eq!((e.a, e.b, e.e, e.f, e.g, e.h, e.i), (1.0, 1.0, 1, u32::MAX, -1, i32::MIN, f32::MAX));
 /// assert!(e.c.is_finite() && (e.d - 3.0).abs() < 1e-6);
 /// ```
 #[macro_export]
@@ -261,6 +302,17 @@ macro_rules! __field {
                 ".",
                 stringify!($f),
                 "`: a range goes from its low end up to its high"
+            )
+        );
+        assert!(
+            $crate::record::finite($lo) && $crate::record::finite($hi),
+            concat!(
+                "`",
+                stringify!($r),
+                ".",
+                stringify!($f),
+                "`: a range's ends are numbers, not infinity: between those it decodes to \
+                 infinity or not-a-number"
             )
         );
     };
@@ -403,6 +455,12 @@ pub const fn within(bits: u32, least: u32, most: u32) -> bool {
     least <= bits && bits <= most
 }
 
+/// Whether a range's end is a number it can stop at.
+#[doc(hidden)]
+pub const fn finite(end: f32) -> bool {
+    f32::NEG_INFINITY < end && end < f32::INFINITY
+}
+
 /// The first of `said` that says something.
 #[doc(hidden)]
 pub const fn first(said: &[Option<&'static str>]) -> Option<&'static str> {
@@ -492,8 +550,11 @@ mod tests {
     #[test]
     fn every_legal_width_keeps_its_ends_whatever_bits_arrive() {
         crate::record! { struct Wide { a: range(-3.0, 9.0, 32), b: angle(31), c: int(32), d: bits(32) } }
+        crate::record! { struct Far { a: range(f32::MIN, f32::MAX, 32), b: range(f32::MIN, f32::MAX, 2) } }
         crate::record! { struct Thin { a: range(-3.0, 9.0, 2), b: angle(1), c: int(1), d: bits(1) } }
         for w in [0, 1, 2, 3, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+            let far = Far::from_words(&[w, w & 3]);
+            assert!(far.a.is_finite() && far.b.is_finite(), "{w:#x}: {far:?}");
             // (As they come off the wire: no more bits than the field has.)
             let wide = Wide::from_words(&[w, w >> 1, w, w]);
             let thin = Thin::from_words(&[w & 3, w & 1, w & 1, w & 1]);
@@ -504,6 +565,12 @@ mod tests {
             assert_eq!((wide.c, wide.d), (w as i32, w));
             assert_eq!((thin.c, thin.d), (-((w & 1) as i32), w & 1));
         }
+    }
+
+    #[test]
+    fn a_ranges_end_is_finite() {
+        assert!(finite(f32::MIN) && finite(f32::MAX) && finite(0.0) && finite(-0.0));
+        assert!(!finite(f32::INFINITY) && !finite(f32::NEG_INFINITY) && !finite(f32::NAN));
     }
 
     #[test]
