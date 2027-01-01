@@ -567,3 +567,24 @@ fn a_slow_page_draws_everyone_else_no_later_for_its_pace() {
     );
     assert!(behind <= 400.0 && short == 0, "{behind} ms, {short} of {frames} frames");
 }
+
+/// A way down that grew a second longer at once and stays so for fifteen: no wait of the room's
+/// making, but nothing the room hears tells it from one, so the player is behind. Each tick they
+/// are stood in for is sent all the same while their page aims again, for two seconds; after
+/// that they are sent one tick in four like anyone behind. What that costs them is held here:
+/// 160 ticks stood in for where sent every tick it was 138, and put right by 1.13 at once where
+/// it was 0.41 (four ticks' walk told together); at 60 ticks a second 242 for 240, and 0.57 for
+/// 0.14. Nothing of theirs stands still for it, and the lead goes no further.
+#[test]
+fn a_way_down_a_second_longer_for_a_long_while_costs_a_player_little_for_being_sent_less() {
+    let f = felt::<30>(20.0, |rig, me, t| {
+        rig.pages[me].down.shape = Shape::clean(if (1.0..16.0).contains(&t) { 1000.0 } else { 20.0 });
+    });
+    println!("the way down a second long for fifteen: {f:?}");
+    assert!(f.stood <= 160 && f.still <= 3 && f.corrected <= 1.2 && f.lead <= 22.5, "{f:?}");
+    let f = felt::<60>(80.0, |rig, me, t| {
+        rig.pages[me].down.shape = Shape::clean(if (1.0..16.0).contains(&t) { 1000.0 } else { 80.0 });
+    });
+    println!("80 ms, the same at 60 ticks a second: {f:?}");
+    assert!(f.stood <= 242 && f.still <= 15 && f.corrected <= 0.6 && f.lead <= 45.0, "{f:?}");
+}

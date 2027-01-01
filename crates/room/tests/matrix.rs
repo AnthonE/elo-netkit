@@ -540,6 +540,9 @@ impl Measured {
         // Nobody is removed, refused or kept from anything for their line or their page.
         assert!(self.seated, "{n}: still seated");
         assert_eq!(self.unheard + self.missed, 0, "{n}: every event heard");
+        // Nor sent a tick less: a line that is far, fades or goes for a while, and a page that
+        // stops, are not a line with more on it than it carries.
+        assert_eq!(self.stats.ticks_held, 0, "{n}: sent every tick");
         let (down, up) = (self.down * 30.0 / self.hz, self.up * 30.0 / self.hz);
         assert!(down < 1_300.0 && up < 600.0 && self.biggest < 200, "{n}: {down} B/s down at 30 a second");
         assert_eq!(at(&self.corrections, right), 0.0, "{n}: {right} of snapshots change nothing");

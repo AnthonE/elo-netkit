@@ -13,6 +13,13 @@
 //! tick: on a quiet line a lost or overtaken datagram costs an event a tick, not a round trip.
 //! When more wait than there is room to keep, the ones that don't fit are counted, and the count
 //! is sent in their place: a player is told what they missed, never cut.
+//!
+//! A line that carries less than it is sent keeps the rest waiting somewhere along it, and the
+//! player sees the match as late as that wait is long. Only the acks show it: each confirms a
+//! datagram sent longer ago than the line's own round trip. Such a player is
+//! [`behind`](Replica::behind), and the room sends them fewer ticks until the wait has gone.
+//! (No rate is worked out and nothing is paced: a line's bytes a second are not the room's to
+//! guess.)
 
 use netkit_sim::wire::snapshot::{
     EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, MAX_EVENTS, ME_BACK_BITS,
@@ -38,6 +45,11 @@ pub const OUTBOX: usize = EVENT_WINDOW;
 pub const GAP_ROOM: usize = 64;
 /// Events the game may tell again after a gap ([`Game::retell`]): all that fit with the word of it.
 pub const RETOLD: usize = OUTBOX - 1;
+/// A player is behind when a datagram is confirmed this much later (µs) than the quickest on
+/// their line was: more than a line's own unevenness, and over its own round trip, so a far
+/// line is no more behind than a near one. No longer when one is confirmed within half of it.
+const BEHIND_US: u64 = 500_000;
+const CAUGHT_UP_US: u64 = BEHIND_US / 2;
 
 #[derive(Clone, Copy, Default)]
 struct Sent {
@@ -50,6 +62,8 @@ struct Sent {
     again: (u16, u16),
     /// The tick of the player's own state it carried (0: none).
     me: u32,
+    /// When it was sent (µs).
+    at: u64,
 }
 
 /// What is sent about one entity, all but its words.
@@ -115,6 +129,12 @@ pub struct Replica<G: Game> {
     held: Vec<u64>,
     /// One past the newest datagram confirmed.
     acked: u32,
+    /// The least time from a datagram's sending to word that it arrived (µs): the line's round
+    /// trip, with nothing waiting on it.
+    trip: u64,
+    /// The last confirmed took that much longer than it; and the player is behind.
+    late: bool,
+    behind: bool,
 
     told: Vec<Told>,
     /// The entities the page has, or is being told it no longer has: a bit each. Every other
@@ -155,6 +175,9 @@ impl<G: Game> Replica<G> {
             sent: [Sent::default(); SENT],
             held: vec![0; SENT * Self::HELD],
             acked: 0,
+            trip: u64::MAX,
+            late: false,
+            behind: false,
             told: vec![Told::default(); G::MAX_ENTITIES],
             open: vec![0; Self::HELD],
             ring: vec![0; G::MAX_ENTITIES * KEPT as usize * Self::LEN],
@@ -175,6 +198,7 @@ impl<G: Game> Replica<G> {
     pub fn reset(&mut self) {
         self.stream = ack::next_stream(self.stream);
         (self.seq, self.acked, self.me_base) = (0, 0, 0);
+        (self.trip, self.late, self.behind) = (u64::MAX, false, false);
         self.sent.fill(Sent::default());
         self.told.fill(Told::default());
         self.open.fill(0);
@@ -280,14 +304,37 @@ impl<G: Game> Replica<G> {
         }
     }
 
-    /// What the player says they have.
-    pub fn on_ack(&mut self, (stream, seq, bits): (u8, u16, u32)) {
+    /// Whether more waits on this player's line than it has carried: what they were sent is
+    /// confirmed later than the line alone would make it. Only an ack says so, and only the
+    /// next unsays it: a line or a page that says nothing for a while (a tunnel, a fade, a tab
+    /// the browser froze) is not behind for that, since silence is no queue, and is sent all
+    /// it was. (A way down that grew half a second longer at once reads the same as a queue
+    /// from here, and is sent less while it is so.)
+    pub fn behind(&self) -> bool {
+        self.behind
+    }
+
+    /// What the player says they have, heard at `now_us`.
+    pub fn on_ack(&mut self, (stream, seq, bits): (u8, u16, u32), now_us: u64) {
         if stream != self.stream || self.seq == 0 {
             return;
         }
         let newest = ack::expand(seq, self.seq - 1);
         if newest >= self.seq || newest < self.acked {
             return;
+        }
+        // The newest they have, confirmed for the first time: how long that took, against the
+        // quickest it has been. (A page acks at its next frame, and the room hears at its next
+        // tick: both are in the quickest too.)
+        let sent = self.sent[newest as usize % SENT];
+        if sent.waiting && sent.seq == newest {
+            let took = now_us.saturating_sub(sent.at);
+            self.trip = self.trip.min(took);
+            // One so late may be the word of an old one, said into a gap on the way up and
+            // again after it: two running is a wait.
+            let over = took - self.trip;
+            self.behind = if self.behind { over > CAUGHT_UP_US } else { over > BEHIND_US && self.late };
+            self.late = over > BEHIND_US;
         }
         for back in (0..=32).rev() {
             if (back == 0 || bits & (1 << (back - 1)) != 0)
@@ -397,10 +444,11 @@ impl<G: Game> Replica<G> {
         (t.there & (1 << slot) != 0).then_some(slot)
     }
 
-    /// This tick's datagrams, each handed to `emit`.
+    /// This tick's datagrams, each handed to `emit`, at `now_us`.
     pub fn send(
         &mut self,
         mut head: Header,
+        now_us: u64,
         me: &G::Me,
         slate: &Slate,
         stats: &mut Stats,
@@ -460,7 +508,7 @@ impl<G: Game> Replica<G> {
             debug_assert!(!w.overflowed());
             let n = w.bytes_written();
             let me = if part == 0 { now } else { 0 };
-            self.sent[k] = Sent { seq: self.seq, waiting: true, events, again, me };
+            self.sent[k] = Sent { seq: self.seq, waiting: true, events, again, me, at: now_us };
             self.seq += 1;
             stats.datagrams += 1;
             stats.bytes += n as u64;

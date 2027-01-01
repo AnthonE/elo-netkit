@@ -180,6 +180,12 @@ impl<G: Game> Inputs<G> {
         self.held.iter().filter(|(at, _)| *at > t).count() as u8
     }
 
+    /// How many ticks in a row, up to the last stepped, the player's input did not come in
+    /// time for.
+    pub fn stood_in(&self) -> u32 {
+        self.missed_run
+    }
+
     /// Of the last 30 ticks, how many had no input in time.
     pub fn missed(&self) -> u8 {
         (self.missed & ((1 << 30) - 1)).count_ones() as u8

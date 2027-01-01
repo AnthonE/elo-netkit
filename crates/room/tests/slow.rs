@@ -1,11 +1,20 @@
 //! A line that carries less than the room sends it. What is over waits somewhere along the line,
-//! and the player sees the match as late as the wait is long: seconds. Printed: how old what the
-//! player has is, on lines slower than the room.
+//! and the player sees the match as late as the wait is long: seconds. The room hears of the wait
+//! in its acks and sends that player one tick in four while it lasts, so they see the match a
+//! moment ago. Printed: how old what the player has is, on lines slower than the room; and the
+//! twins, held to it: a far line, an uneven one and a slow page are sent every tick as ever, a
+//! line slow for a while is sent all of it again once it is not, and nobody else in the room is
+//! sent a byte less.
 
 mod rig;
 
+use std::time::Instant;
+
 use netkit_room::Room;
 use netkit_sim::math::{cos, sin};
+use netkit_sim::wire::BitReader;
+use netkit_sim::wire::input::InputPacket;
+use netkit_sim::wire::snapshot::Header;
 use netkit_sim::{Events, Game, View, record};
 use rig::{Did, Link, Rig, Shape};
 
@@ -112,31 +121,33 @@ fn kbps(l: &Link, secs: f64) -> f64 {
 
 /// A minute watching `N` things down a line of `shape` whose way down carries `kbps`, after
 /// five seconds of it: what the page had, what it was sent (kb/s), what the line dropped, and the
-/// ticks the room stood in for.
-fn slow<const N: usize>(shape: Shape, rate: f64) -> (Had, f64, u64, usize) {
+/// ticks the room held back and stood in for.
+fn slow<const N: usize>(shape: Shape, rate: f64) -> (Had, f64, u64, u64, usize) {
     let mut rig = Rig::new(Room::<Herd<N>>::new(3, false), 4);
     let p = rig.join(shape);
     rig.pages[p].down.slow(rate * 125.0, BUFFER);
     play(&mut rig, 5.0);
     let had = play(&mut rig, 60.0).remove(p);
-    let page = &rig.pages[p];
-    (had, kbps(&page.down, rig.now), page.down.full, page.stood_in())
+    let (page, s) = (&rig.pages[p], rig.room.stats());
+    (had, kbps(&page.down, rig.now), page.down.full, s.ticks_held, page.stood_in())
 }
 
-/// The room sends every seat every tick, whatever its line carries: what is over fills the line,
-/// the player sees the match as late as a full line is long, and most of their ticks are stood in
-/// for, the page's aim dragged about by what it reads late.
-#[ignore = "a player on a line slower than the room sees the match 2.6 to 24 s late"]
+/// Sent every tick as every seat was, what the player had was this old half the time (ms), in
+/// the rows' order: 12,800, 12,067, 17,083 and 24,067 with 20 things, 2,583 and 5,133 with 160;
+/// the line was full and dropped 814, 723, 1,127, 1,355, 1,033 and 1,876 datagrams in the minute;
+/// and 1,846 of the 1,950 ticks at 40 kb/s were stood in for, the page's aim dragged about by
+/// what it read late. A line that carries a third of what it is sent is helped less than one that
+/// carries three quarters: one tick in four is then most of what it carries.
 #[test]
 fn a_player_on_a_line_slower_than_the_room_sees_the_match_nearly_as_it_is() {
     println!(
         "a minute on a line slower than the room, 64 KB waiting at most: how old what the player has is"
     );
     println!(
-        "things  line              kb/s | sent kb/s dropped | stood in | age, ms: half   95%   most | beats: half  most"
+        "things  line              kb/s | sent kb/s dropped | ticks held stood in | age, ms: half   95%   most | beats: half  most"
     );
     const UNEVEN: Shape = Shape::lossy(60.0, 25.0, 0.03);
-    type Play = fn(Shape, f64) -> (Had, f64, u64, usize);
+    type Play = fn(Shape, f64) -> (Had, f64, u64, u64, usize);
     // (The last two: how old half the time at most, and how many dropped.)
     for (n, line, shape, rate, play, half, drops) in [
         (20, "60 ms", NEAR, f64::INFINITY, slow::<20> as Play, 50.0, 0),
@@ -148,9 +159,9 @@ fn a_player_on_a_line_slower_than_the_room_sees_the_match_nearly_as_it_is() {
         (160, "60 ms", NEAR, 200.0, slow::<160>, 700.0, 0),
         (160, "60 ms", NEAR, 100.0, slow::<160>, 3_500.0, 100),
     ] {
-        let (had, sent, dropped, stood) = play(shape, rate);
+        let (had, sent, dropped, held, stood) = play(shape, rate);
         println!(
-            "{n:6}  {line:<18}{rate:4.0} | {sent:9.0} {dropped:7} | {stood:8} | {:13.0} {:5.0} {:6.0} | {:11.0} {:5.0}",
+            "{n:6}  {line:<18}{rate:4.0} | {sent:9.0} {dropped:7} | {held:10} {stood:8} | {:13.0} {:5.0} {:6.0} | {:11.0} {:5.0}",
             had.age(0.5),
             had.age(0.95),
             had.age(1.0),
@@ -160,8 +171,132 @@ fn a_player_on_a_line_slower_than_the_room_sees_the_match_nearly_as_it_is() {
         let row = format!("{n} things at {rate} kb/s");
         assert!(had.age(0.5) <= half, "{row}: {} ms old half the time", had.age(0.5));
         assert!(dropped <= drops, "{row}: {dropped} dropped");
+        // The twin: a line that carries it all is sent every tick.
+        assert_eq!(held == 0, rate.is_infinite(), "{row}: {held} ticks held");
         // Late or not, every beat told was heard, in order (`play`), up to what is on its way.
         let due = ((65.0 - had.age(1.0) / 1000.0 - 0.5) * 30.0) as u32 / BEAT;
         assert!(had.beat >= due, "{row}: {} beats heard of {due}", had.beat);
+    }
+}
+
+/// Far is not slow: a line's own round trip is not a wait, however long it is and however uneven,
+/// and neither is a page that reads what it was sent only now and then. (With the half second
+/// counted from nothing and not from the line's own quickest, each of the lines past half a second
+/// here was sent one tick in four for good: 1,327 of 1,800 ticks held on the first.)
+#[test]
+fn a_far_line_an_uneven_one_and_a_slow_page_are_sent_every_tick() {
+    println!("line, page: ticks held of 1,800, and how old what the player has is (ms) half the time");
+    const FADES: Shape = Shape { fade: 0.003, fade_ms: 400.0, ..Shape::lossy(150.0, 10.0, 0.01) };
+    const ROUGH: Shape =
+        Shape { shuffle: 0.05, shuffle_ms: 200.0, twice: 0.02, ..Shape::lossy(250.0, 100.0, 0.05) };
+    for (name, shape, fps) in [
+        ("500 ms there and back", Shape::clean(250.0), 60.0),
+        ("a second there and back", Shape::clean(500.0), 60.0),
+        ("two seconds there and back", Shape::clean(1_000.0), 60.0),
+        ("300 ms, fades of 400 ms", FADES, 60.0),
+        ("500 ms, ±100, a twentieth 200 ms late", ROUGH, 60.0),
+        ("500 ms, a page of 4 frames a second", Shape::clean(250.0), 4.0),
+        ("60 ms, a page of 1 frame a second", NEAR, 1.0),
+    ] {
+        let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+        let p = rig.join(shape);
+        (rig.pages[p].every, rig.pages[p].stamp_read) = (1.0 / fps, fps < 60.0);
+        let had = play(&mut rig, 60.0).remove(p);
+        let held = rig.room.stats().ticks_held;
+        println!("{name:<40} {held:4} {:6.0}", had.age(0.5));
+        assert_eq!(held, 0, "{name}");
+    }
+}
+
+/// A line slow for a while is sent less for that while and no longer: once it carries everything
+/// again the player has the match as new as before within a second or so, and is sent every tick.
+#[test]
+fn a_line_slow_for_a_while_is_sent_every_tick_again_soon_after() {
+    let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+    let p = rig.join(NEAR);
+    let rest = play(&mut rig, 10.0).remove(p);
+    rig.pages[p].down.slow(5_000.0, BUFFER);
+    let slow = play(&mut rig, 20.0).remove(p);
+    let held = rig.room.stats().ticks_held;
+    // (Quick again, and what waited goes first.)
+    rig.pages[p].down.slow(1e7, BUFFER);
+    let (cleared, sent) = (rig.now, rig.pages[p].down.offered);
+    let after = play(&mut rig, 10.0).remove(p);
+    let fresh = rest.age(1.0) + 1.0;
+    let back = after.age.iter().rev().find(|a| a.1 > fresh).map_or(0.0, |a| a.0 - cleared);
+    let (held_after, sent) = (rig.room.stats().ticks_held - held, rig.pages[p].down.offered - sent);
+    println!(
+        "40 kb/s for 20 s of 40: what the player had was {:.0} ms old at most before, {:.0} half the time \
+         while ({held} ticks held), and as new as before {back:.2} s after, {held_after} ticks held on the way; \
+         {sent} datagrams in the 10 s after",
+        rest.age(1.0),
+        slow.age(0.5),
+    );
+    assert!(held > 100 && slow.age(0.5) < 700.0);
+    assert!(back < 1.0, "as new as before only {back} s after the line cleared");
+    assert!(held_after <= 30 && sent >= 300 - 30, "{held_after} ticks held after, {sent} datagrams");
+}
+
+/// The twin: whoever shares a room with a player on a slow line is sent what they would be sent
+/// without them, to the byte, and has it as soon.
+#[test]
+fn one_slow_line_in_a_room_is_nobody_elses() {
+    let with = |rate: f64| {
+        let mut rig = Rig::new(Room::<Herd<20>>::new(3, false), 4);
+        let (slow, other) = (rig.join(NEAR), rig.join(NEAR));
+        rig.pages[slow].down.slow(rate, BUFFER);
+        let had = play(&mut rig, 30.0).remove(other);
+        let (p, held) = (&rig.pages[other], rig.room.stats().ticks_held);
+        (p.down.offered, p.down.bytes, p.stood_in(), had.age(0.5), had.age(1.0), had.beat, held)
+    };
+    let (beside, alone) = (with(5_000.0), with(0.0));
+    println!("beside a player at 40 kb/s: {beside:?}\nbeside one on a good line: {alone:?}");
+    assert!(beside.6 > 100 && alone.6 == 0, "the slow one was held, and only they");
+    assert!(beside.0 >= 900, "a datagram every tick");
+    assert_eq!(
+        (beside.0, beside.1, beside.2, beside.3, beside.4, beside.5),
+        (alone.0, alone.1, alone.2, alone.3, alone.4, alone.5)
+    );
+}
+
+/// What the room spends on a seat in a tick it sends and in one it holds back, for a player who
+/// sees 20 things and one who sees 160: the least of a few runs of the middle tick of each kind
+/// (ns). A tick held back is neither looked at for the player nor written.
+#[test]
+fn a_tick_held_back_costs_the_room_next_to_nothing() {
+    fn cost<const N: usize>() -> (f64, f64) {
+        let mut best = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..9 {
+            let mut room = Room::<Herd<N>>::new(1, false);
+            let seat = room.join().unwrap();
+            let (mut ack, mut sent, mut held) = ((0u8, 0u16, 0u32), vec![], vec![]);
+            for t in 1..=1_200u32 {
+                // Every input in time, every datagram confirmed: at once for the first hundred
+                // ticks, and from then on a second after it was sent.
+                let now = u64::from(t) * 33_333;
+                let p = InputPacket::<(), ()> { ack, tick: t, n_inputs: 1, ..Default::default() };
+                let mut buf = [0; 64];
+                let n = p.encode(&mut buf).unwrap();
+                room.receive(seat, &buf[..n], now + if t > 100 { 1_000_000 } else { 0 }).unwrap();
+                room.step();
+                let (from, mut went) = (Instant::now(), false);
+                room.send(now, &mut |_, b| {
+                    let h = Header::read(&mut BitReader::new(b)).unwrap();
+                    (ack, went) = ((h.stream, h.seq, u32::MAX), true);
+                });
+                let took = from.elapsed().as_secs_f64() * 1e9;
+                if t > 200 {
+                    if went { &mut sent } else { &mut held }.push(took);
+                }
+            }
+            assert!(sent.len() == 250 && held.len() == 750 && room.stats().ticks_held >= 800);
+            best = (best.0.min(at(sent, 0.5)), best.1.min(at(held, 0.5)));
+        }
+        best
+    }
+    println!("things: a tick sent, a tick held back (ns a seat)");
+    for (n, (sent, held)) in [(20, cost::<20>()), (160, cost::<160>())] {
+        println!("{n:6}: {sent:8.0} {held:6.0}");
+        assert!(held * 10.0 < sent, "{n} things: {held} ns held, {sent} sent");
     }
 }

@@ -23,6 +23,12 @@ use netkit_sim::{Events, Game, Hasher, Record, Slate, View, Who, shape};
 
 /// Events one step may have.
 const EVENTS_A_STEP: usize = 1024;
+/// A seat that is behind ([`Replica::behind`]) is sent one tick in this many: for most lines
+/// less than they carry, so what waits on them goes, and enough for the acks to say when it has.
+const HELD_EVERY: u32 = 4;
+/// How long a page may take to aim its inputs again after its line changed under it (s): every
+/// tick of a run of stand-ins no longer than this is sent, behind or not.
+const AIMS: u32 = 2;
 
 /// What a room has sent and taken, all told.
 #[derive(Clone, Copy, Debug, Default)]
@@ -70,6 +76,11 @@ pub struct Stats {
     /// Entities with something new to say that had no room in their tick's datagrams, counted
     /// once for every tick they waited ([`View::put_first`] says which go first).
     pub records_held: u64,
+    /// Ticks a player was sent nothing of because their line already held more than it had
+    /// carried ([`Replica::behind`]): they are sent one tick in four until it has, and see the
+    /// match a moment ago where they would see it seconds ago. Nothing is lost by it (events
+    /// wait for the tick that is sent), and it is the line's doing and no fault of theirs.
+    pub ticks_held: u64,
 }
 
 struct Seat<G: Game> {
@@ -307,7 +318,7 @@ impl<G: Game> Room<G> {
             return Ok(());
         }
         let p = InputPacket::<G::Input, G::Act>::decode(bytes).inspect_err(|_| self.stats.malformed += 1)?;
-        s.replica.on_ack(p.ack);
+        s.replica.on_ack(p.ack, now_us);
         let took = s.inputs.take(&p, now_us, self.tick + 1);
         self.stats.inputs_late += u64::from(took.late);
         self.stats.inputs_ahead += u64::from(took.ahead);
@@ -397,6 +408,20 @@ impl<G: Game> Room<G> {
             if s.who != Some(Who::Person) || s.away {
                 continue;
             }
+            // More waits on their line than it has carried: three ticks in four are not added
+            // to it, and cost no view and no datagram (each seat's fourth is its own). What
+            // happened meanwhile goes with the next that is sent. All but a tick their input
+            // was stood in for, which is sent whatever the line: it puts them right, and tells
+            // their page how much earlier to send. A page that has not found that in two
+            // seconds is not finding it by being told, and one with nobody at it never will.
+            let run = s.inputs.stood_in();
+            if s.replica.behind()
+                && (run == 0 || run > AIMS * G::TICK_HZ)
+                && !(self.tick + k as u32).is_multiple_of(HELD_EVERY)
+            {
+                self.stats.ticks_held += 1;
+                continue;
+            }
             self.game.view(k, &mut View::new(&mut self.slate));
             // With no packet of theirs to time by yet, the hold says so: as long as can be said.
             let (time_echo, held_us) =
@@ -410,7 +435,7 @@ impl<G: Game> Room<G> {
                 hold_ms: (held_us / 1_000).min(1_023) as u16,
                 ..Header::default()
             };
-            s.replica.send(head, &self.game.me(k), &self.slate, &mut self.stats, &mut |b| emit(k, b));
+            s.replica.send(head, now_us, &self.game.me(k), &self.slate, &mut self.stats, &mut |b| emit(k, b));
         }
     }
 
