@@ -34,12 +34,12 @@ const CONFIRM: f64 = 1.0;
 /// Lead given back a second for each tick to spare, and the most, as a share of real time.
 const SHED: f64 = 0.6;
 const SHED_MOST: f64 = 0.1;
-/// The server's newest packet was older than this when it answered (s): the player's input was
-/// not late, it was not coming, and more lead would not have had it there.
-const FRESH: f64 = 0.25;
 /// The most the lead is over the way up (s, and ticks: the server keeps 62 ahead).
 const LEAD_MOST: f64 = 0.5;
 const LEAD_MOST_TICKS: f64 = 48.0;
+/// The server's newest packet was older than this when it answered (s): the player's input was
+/// not late, it was not coming, and the most lead there is would not have had it there.
+const FRESH: f64 = LEAD_MOST;
 
 /// The most time between two snapshots that counts as time passed (s): longer is a gap, and says
 /// no more than this much.

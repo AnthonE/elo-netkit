@@ -239,3 +239,80 @@ fn a_page_that_is_always_slow_is_given_the_lead_its_pace_needs() {
         assert!(f64::from(lead) > 1.5 + 2.0 + 30.0 / fps - 1.5, "{fps} frames a second: a lead of {lead}");
     }
 }
+
+/// Ticks stood in for a page at 60 frames a second over `ms` each way, in the first ten seconds
+/// and the twenty after of thirty in which `fault` is done every `every` ticks; and the most
+/// lead it had over the way up (s). The mean of eight seeds.
+fn recurring(ms: f32, every: u32, fault: impl Fn(&mut Rig<Toy>, usize)) -> (f64, f64, f64) {
+    let (mut first, mut rest, mut most) = (0.0, 0.0, 0.0f64);
+    for seed in 1..=8 {
+        let mut rig = Rig::new(Room::<Toy>::new(7, true), seed);
+        let me = rig.join(Shape::clean(ms));
+        rig.pages[me].shift(seed as f64 * 0.0037 % 0.016);
+        rig.held = Box::new(|seat, newest| wander(newest, seat));
+        rig.ticks(300);
+        let mut stood = [rig.pages[me].stood_in(); 3];
+        for k in 0..900 {
+            if k % every == 0 {
+                fault(&mut rig, me);
+            }
+            rig.tick();
+            stood[1 + usize::from(k >= 300)] = rig.pages[me].stood_in();
+            let h = rig.pages[me].client.health();
+            most = most.max(f64::from(h.lead) / 30.0 - f64::from(h.rtt_ms) / 2000.0);
+        }
+        first += (stood[1] - stood[0]) as f64 / 8.0;
+        rest += (stood[2] - stood[1]) as f64 / 8.0;
+    }
+    (first, rest, most)
+}
+
+/// A way up that holds everything for a third of a second or a little more, again and again, is
+/// one a lead covers: the most there is, is half a second over the way up. So what the server
+/// says it was short of then is weighed, and fewer ticks are stood in for than when it was let
+/// go as input that was not coming. (Then, 63 ticks of 900 for 0.3 s every two seconds and 108
+/// for 0.4 s; 45 and 65 before the lead was steered by time at all, which these are held to.)
+#[test]
+fn a_way_up_that_stalls_within_what_a_lead_covers_is_covered() {
+    for (secs, at_most) in [(0.3, 45.0), (0.4, 65.0)] {
+        let (first, rest, most) = recurring(40.0, 60, |rig, me| {
+            let now = rig.now;
+            rig.pages[me].up.stall(now, secs);
+        });
+        println!(
+            "the way up stalls {secs} s every 2 s: {:.1} ticks of 900 stood in for, a lead of {most:.2} s over the way up at most",
+            first + rest
+        );
+        assert!(first + rest <= at_most, "{secs} s: {} ticks stood in for", first + rest);
+        assert!(most <= 0.5 + 0.02, "{secs} s: a lead of {most} s");
+    }
+}
+
+/// The twin: a way up that holds everything for longer than any lead is has the lead no higher
+/// for it than the most there is, and back where it rested within seconds of the last.
+#[test]
+fn a_way_up_that_stalls_for_longer_than_a_lead_is_raises_it_no_further_than_the_most() {
+    for secs in [1.0, 2.0] {
+        let mut rig = Rig::new(Room::<Toy>::new(7, true), 1);
+        let me = rig.join(Shape::clean(40.0));
+        rig.held = Box::new(|seat, newest| wander(newest, seat));
+        rig.ticks(300);
+        let (rested, went) = (rig.pages[me].client.health().lead, rig.now);
+        rig.pages[me].up.stall(went, secs);
+        let (mut most, mut back) = (rested, 0.0);
+        while rig.now < went + secs + 10.0 {
+            rig.tick();
+            let lead = rig.pages[me].client.health().lead;
+            most = most.max(lead);
+            if lead > rested + 2.0 {
+                back = rig.now - went - secs;
+            }
+        }
+        println!(
+            "the way up stalled {secs} s: the lead went from {rested:.1} to {most:.1} ticks, and was back {back:.1} s after"
+        );
+        assert!(most <= 1.2 + 15.0 + 0.1, "{secs} s: a lead of {most} ticks");
+        assert!(back <= 3.5, "{secs} s: the lead took {back} s to come back");
+        assert_eq!(rig.room.who(rig.pages[me].seat), Some(Who::Person));
+    }
+}
