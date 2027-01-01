@@ -88,6 +88,8 @@ pub struct Link {
     pub bytes: u64,
     /// The biggest datagram given.
     pub biggest: usize,
+    /// Every byte given, in order, as one number (FNV-1a, each datagram after its length).
+    pub said: u64,
 }
 
 impl Link {
@@ -107,6 +109,7 @@ impl Link {
             lost: 0,
             bytes: 0,
             biggest: 0,
+            said: 0xcbf2_9ce4_8422_2325,
         }
     }
 
@@ -147,6 +150,9 @@ impl Link {
         self.offered += 1;
         self.bytes += b.len() as u64;
         self.biggest = self.biggest.max(b.len());
+        for byte in (b.len() as u16).to_le_bytes().iter().chain(b) {
+            self.said = (self.said ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
         if s.fade > 0.0 && now >= self.faded && self.r.unit() < s.fade {
             self.faded = now + f64::from(s.fade_ms) / 1000.0;
         }
