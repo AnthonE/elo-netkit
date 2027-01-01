@@ -248,9 +248,21 @@ impl<'a, E: Record> View<'a, E> {
         let s = &mut *self.slate;
         // Loud, or it is a coin nobody can see and no test that says why.
         assert!(id < s.weight.len(), "entity {id} is past MAX_ENTITIES ({}): raise it", s.weight.len());
+        if s.weight[id] == 0.0 {
+            s.put.push(id as u32);
+        }
+        s.weight[id] = weight.max(1e-6);
+        // Shown to someone else this tick as the very same record, its words are made already:
+        // what most players see of a thing is what the others do.
+        let last = s.last.downcast_mut::<Vec<E>>().map(|last| &mut last[id]);
+        if s.packed[id] == s.tick && last.as_ref().is_some_and(|last| **last == *e) {
+            return;
+        }
         let w = pack(e);
         s.words[id * s.stride..][..s.stride].copy_from_slice(&w[..s.stride]);
-        s.weight[id] = weight.max(1e-6);
+        if let Some(last) = last {
+            (*last, s.packed[id]) = (*e, s.tick);
+        }
     }
 }
 
@@ -259,16 +271,48 @@ pub struct Slate {
     stride: usize,
     words: Vec<u32>,
     weight: Vec<f32>,
+    /// The entities that are there, in the order they were put.
+    put: Vec<u32>,
+    /// The record each entity's words were last made from (a `Vec` of the game's entities), and
+    /// in which tick: one put again in the same tick as the same record is not packed again.
+    last: Box<dyn core::any::Any + Send>,
+    packed: Vec<u32>,
+    tick: u32,
 }
 
 impl Slate {
     pub fn new<G: Game>() -> Self {
         let stride = <G::Entity as Record>::LEN;
-        Self { stride, words: vec![0; stride * G::MAX_ENTITIES], weight: vec![0.0; G::MAX_ENTITIES] }
+        Self {
+            stride,
+            words: vec![0; stride * G::MAX_ENTITIES],
+            weight: vec![0.0; G::MAX_ENTITIES],
+            put: Vec::with_capacity(G::MAX_ENTITIES),
+            last: Box::new(vec![G::Entity::default(); G::MAX_ENTITIES]),
+            packed: vec![0; G::MAX_ENTITIES],
+            tick: 1,
+        }
     }
 
+    /// Only what was put is taken away: a game that may have 65,536 things and has 50 pays for 50.
     fn wipe(&mut self) {
-        self.weight.fill(0.0);
+        for id in self.put.drain(..) {
+            self.weight[id as usize] = 0.0;
+        }
+    }
+
+    /// The game has taken a step: what was packed for the last is of the last.
+    pub fn stepped(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if self.tick == 0 {
+            self.packed.fill(0);
+            self.tick = 1;
+        }
+    }
+
+    /// The entities that are there.
+    pub fn ids(&self) -> &[u32] {
+        &self.put
     }
 
     /// Entity `id`'s words and weight, if it is there.

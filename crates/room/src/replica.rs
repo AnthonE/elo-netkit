@@ -114,6 +114,9 @@ pub struct Replica<G: Game> {
     acked: u32,
 
     told: Vec<Told>,
+    /// The entities the page has, or is being told it no longer has: a bit each. Every other
+    /// one it has nothing of, and until it is seen there is nothing to ask about it.
+    open: Vec<u64>,
     /// Each entity's [`KEPT`] records, by slot.
     ring: Vec<u32>,
 
@@ -150,6 +153,7 @@ impl<G: Game> Replica<G> {
             held: vec![0; SENT * Self::HELD],
             acked: 0,
             told: vec![Told::default(); G::MAX_ENTITIES],
+            open: vec![0; Self::HELD],
             ring: vec![0; G::MAX_ENTITIES * KEPT as usize * Self::LEN],
             me: [(0, [0; MAX_FIELDS]); ME_KEPT as usize],
             me_base: 0,
@@ -170,6 +174,7 @@ impl<G: Game> Replica<G> {
         (self.seq, self.acked, self.me_base) = (0, 0, 0);
         self.sent.fill(Sent::default());
         self.told.fill(Told::default());
+        self.open.fill(0);
         self.me.fill((0, [0; MAX_FIELDS]));
         (self.event_first, self.event_next, self.missed, self.gap_room) = (0, 0, 0, GAP_ROOM);
     }
@@ -400,15 +405,18 @@ impl<G: Game> Replica<G> {
     ) {
         let now = head.tick;
         self.queue.clear();
-        for i in 0..G::MAX_ENTITIES {
-            let seen = slate.get(i);
-            match self.has(i, seen.map(|s| s.0)) {
-                Has::All => self.told[i].pressing = 0.0,
-                has => {
-                    // One that left goes before one that moved: it is a few bits, and a ghost is worse.
-                    let weight = seen.map_or(1e3, |s| s.1) * if matches!(has, Has::Once) { 0.5 } else { 1.0 };
-                    self.told[i].pressing += weight;
-                    self.queue.push((self.told[i].pressing, i as u16));
+        // What the player sees now, and what the page has of things they no longer do: nothing
+        // is asked of the numbers that are neither, however many the game may use.
+        for &i in slate.ids() {
+            self.weigh(i as usize, slate.get(i as usize));
+        }
+        for w in 0..self.open.len() {
+            let mut bits = self.open[w];
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if slate.get(i).is_none() {
+                    self.weigh(i, None);
                 }
             }
         }
@@ -457,6 +465,26 @@ impl<G: Game> Replica<G> {
         }
         // What had no room this tick goes in the next, by its weight: said, not silent.
         stats.records_held += (self.queue.len() - next) as u64;
+    }
+
+    /// Entity `i`, seen now as `seen` (its words and weight) or not at all: whether it has
+    /// something to say this tick, and how much it presses.
+    fn weigh(&mut self, i: usize, seen: Option<(&[u32], f32)>) {
+        match self.has(i, seen.map(|s| s.0)) {
+            Has::All => {
+                self.told[i].pressing = 0.0;
+                // Gone, and known to be: there is nothing more to ask until it is seen again.
+                if seen.is_none() {
+                    self.open[i / 64] &= !(1 << (i % 64));
+                }
+            }
+            has => {
+                // One that left goes before one that moved: it is a few bits, and a ghost is worse.
+                let weight = seen.map_or(1e3, |s| s.1) * if matches!(has, Has::Once) { 0.5 } else { 1.0 };
+                self.told[i].pressing += weight;
+                self.queue.push((self.told[i].pressing, i as u16));
+            }
+        }
     }
 
     fn write_me(&mut self, w: &mut BitWriter<'_>, now: u32, me: &G::Me) {
@@ -640,6 +668,7 @@ impl<G: Game> Replica<G> {
             t.got &= !(1 << slot);
             t.seq[slot] = self.seq;
         }
+        self.open[i / 64] |= 1 << (i % 64);
         t.twice = repeat;
         t.count += 1;
         t.lost = false;
