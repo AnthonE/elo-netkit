@@ -230,3 +230,205 @@ async fn what_a_player_parks_on_a_stream_nobody_reads_is_bounded() -> anyhow::Re
     assert!(matches!(datagram, Ok(Ok(_))), "a player lost their match for it");
     Ok(())
 }
+
+/// What a peer does once QUIC is up, in place of WebTransport's handshake.
+#[derive(Clone, Copy, Debug)]
+enum Stall {
+    /// Opens no stream at all.
+    Nothing,
+    /// Opens a stream that goes both ways and writes half of a frame's header on it.
+    HalfABothWays,
+    /// Opens a stream that goes one way and writes half of its kind on it.
+    HalfAOneWay,
+}
+
+/// How long past the handshake's deadline QUIC held a peer that finished QUIC, did `stall` and
+/// then only kept its line alive: watched for `watch` past the deadline.
+async fn held_past_the_deadline(stall: Stall, watch: Duration) -> anyhow::Result<(Duration, Server)> {
+    let (server, at) = server(Limits::default()).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let began = Instant::now();
+    let conn = peer(HERE, transport)?.connect(at, "localhost")?.await?;
+    // (0x40 opens a two-byte number: the stream's reader waits for the byte that never comes.)
+    let _kept: (Option<quinn::SendStream>, Option<quinn::RecvStream>) = match stall {
+        Stall::Nothing => (None, None),
+        Stall::HalfABothWays => {
+            let (mut tx, rx) = conn.open_bi().await?;
+            tx.write_all(&[0x40]).await?;
+            (Some(tx), Some(rx))
+        }
+        Stall::HalfAOneWay => {
+            let mut tx = conn.open_uni().await?;
+            tx.write_all(&[0x40]).await?;
+            (Some(tx), None)
+        }
+    };
+    assert_eq!(held(&server, 1, 2.0).await, 1, "the connection isn't counted");
+    let deadline = began + HANDSHAKE;
+    while server.connections() > 0 && Instant::now() < deadline + watch {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let past = Instant::now().saturating_duration_since(deadline);
+    println!(
+        "{stall:?}: held {:.2} s past the deadline, {} still held",
+        past.as_secs_f64(),
+        server.connections()
+    );
+    Ok((past, server))
+}
+
+/// Past its deadline a handshake is nobody's: not QUIC's to hold, and counted once as what it was.
+async fn let_go_at_the_deadline(stall: Stall) -> anyhow::Result<()> {
+    let (past, server) = held_past_the_deadline(stall, Duration::from_secs(8)).await?;
+    assert!(past < Duration::from_secs(1), "{stall:?}: QUIC held it {past:?} past the deadline");
+    assert_eq!(server.connections(), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1), "counted once, as what it was");
+    assert_eq!(server.counts().get("handshakes_failed"), Some(0));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_opens_no_stream_is_let_go_at_its_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::Nothing).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_left_half_done_is_counted_once() -> anyhow::Result<()> {
+    let (_, server) = held_past_the_deadline(Stall::HalfABothWays, Duration::from_secs(1)).await?;
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1));
+    assert_eq!(server.counts().get("handshakes_failed"), Some(0));
+    Ok(())
+}
+
+// The two below fail, and are ignored until the transport library closes a connection whose
+// driver was dropped: its tasks reading a stream's header keep the connection, the server is
+// handed nothing to close it by before a session is asked for, and the peer's pings (or the
+// server's own) keep it from idling out. Held 8.00 s of the 8 watched past the deadline, each
+// kind of stream; with that close in the library, 0.09 s. Until then `admit`'s last rule bounds
+// what one address can leave (`an_address_leaving_handshakes_half_done_cant_fill_quic`).
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the transport library keeps the connection: held 8 s of 8 past the deadline"]
+async fn half_a_header_on_a_stream_both_ways_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::HalfABothWays).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "the transport library keeps the connection: held 8 s of 8 past the deadline"]
+async fn half_a_header_on_a_stream_one_way_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::HalfAOneWay).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_leaving_handshakes_half_done_cant_fill_quic() -> anyhow::Result<()> {
+    // Four connections in all and sixteen in QUIC, two an address, this machine as any other.
+    let limits = Limits {
+        connections: 4,
+        quic_connections: 4 * QUIC_HEADROOM,
+        per_address: 2,
+        loopback_excepted: false,
+        ..Limits::default()
+    };
+    let (server, at) = server(limits).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let stingy = peer([127, 0, 0, 2], transport)?;
+    // One address opens all it is let, leaves half a header on each and keeps every line alive,
+    // for four deadlines and a bit.
+    let (mut kept, mut most, began) = (vec![], 0, Instant::now());
+    while began.elapsed() < HANDSHAKE * 4 + Duration::from_secs(2) {
+        if let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_secs(1), stingy.connect(at, "localhost")?).await
+            && let Ok(mut tx) = conn.open_uni().await
+        {
+            tx.write_all(&[0x40]).await?;
+            kept.push((conn, tx));
+        }
+        most = most.max(server.connections());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let refused = server.counts().get("refused_address_stalled").unwrap_or(0);
+    println!(
+        "one address opened {} and left each half done: QUIC held {most} at most of {}, {} now; refused for it {refused}",
+        kept.len(),
+        limits.quic_connections,
+        server.connections(),
+    );
+    // What it left is a server's worth and its own share at most, not the ceiling...
+    assert!(most <= (limits.connections + limits.per_address) as usize, "QUIC held {most} of its");
+    assert!(refused > 0, "and it was refused as what it is");
+    // ...and whoever else comes is seated.
+    let player = Bot::<Toy>::join("127.0.0.1", server.udp, server.cert.as_deref(), "").await;
+    assert!(player.is_ok(), "shut out by one address's half handshakes: {:?}", player.err());
+    Ok(())
+}
+
+/// A line to `server` that is `each_way` long and loses every packet `lost` says, counted each
+/// way from 0: the port a page on it dials.
+async fn slow_line(server: SocketAddr, each_way: Duration, lost: fn(usize) -> bool) -> anyhow::Result<u16> {
+    let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+    far.connect(server).await?;
+    let port = near.local_addr()?.port();
+    tokio::spawn(async move {
+        let (mut up, mut down, mut page) = (0, 0, None);
+        let (mut a, mut b) = ([0u8; 2048], [0u8; 2048]);
+        loop {
+            let (packet, n, to_server) = tokio::select! {
+                Ok((len, from)) = near.recv_from(&mut a) => { page = Some(from); up += 1; (a[..len].to_vec(), up - 1, true) }
+                Ok(len) = far.recv(&mut b) => { down += 1; (b[..len].to_vec(), down - 1, false) }
+                else => return,
+            };
+            let (near, far) = (near.clone(), far.clone());
+            if !lost(n) {
+                tokio::spawn(async move {
+                    tokio::time::sleep(each_way).await;
+                    let _ = match (to_server, page) {
+                        (true, _) => far.send(&packet).await,
+                        (false, Some(page)) => near.send_to(&packet, page).await,
+                        (false, None) => Ok(0),
+                    };
+                });
+            }
+        }
+    });
+    Ok(port)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_on_a_slow_line_that_loses_is_seated_all_the_same() -> anyhow::Result<()> {
+    // (This machine as any other address, so every rule at the door applies to it.)
+    let (server, at) = server(Limits { loopback_excepted: false, ..Limits::default() }).await;
+    // Half a second there and back, and the second and fifth packets lost each way.
+    let port = slow_line(at, Duration::from_millis(250), |n| n == 1 || n == 4).await?;
+    let config = wtransport::ClientConfig::builder()
+        .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
+        .with_no_cert_validation()
+        .build();
+    let began = Instant::now();
+    let line =
+        wtransport::Endpoint::client(config)?.connect(format!("https://127.0.0.1:{port}/play")).await?;
+    let shook = began.elapsed();
+    let (mut tx, mut rx) = line.open_bi().await?.await?;
+    let hello = format!("{{\"rules\":\"{:016x}\",\"room\":\"\"}}\n", netkit_room::rules::<Toy>());
+    tx.write_all(hello.as_bytes()).await?;
+    let mut answer = [0u8; 256];
+    let n = rx.read(&mut answer).await?.unwrap_or(0);
+    println!(
+        "500 ms there and back, two packets lost each way: handshakes done in {:.2} s, seated in {:.2} s",
+        shook.as_secs_f64(),
+        began.elapsed().as_secs_f64()
+    );
+    assert!(std::str::from_utf8(&answer[..n])?.contains("\"seat\""), "a slow line's hello was not answered");
+    // It was as slow as that, and nothing was counted against it.
+    assert!(shook >= Duration::from_secs(2) && shook < HANDSHAKE, "the handshakes took {shook:?}");
+    let counts = server.counts();
+    for never in
+        ["handshakes_timed_out", "handshakes_failed", "refused_address_stalled", "refused_address_pace"]
+    {
+        assert_eq!(counts.get(never), Some(0), "{never}");
+    }
+    Ok(())
+}

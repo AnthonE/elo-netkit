@@ -23,6 +23,13 @@
 //!   no connection to be counted by: an address with [`Limits::per_address`] of them kept is
 //!   seated nowhere new until one is taken back or given up (`rooms.rs`, `KeptFor`).
 //! - **A deadline.** A handshake, QUIC's and WebTransport's, finishes within [`HANDSHAKE`].
+//! - **No pile of handshakes left half done.** The transport library keeps a connection whose
+//!   peer left a stream's header half written, past its deadline and for as long as the peer
+//!   keeps the line alive, and gives the server no hold on it to close it by (`tests/doors.rs`
+//!   measures it). So while QUIC holds [`Limits::connections`] more than there are passes for,
+//!   an address [`Limits::per_address`] of whose handshakes ran out of time since is let open no
+//!   more: one address leaves at most that many and its share again, not the whole ceiling. A
+//!   player whose line is only slow finished their handshake, and is not counted here at all.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -93,12 +100,16 @@ pub enum Refusal {
     Address,
     /// Its address has opened its share this [`HANDSHAKE`].
     Pace,
+    /// Its address left its share of handshakes half done, and QUIC holds a pile of such.
+    Stalled,
 }
 
 /// What one address holds, and how many more it may open now.
 #[derive(Debug)]
 struct Holder {
     held: u32,
+    /// Handshakes of its that ran out of time, since QUIC last held no pile without a pass.
+    stalled: u32,
     /// Connections it may open now (a bucket of `per_address` refilling at `per_address` a
     /// [`HANDSHAKE`]), as of `at`.
     opens: f64,
@@ -118,7 +129,7 @@ impl Holder {
     fn idle(&self, now: Instant, per_address: u32) -> bool {
         let rate = f64::from(per_address) / HANDSHAKE.as_secs_f64();
         let gap = now.saturating_duration_since(self.at).as_secs_f64();
-        self.held == 0 && self.opens + gap * rate >= f64::from(per_address)
+        self.held == 0 && self.stalled == 0 && self.opens + gap * rate >= f64::from(per_address)
     }
 }
 
@@ -136,6 +147,8 @@ pub struct Admission {
     by_address: Mutex<Addresses>,
     open: AtomicU32,
     handshaking: AtomicU32,
+    /// Connections QUIC holds, as last told ([`quic_holds`](Self::quic_holds)).
+    quic: AtomicU32,
 }
 
 impl Admission {
@@ -145,7 +158,14 @@ impl Admission {
             by_address: Mutex::new(Addresses { by_ip: HashMap::new(), swept: Instant::now() }),
             open: AtomicU32::new(0),
             handshaking: AtomicU32::new(0),
+            quic: AtomicU32::new(0),
         })
+    }
+
+    /// QUIC holds `n` connections now: those over the passes are closing, or were left by
+    /// handshakes that ran out of time.
+    pub fn quic_holds(&self, n: usize) {
+        self.quic.store(u32::try_from(n).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
 
     /// A connection attempt from `ip`; `validated`: it has proved it hears back at that address.
@@ -159,19 +179,34 @@ impl Admission {
         let ip = whose(ip);
         let per_address = self.limits.per_address;
         let mut addresses = self.by_address.lock().unwrap_or_else(|e| e.into_inner());
+        // A pile of connections with no pass: what stalled handshakes leave, if anything does.
+        let open = self.open.load(Ordering::Relaxed);
+        let piling = self.quic.load(Ordering::Relaxed).saturating_sub(open) >= self.limits.connections;
         // Those holding nothing are forgotten once their buckets are full again.
         if now.saturating_duration_since(addresses.swept) >= HANDSHAKE {
             addresses.swept = now;
+            if !piling {
+                addresses.by_ip.values_mut().for_each(|h| h.stalled = 0);
+            }
             addresses.by_ip.retain(|_, h| !h.idle(now, per_address));
         }
-        if self.open.load(Ordering::Relaxed) >= self.limits.connections {
+        if open >= self.limits.connections {
             return Verdict::Refuse(Refusal::Full);
         }
-        let mut holder =
-            addresses.by_ip.remove(&ip).unwrap_or(Holder { held: 0, opens: f64::from(per_address), at: now });
+        let mut holder = addresses.by_ip.remove(&ip).unwrap_or(Holder {
+            held: 0,
+            stalled: 0,
+            opens: f64::from(per_address),
+            at: now,
+        });
         holder.refill(now, per_address);
+        if !piling {
+            holder.stalled = 0;
+        }
         let verdict = if !local && holder.held >= per_address {
             Verdict::Refuse(Refusal::Address)
+        } else if !local && holder.stalled >= per_address {
+            Verdict::Refuse(Refusal::Stalled)
         } else if !local && holder.opens < 1.0 {
             Verdict::Refuse(Refusal::Pace)
         } else if !validated && self.handshaking.load(Ordering::Relaxed) >= self.limits.retry_above {
@@ -235,6 +270,16 @@ impl Pass {
     pub fn established(&mut self) {
         if std::mem::take(&mut self.handshaking) {
             self.admission.handshaking.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Pass {
+    /// Its handshakes ran out of time: the library may hold the connection yet.
+    pub fn stalled(&self) {
+        let mut addresses = self.admission.by_address.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = addresses.by_ip.get_mut(&self.ip) {
+            h.stalled = h.stalled.saturating_add(1);
         }
     }
 }
@@ -337,6 +382,37 @@ mod tests {
         assert!(matches!(a.admit_at(ip(2), true, quiet), Verdict::Admit(_)));
         let remembered: Vec<IpAddr> = a.by_address.lock().unwrap().by_ip.keys().copied().collect();
         assert_eq!(remembered, [ip(2)], "addresses holding nothing, their share whole, are still remembered");
+    }
+
+    #[test]
+    fn an_address_that_leaves_handshakes_half_done_opens_no_more_while_they_pile_up() {
+        let a = Admission::new(Limits { connections: 10, per_address: 2, ..Limits::default() });
+        let t0 = Instant::now();
+        let at = |k: u32| t0 + HANDSHAKE * k;
+        let stall = |from: IpAddr, k: u32| match a.admit_at(from, true, at(k)) {
+            Verdict::Admit(p) => p.stalled(),
+            other => panic!("{other:?}"),
+        };
+        // Its share of handshakes out of time, twice over; QUIC holds nothing it has no pass for.
+        (0..4).for_each(|k| stall(ip(1), k));
+        assert!(matches!(a.admit_at(ip(1), true, at(4)), Verdict::Admit(_)), "refused with no pile");
+        // A pile, ten connections that are nobody's, and its share out of time again.
+        a.quic_holds(10);
+        stall(ip(1), 5);
+        stall(ip(1), 6);
+        assert!(matches!(a.admit_at(ip(1), true, at(7)), Verdict::Refuse(Refusal::Stalled)));
+        assert!(matches!(a.admit_at(ip(1), true, at(70)), Verdict::Refuse(Refusal::Stalled)));
+        // Someone else comes in all the while, one whose own handshake ran out of time too, and
+        // this machine's own agents whatever theirs did.
+        stall(ip(2), 70);
+        assert!(matches!(a.admit_at(ip(2), true, at(71)), Verdict::Admit(_)));
+        (0..3).for_each(|_| stall(IpAddr::from([127, 0, 0, 1]), 71));
+        assert!(matches!(a.admit_at(IpAddr::from([127, 0, 0, 1]), true, at(71)), Verdict::Admit(_)));
+        // The pile gone, it is as anyone, and forgotten like anyone.
+        a.quic_holds(9);
+        assert!(matches!(a.admit_at(ip(1), true, at(72)), Verdict::Admit(_)));
+        assert!(matches!(a.admit_at(ip(3), true, at(90)), Verdict::Admit(_)));
+        assert_eq!(a.by_address.lock().unwrap().by_ip.len(), 1);
     }
 
     #[test]

@@ -267,9 +267,11 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
 /// Takes connections as `admission` allows, each to its session, until the server stops.
 ///
 /// What QUIC really holds is counted apart from the admission's passes: a connection whose task
-/// gave its pass back but which lives on (one still closing, for three probe timeouts; or a driver
-/// stuck in its handshake, as wtransport's was before the revision `Cargo.toml` pins) still counts
-/// against [`Limits::quic_connections`], so nothing a peer does piles connections up unseen.
+/// gave its pass back but which lives on (one still closing, for three probe timeouts; or one the
+/// library keeps past its handshake's deadline for a stream left half a header, which nothing
+/// here can close) still counts against [`Limits::quic_connections`], so nothing a peer does
+/// piles connections up unseen; and the admission is told the count, so one address can't make
+/// the pile ([`admit`]'s last rule).
 async fn take_players<G: Game>(
     door: Door,
     rooms: Arc<Rooms<G>>,
@@ -284,11 +286,13 @@ async fn take_players<G: Game>(
             _ = stopped.changed() => break,
         };
         // Whatever becomes of a connection here is counted, under why.
-        if door.open_connections() >= ceiling {
+        let held = door.open_connections();
+        if held >= ceiling {
             up(&counts.refused_quic_full);
             incoming.refuse();
             continue;
         }
+        admission.quic_holds(held);
         let mut pass =
             match admission.admit(incoming.remote_address().ip(), incoming.remote_address_validated()) {
                 Verdict::Admit(pass) => pass,
@@ -302,6 +306,7 @@ async fn take_players<G: Game>(
                         Refusal::Full => &counts.refused_server_full,
                         Refusal::Address => &counts.refused_address_share,
                         Refusal::Pace => &counts.refused_address_pace,
+                        Refusal::Stalled => &counts.refused_address_stalled,
                     });
                     incoming.refuse();
                     continue;
@@ -342,6 +347,9 @@ async fn take_players<G: Game>(
                     tracing::debug!("a handshake failed: {e}");
                 }
                 Err(_) => {
+                    // (Dropped with its driver, the connection is the library's to close, and a
+                    // stream left half a header keeps it from that: `admit`'s last rule.)
+                    pass.stalled();
                     up(&counts.handshakes_timed_out);
                     tracing::debug!("a handshake took too long");
                 }

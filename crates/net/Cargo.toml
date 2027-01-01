@@ -22,8 +22,10 @@ tracing = "0.1"
 # wtransport: upstream master at b16674e, still version 0.7.2 (the same API). crates.io's 0.7.2 lacks
 # 1df1c05, the fix for a connection leak: a peer granting no stream credit parked the driver before
 # SETTINGS, so a connection dropped at its handshake deadline lived on outside every count
-# (`tests/doors.rs`). Back to crates.io once a release has 1df1c05. `quinn`: the transport profile
-# (`endpoint::transport`).
+# (`tests/doors.rs`). Back to crates.io once a release has 1df1c05. It still keeps a connection
+# dropped at its deadline when the peer left a stream's header half written, and hands the server
+# nothing to close it by: the two ignored tests there, and `admit`'s last rule meanwhile. `quinn`:
+# the transport profile (`endpoint::transport`).
 wtransport = { git = "https://github.com/BiagioFesta/wtransport", rev = "b16674edca87e52969e32d9f969a34e2c4abd1c2", features = ["dangerous-configuration", "quinn"] }
 
 [lints]

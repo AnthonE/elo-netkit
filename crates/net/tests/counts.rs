@@ -84,6 +84,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "refused_server_full",
     "refused_address_share",
     "refused_address_pace",
+    "refused_address_stalled",
     "handshakes_failed",
     "handshakes_wrong_path",
     "handshakes_timed_out",
