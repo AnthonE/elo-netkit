@@ -276,32 +276,75 @@ fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits
 /// until a frame once, and a minute of this was the gap in the test above.)
 #[test]
 fn a_hidden_page_goes_on_answering_and_misses_nothing() {
-    // 300 ms there and back, ±40 ms, a tenth lost; 8 events a tick; hidden for a minute.
-    let mut w = World::new(loud(8, 3_600, false), 300.0, 40.0, 0.1);
+    // 300 ms there and back, ±40 ms, a tenth lost; an event a tick; hidden for half a minute.
+    let mut w = World::new(loud(1, 3_600, false), 300.0, 40.0, 0.1);
     w.ticks(60);
     w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
     // (Once what was on its way when it hid has landed.)
     w.ticks(30);
     let (up, bytes, late) =
         (w.rig.pages[0].up.offered, w.rig.pages[0].up.bytes, w.rig.room.stats().inputs_late);
-    w.ticks(1_770);
+    w.ticks(870);
     let s = *w.rig.room.stats();
     assert_eq!((s.events_dropped, s.event_gaps, s.malformed), (0, 0, 0), "{s:?}");
     assert_eq!(s.inputs_late, late, "an ack is no input come late");
     // What it sent meanwhile: an ack for a tick's datagrams at most, and no input it never held.
     let acks = w.rig.pages[0].up.offered - up;
-    println!("hidden for 1,770 ticks: {acks} acks, {} bytes each", (w.rig.pages[0].up.bytes - bytes) / acks);
-    assert!((900..=1_770).contains(&acks), "{acks}");
-    assert!(
-        w.rig.pages[0].stood_in() >= 1_700,
-        "the server stood in for them: nothing they held was made up"
-    );
+    println!("hidden for 870 ticks: {acks} acks, {} bytes each", (w.rig.pages[0].up.bytes - bytes) / acks);
+    assert!((435..=870).contains(&acks), "{acks}");
+    assert!(w.rig.pages[0].stood_in() >= 800, "the server stood in for them: nothing they held was made up");
     w.rig.pages[0].wake();
-    w.ticks(1_740 + 300);
+    w.ticks(2_640 + 300);
     for (p, heard) in w.players() {
-        assert_eq!(account(heard), (8 * 3_600, 0, 0), "seat {}", p.seat);
+        assert_eq!(account(heard), (3_600, 0, 0), "seat {}", p.seat);
         assert_eq!(w.rig.room.who(p.seat), Some(Who::Person));
     }
+}
+
+/// The most one frame of seat 0's handed its player, in the `frames` after it was hidden for
+/// `secs` with `each` events told a tick; then what it heard in all.
+fn back_after(each: u32, secs: u32) -> (usize, (u32, u32, u32), World) {
+    let mut w = World::new(loud(each, secs * 30 + 600, false), 100.0, 10.0, 0.02);
+    w.ticks(60);
+    w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
+    w.ticks(secs * 30);
+    w.rig.pages[0].wake();
+    let (mut most, mut had) = (0, w.heard[0].len());
+    for _ in 0..540 + 300 {
+        w.tick();
+        most = most.max(w.heard[0].len() - had);
+        had = w.heard[0].len();
+    }
+    let all = account(&w.heard[0]);
+    assert_eq!(all.0 + all.1, each * (secs * 30 + 600), "every event was heard or counted in its place");
+    (most, all, w)
+}
+
+/// A page answers for what it holds only while it has room to hold it: out of view with events
+/// coming and nobody to hear them, it keeps as many as the server would have kept for it and
+/// then says no more, so the server counts the rest and tells it of the gap when it is back.
+/// (It answered without end once, and kept everything: a player back after an hour was handed
+/// 864,000 events in one frame, with no word of a gap and nothing told again.)
+#[test]
+fn a_page_long_out_of_view_is_not_handed_all_of_it_at_once_but_told_of_a_gap() {
+    // (A gap says 65,535 at most: four minutes of these are fewer.)
+    for secs in [60, 240] {
+        let (most, (events, missed, gaps), w) = back_after(8, secs);
+        println!(
+            "hidden {secs} s at 8 events a tick: at most {most} in one frame; {events} heard, {missed} missed in {gaps} gap"
+        );
+        // What the page held when it stopped answering, and what the server then kept for it.
+        assert!(most <= 2 * OUTBOX + 64, "{most}");
+        assert_eq!(gaps, 1, "told once, and the game's word after it");
+        assert_eq!(u64::from(missed), w.rig.room.stats().events_dropped);
+        assert_eq!(account(&w.heard[1]), (8 * (secs * 30 + 600), 0, 0), "the other never missed one");
+        assert_eq!(w.rig.room.who(w.rig.pages[0].seat), Some(Who::Person));
+    }
+    // The twin: a game that tells little is answered for as long as the tab is out of view, and
+    // its player misses nothing. An event every tick for half a minute is within what is held.
+    let (most, all, w) = back_after(1, 30);
+    println!("hidden 30 s at an event a tick: at most {most} in one frame; {all:?}");
+    assert_eq!((all, w.rig.room.stats().events_dropped), ((1_500, 0, 0), 0));
 }
 
 /// The twin of the two above: nothing in them touches a player who answers, however bad the line.

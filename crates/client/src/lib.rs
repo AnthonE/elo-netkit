@@ -37,6 +37,9 @@ const PREDICT: f64 = 3.0;
 /// How long after a frame a page's frames are taken to have stopped (s): longer than any page's
 /// stride, and far less than the server keeps anything waiting for an ack.
 const QUIET: f64 = 0.25;
+/// Events kept for a page whose frames have stopped while it goes on answering for them: as many
+/// as the server keeps waiting for a player. With that many unheard it answers no more.
+const UNHEARD: usize = EVENT_WINDOW;
 /// Acts unconfirmed at once.
 const ACTS: usize = 32;
 /// How fast a wrong prediction is eased away (1/s).
@@ -593,12 +596,18 @@ impl<G: Game> Client<G> {
     /// keeping everything for a player who has it. `None` while frames are being made (their
     /// packets say it), when nothing new was taken, or within half a tick of the last.
     ///
+    /// And `None` once as many events wait here for a frame to hear them as the server would
+    /// keep for a player: to answer for more would be to keep every event of an hour out of
+    /// view and hand them all to the first frame back. From there the page is as one that
+    /// answers nothing: the server keeps what it has room for, counts the rest, and says so
+    /// when there are frames again ([`Heard::Missed`], then the game's [`Game::retell`]).
+    ///
     /// Call it after [`receive`](Self::receive). It needs the page to run when a datagram
     /// comes, which a browser lets a hidden tab do; one it has frozen runs nothing, and says
     /// nothing until it is back.
     pub fn ack(&mut self, now: f64, buf: &mut [u8]) -> Option<usize> {
         let quiet = now - self.seen > QUIET && now - self.acked >= 0.5 / f64::from(G::TICK_HZ);
-        if !self.unsaid || !quiet || self.ack.ack().0 == 0 {
+        if !self.unsaid || !quiet || self.ack.ack().0 == 0 || self.events.len() >= UNHEARD {
             return None;
         }
         let mut p = InputPacket::<G::Input, G::Act> {

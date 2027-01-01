@@ -120,7 +120,10 @@ needs changing.
 - A tab out of view makes no frames, so `match.frame()` is not called and no
   input goes up (the server stands in for the player, as for any tick whose
   input did not come). It is still handed what the server sends, and acks it
-  as it comes, so nothing is kept waiting for it and it misses no event. A
+  as it comes, so nothing is kept waiting for it and it misses no event,
+  until it holds 1,024 that no frame has come to hear: then it acks no more,
+  the server keeps another 1,024 and counts the rest, and the first frame
+  back is handed those (two thousand at most, all at once) and `missed`. A
   tab the browser froze (a phone's in the background) runs nothing, acks
   nothing, and is told what it missed when it is back. `node e2e/hidden.mjs
   URL` hides a tab in a real browser and counts what it goes on sending.

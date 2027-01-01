@@ -21,7 +21,9 @@
 //
 // A tab out of view makes no frames, so it holds nothing and sends no input (the server stands in
 // for its player, as for any input that did not come); it is still handed what the server sends,
-// and says each time what it has, so nothing is kept waiting for it and it misses nothing. That
+// and says each time what it has, so nothing is kept waiting for it and it misses nothing: until
+// 1,024 events wait for a frame to hear them, from when it says no more, and is told on its
+// first frame back how many it missed past what was kept (`missed`, below). That
 // needs the page to run when a datagram comes, which browsers let a hidden tab do: what they stop
 // there is `requestAnimationFrame`, and timers, which come once a second and after some minutes
 // once a minute. A tab the browser has frozen or put to sleep (a phone's in the background, a
