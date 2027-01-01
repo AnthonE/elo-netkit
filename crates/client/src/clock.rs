@@ -67,10 +67,9 @@ const LATE_MOST: f64 = 0.05;
 const RTT_RISE: f64 = 0.1;
 /// How the unevenness of snapshots is smoothed (1/s).
 const UNEVEN: f64 = 1.5;
-/// The most everyone else is drawn behind the newest snapshot for its unevenness (s), whatever
-/// the tick rate; and in ticks, as a page keeps only so many records to draw between.
-const BEHIND_MOST: f64 = 0.25;
-const BEHIND_MOST_TICKS: f64 = 24.0;
+/// The most everyone else is drawn behind the newest snapshot for its unevenness (ticks): a page
+/// keeps only so many records to draw between.
+const BEHIND_MOST: f64 = 24.0;
 /// How far past the newest snapshot the view runs before it waits (s): there is nothing there to
 /// draw, and a view that stood still has less to come back from if the server's time went back.
 const HOLD: f64 = 0.2;
@@ -233,10 +232,6 @@ impl Clock {
     /// the ticks before it is the page's doing, not the line's.
     pub fn resumed(&mut self, tick: u32, now: f64) {
         self.steer_from = self.steer_from.max(tick);
-        self.forget(now);
-    }
-
-    fn forget(&mut self, now: f64) {
         self.depths = [(i64::MIN, 0); PARTS];
         self.since = now;
         (self.short, self.weighed) = (None, now);
@@ -307,10 +302,10 @@ impl Clock {
         } else {
             was + (LATE * dt * off).max(-LATE_MOST * hz * dt)
         };
-        self.late_since = if far_late && arrive != sample { self.late_since.or(Some(now)) } else { None };
+        self.late_since = if far_late { self.late_since.or(Some(now)) } else { None };
         self.arrive = Some(arrive);
-        if !far_late && dt > 0.0 {
-            let uneven = (sample - arrive).abs().min(FAR * hz);
+        if !far_late {
+            let uneven = (sample - arrive).abs();
             self.jitter += (1.0 - (-UNEVEN * dt).exp()) * (uneven - self.jitter);
         }
 
@@ -321,18 +316,12 @@ impl Clock {
         self.lead = self.lead.clamp(half + 0.5, half + (LEAD_MOST * hz).min(LEAD_MOST_TICKS));
         // The newest snapshot in hand is half a round trip old; stay two ticks behind that, so one
         // lost leaves two to draw between, and more when they come unevenly.
-        let room = (BEHIND_MOST * hz).clamp(2.0, BEHIND_MOST_TICKS);
-        let margin = (1.5 + 2.0 * self.jitter).clamp(2.0, room);
+        let margin = (1.5 + 2.0 * self.jitter).clamp(2.0, BEHIND_MOST);
         self.behind = half + margin;
 
         // Both go where they are put at the bounded pace, so neither ever goes back.
         let to = arrive + half + self.lead;
         let jump = first || to - own > SNAP * hz;
-        if jump {
-            // Input is made from somewhere else at once: what is said of the ticks before
-            // there was never the lead's to answer for.
-            self.resumed((now * hz + to).floor().max(0.0) as u32, now);
-        }
         self.own.aim(now, if jump { to } else { own }, to);
         self.draw.aim(now, if jump { to } else { draw }, to);
         // A view that waited for want of snapshots is where it waited, if it must now be further
@@ -355,13 +344,9 @@ impl Clock {
     /// to spare for a while, the lead gives some back.
     fn steer(&mut self, tick: u32, now: f64, dt: f64, said: Said, settled: bool) {
         // While the input's time is on its way to where it was put (the server's time moved),
-        // what the server has in hand says nothing of the lead, and nor does what it had before.
-        if !settled {
-            self.forget(now);
-            return;
-        }
-        // Nor does what is said of ticks from before the page last stopped.
-        if tick < self.steer_from {
+        // what the server has in hand says nothing of the lead. Nor does what is said of ticks
+        // from before the page last stopped.
+        if !settled || tick < self.steer_from {
             return;
         }
         let depth = f64::from(said.depth);
@@ -581,7 +566,7 @@ mod tests {
             let mut c = Clock::new(30);
             let (mut now, mut sum) = (settle(&mut c, 30.0, 0.1, 5.0, 10.0), 0.0);
             let started = std::time::Instant::now();
-            for k in 0..2_000_000u32 {
+            for k in 0..400_000u32 {
                 now += 1.0 / 30.0;
                 let tick = (1000.0 + (now - 0.05) * 30.0) as u32;
                 // Now short, now to spare, now late: every way through it.
@@ -593,13 +578,14 @@ mod tests {
                 }
             }
             std::hint::black_box((sum, c.lead));
-            started.elapsed().as_secs_f64() * 1e9 / 2_000_000.0
+            started.elapsed().as_secs_f64() * 1e9 / 400_000.0
         };
-        let snapshot = (0..5).map(|_| run(false)).fold(f64::MAX, f64::min);
-        let frame = (0..5).map(|_| run(true)).fold(f64::MAX, f64::min) - snapshot;
+        // (The least of many short runs: a box that is doing something else lengthens the rest.)
+        let snapshot = (0..40).map(|_| run(false)).fold(f64::MAX, f64::min);
+        let both = (0..40).map(|_| run(true)).fold(f64::MAX, f64::min);
         println!(
-            "a snapshot taken: {snapshot:.0} ns; a frame weighed and its three times read: {frame:.0} ns"
+            "a snapshot taken: {snapshot:.0} ns; and a frame weighed with its three times read: {both:.0} ns"
         );
-        assert!(snapshot < 5_000.0 && frame < 5_000.0, "{snapshot} ns, {frame} ns");
+        assert!(both < 5_000.0, "{snapshot} ns, {both} ns");
     }
 }

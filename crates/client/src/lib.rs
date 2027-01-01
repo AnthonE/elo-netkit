@@ -37,6 +37,8 @@ const PREDICT: f64 = 3.0;
 /// How long after a frame a page's frames are taken to have stopped (s): longer than any page's
 /// stride, and far less than the server keeps anything waiting for an ack.
 const QUIET: f64 = 0.25;
+/// A frame that comes this long and a tick after the last (s) is late for any page that keeps up.
+const STUMBLE: f64 = 0.05;
 /// Events kept for a page whose frames have stopped while it goes on answering for them: as many
 /// as the server keeps waiting for a player. With that many unheard it answers no more.
 const UNHEARD: usize = EVENT_WINDOW;
@@ -165,9 +167,8 @@ pub struct Client<G: Game> {
     inputs: [(u32, G::Input); HISTORY],
     /// The newest tick this player has input for.
     newest: u32,
-    /// The page's time at their last frame, and how long its frames take, smoothed (s).
+    /// The page's time at their last frame.
     seen: f64,
-    frame: f64,
     acts: VecDeque<Stamped<G::Act>>,
     act_seq: u16,
     /// The next new stream is the same seat on a new line ([`resume`](Self::resume)).
@@ -215,7 +216,6 @@ impl<G: Game> Client<G> {
             inputs: [(0, G::Input::default()); HISTORY],
             newest: 0,
             seen: f64::NEG_INFINITY,
-            frame: 0.0,
             acts: VecDeque::with_capacity(ACTS),
             act_seq: 0,
             resuming: false,
@@ -506,12 +506,10 @@ impl<G: Game> Client<G> {
 
     /// Call every frame with what the player holds now. True when there is something to send.
     pub fn update(&mut self, now: f64, held: G::Input) -> bool {
-        // A frame that took far longer than this page's frames do is the page stumbling (a slow
-        // page's all take long, and are its pace).
+        // A frame that took this long is the page stumbling (a slow page's all do, and the clock
+        // takes one that stumbles again and again for what it is).
         let took = now - std::mem::replace(&mut self.seen, now);
-        let stumbled = took > 2.0 * self.frame + 1.0 / f64::from(G::TICK_HZ);
-        self.frame =
-            if took.is_finite() { self.frame + 0.2 * (took.clamp(0.0, 1.0) - self.frame) } else { 0.0 };
+        let stumbled = took > STUMBLE + 1.0 / f64::from(G::TICK_HZ);
         if !self.clock.synced() {
             return false;
         }
