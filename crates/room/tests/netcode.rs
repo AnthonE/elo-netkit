@@ -1,47 +1,19 @@
 //! Rooms and clients over a bad line: 100 ms there and back, ±20 ms of jitter, one datagram in
 //! twenty lost each way. No sockets and no real time, so it runs in a moment and is the same
-//! every time.
+//! every time. (The line is the rig's: `rig/mod.rs`.)
 
-use std::collections::VecDeque;
+mod rig;
 
-use netkit_client::Client;
 use netkit_room::Room;
 use netkit_room::toy::{Me, Pick, Push, SEATS, Toy, wander};
-use netkit_sim::{Game, Pcg32, Record, Slate, View};
-
-/// One way along a line that delays, shuffles and loses.
-struct Line {
-    going: VecDeque<(f64, Vec<u8>)>,
-    ms: f32,
-    jitter: f32,
-    loss: f32,
-}
-
-impl Line {
-    fn send(&mut self, r: &mut Pcg32, now: f64, b: &[u8]) {
-        if r.unit() < self.loss {
-            return;
-        }
-        let at = now + f64::from(self.ms + r.between(-self.jitter, self.jitter)) / 1000.0;
-        self.going.push_back((at, b.to_vec()));
-    }
-
-    /// The earliest that has landed by `now`.
-    fn take(&mut self, now: f64) -> Option<(f64, Vec<u8>)> {
-        let (k, _) = self.going.iter().enumerate().min_by(|a, b| a.1.0.total_cmp(&b.1.0))?;
-        if self.going[k].0 <= now { self.going.remove(k) } else { None }
-    }
-}
+use netkit_sim::{Game, Record, Slate, View};
+use rig::{Rig, Shape};
 
 struct World {
-    room: Room<Toy>,
+    rig: Rig<Toy>,
     /// What the player was at each tick, and what they could see: the truth.
     truth: Vec<[Me; SEATS]>,
     saw: Vec<Vec<Vec<Option<Vec<u32>>>>>,
-    clients: Vec<(usize, Client<Toy>, Line, Line)>,
-    r: Pcg32,
-    now: f64,
-    walk: bool,
 }
 
 fn see(room: &Room<Toy>, seat: usize) -> Vec<Option<Vec<u32>>> {
@@ -52,49 +24,17 @@ fn see(room: &Room<Toy>, seat: usize) -> Vec<Option<Vec<u32>>> {
 
 impl World {
     fn new(people: usize, bots: bool, loss: f32, jitter: f32) -> Self {
-        let mut room = Room::<Toy>::new(7, bots);
-        let line = || Line { going: VecDeque::new(), ms: 50.0, jitter, loss };
-        let clients = (0..people).map(|_| (room.join().unwrap(), Client::new(), line(), line())).collect();
-        World {
-            truth: vec![room.game().at],
-            saw: vec![vec![]],
-            room,
-            clients,
-            r: Pcg32::new(99, 3),
-            now: 1.0,
-            walk: true,
-        }
+        let mut rig = Rig::new(Room::<Toy>::new(7, bots), 99);
+        (0..people).for_each(|_| _ = rig.join(Shape::lossy(50.0, jitter, loss)));
+        rig.held = Box::new(|seat, newest| wander(newest, seat));
+        World { truth: vec![rig.room.game().at], saw: vec![vec![]], rig }
     }
 
     /// One server tick, with two frames on each page in it.
     fn tick(&mut self) {
-        self.room.step();
-        self.truth.push(self.room.game().at);
-        self.saw.push((0..self.clients.len()).map(|k| see(&self.room, self.clients[k].0)).collect());
-        let us = |now: f64| (now * 1e6) as u64;
-        let mut out: Vec<(usize, Vec<u8>)> = vec![];
-        self.room.send(us(self.now), &mut |s, b| out.push((s, b.to_vec())));
-        for (s, b) in out {
-            let c = self.clients.iter_mut().find(|c| c.0 == s).unwrap();
-            c.2.send(&mut self.r, self.now, &b);
-        }
-        for _ in 0..2 {
-            self.now += 1.0 / 60.0;
-            for (seat, c, down, up) in &mut self.clients {
-                while let Some((at, b)) = down.take(self.now) {
-                    c.receive(&b, at).unwrap();
-                }
-                let held = if self.walk { wander(c.ticks().1, *seat) } else { Push::default() };
-                if c.update(self.now, held) {
-                    let mut buf = [0; 1200];
-                    let n = c.packet(self.now, &mut buf).unwrap();
-                    up.send(&mut self.r, self.now, &buf[..n]);
-                }
-                while let Some((at, b)) = up.take(self.now) {
-                    self.room.receive(*seat, &b, us(at)).unwrap();
-                }
-            }
-        }
+        self.rig.tick();
+        self.truth.push(self.rig.room.game().at);
+        self.saw.push(self.rig.pages.iter().map(|p| see(&self.rig.room, p.seat)).collect());
     }
 }
 
@@ -105,19 +45,19 @@ fn a_player_is_where_they_predicted_and_every_act_is_done_once() {
     let (mut off, mut heard) = (vec![], vec![0u32; 4]);
     for n in 0..3_600 {
         if n > 60 && n % 20 == 0 && n < 3_400 {
-            for (k, c) in w.clients.iter_mut().enumerate() {
+            for (k, c) in w.rig.pages.iter_mut().enumerate() {
                 done[k] += 1;
-                assert!(c.1.act(Pick { what: done[k] }));
+                assert!(c.client.act(Pick { what: done[k] }));
             }
         }
         w.tick();
-        for (k, c) in w.clients.iter_mut().enumerate() {
-            while c.1.event(w.now).is_some() {
+        for (k, c) in w.rig.pages.iter_mut().enumerate() {
+            while c.client.event(w.rig.now).is_some() {
                 heard[k] += 1;
             }
         }
         if n > 150 {
-            off.extend(w.clients.iter().map(|c| c.1.health().correction));
+            off.extend(w.rig.pages.iter().map(|c| c.client.health().correction));
         }
     }
     off.sort_by(f32::total_cmp);
@@ -126,9 +66,9 @@ fn a_player_is_where_they_predicted_and_every_act_is_done_once() {
     assert!(p(0.98) == 0.0, "98 of 100 snapshots change nothing: {}", p(0.98));
     assert!(p(0.9999) < 1.0);
     let all: u32 = done.iter().sum();
-    assert_eq!(w.room.game().picks, all, "each act once");
+    assert_eq!(w.rig.room.game().picks, all, "each act once");
     assert!(heard.iter().all(|h| *h == all), "each event once, to each player: {heard:?} of {all}");
-    let s = w.room.stats();
+    let s = w.rig.room.stats();
     println!(
         "{:.1} KB/s down a player, {:.1} records a snapshot",
         s.bytes as f64 / 120.0 / 4.0 / 1e3,
@@ -163,15 +103,15 @@ fn an_honest_match_on_a_clean_line_moves_no_count_of_a_drop_or_a_refusal() {
     for n in 0..1_800 {
         if n > 60 && n % 20 == 0 {
             done += 1;
-            w.clients.iter_mut().for_each(|c| assert!(c.1.act(Pick { what: done })));
+            w.rig.pages.iter_mut().for_each(|c| assert!(c.client.act(Pick { what: done })));
         }
         w.tick();
     }
-    let s = w.room.stats();
+    let s = w.rig.room.stats();
     assert_eq!(faults(s), [0; 7], "{s:?}");
     // Nor any of pressure: nothing came late, and everything fitted in its tick.
     assert_eq!((s.inputs_late, s.events_held, s.records_held), (0, 0, 0), "{s:?}");
-    assert!(s.datagrams >= 1_800 * 4 && w.room.game().picks >= (done - 2) * 4);
+    assert!(s.datagrams >= 1_800 * 4 && w.rig.room.game().picks >= (done - 2) * 4);
 }
 
 /// How often a player was not where their page said they would be, over a line that loses `loss`:
@@ -181,11 +121,11 @@ fn wrong_guesses(loss: f32) -> f64 {
     let mut guesses = vec![];
     for n in 0..1_800 {
         w.tick();
-        for c in &w.clients {
-            let tick = c.1.ticks().1;
+        for c in &w.rig.pages {
+            let tick = c.client.ticks().1;
             if n > 150 {
-                assert!(tick > w.room.tick(), "the page runs ahead");
-                guesses.push((c.0, tick as usize, c.1.me_now().unwrap()));
+                assert!(tick > w.rig.room.tick(), "the page runs ahead");
+                guesses.push((c.seat, tick as usize, c.client.me_now().unwrap()));
             }
         }
     }
@@ -208,8 +148,8 @@ fn a_page_never_holds_what_its_player_could_not_see() {
     let mut checked = 0u64;
     for _ in 0..3_000 {
         w.tick();
-        for (k, c) in w.clients.iter().enumerate() {
-            for (id, tick, e) in c.1.newest_things() {
+        for (k, c) in w.rig.pages.iter().enumerate() {
+            for (id, tick, e) in c.client.newest_things() {
                 let then = w.saw[tick as usize][k][id].as_ref();
                 let then = then.unwrap_or_else(|| panic!("seat {k} holds {id}, hidden at {tick}"));
                 assert_eq!(e, <Toy as Game>::Entity::from_words(&pad(then)), "and exactly as it was");
@@ -228,23 +168,24 @@ fn once_all_is_still_every_page_has_it_all_and_it_costs_nothing() {
             w.tick();
         }
         // They stop. The rocks that roll go on rolling, so look past those.
-        w.walk = false;
+        w.rig.held = Box::new(|_, _| Push::default());
         for _ in 0..200 {
             w.tick();
         }
-        let tick = w.room.tick() as usize;
-        for (k, c) in w.clients.iter().enumerate() {
-            let has: Vec<_> = c.1.newest_things().map(|t| t.0).filter(|id| !(16..22).contains(id)).collect();
+        let tick = w.rig.room.tick() as usize;
+        for (k, c) in w.rig.pages.iter().enumerate() {
+            let has: Vec<_> =
+                c.client.newest_things().map(|t| t.0).filter(|id| !(16..22).contains(id)).collect();
             let should: Vec<_> = (0..Toy::MAX_ENTITIES)
                 .filter(|id| w.saw[tick][k][*id].is_some() && !(16..22).contains(id))
                 .collect();
             assert_eq!(has, should, "seat {k}, {loss} lost: nothing missing and no ghosts");
         }
-        let before = *w.room.stats();
+        let before = *w.rig.room.stats();
         for _ in 0..300 {
             w.tick();
         }
-        let s = w.room.stats();
+        let s = w.rig.room.stats();
         let a_snapshot = (s.bytes - before.bytes) as f64 / (s.datagrams - before.datagrams) as f64;
         println!("{a_snapshot:.1} bytes a snapshot at rest, {loss} lost");
         assert!(a_snapshot < 60.0, "{a_snapshot}");
@@ -259,7 +200,7 @@ fn others_move_smoothly_through_loss() {
     for n in 0..3_000 {
         w.tick();
         let mut now = vec![None; Toy::MAX_ENTITIES];
-        for (id, e) in w.clients[0].1.things(w.now) {
+        for (id, e) in w.rig.pages[0].client.things(w.rig.now) {
             now[id] = Some((e.x, e.y, if e.kind == 0 { 0.2 } else { 0.9 }));
         }
         for (a, b) in last.iter().zip(&now) {
@@ -281,17 +222,17 @@ fn a_seat_taken_again_starts_clean() {
     for _ in 0..90 {
         w.tick();
     }
-    let seat = w.clients[0].0;
-    w.room.leave(seat);
-    assert_eq!(w.room.people(), 0);
+    let seat = w.rig.pages[0].seat;
+    w.rig.room.leave(seat);
+    assert_eq!(w.rig.room.people(), 0);
     // The same page, seated again (a dropped line): its old stream's datagrams are still about.
-    w.clients[0].0 = w.room.join().unwrap();
+    w.rig.pages[0].seat = w.rig.room.join().unwrap();
     for _ in 0..90 {
         w.tick();
     }
-    let (k, c) = (0, &w.clients[0].1);
-    assert!(c.me(w.now).is_some() && c.newest_things().count() > 0);
-    let tick = w.room.tick() as usize;
+    let (k, c) = (0, &w.rig.pages[0].client);
+    assert!(c.me(w.rig.now).is_some() && c.newest_things().count() > 0);
+    let tick = w.rig.room.tick() as usize;
     assert!(w.saw[tick][k].iter().flatten().count() > 0);
 }
 

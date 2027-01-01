@@ -4,11 +4,12 @@
 //! nobody else waits. And an event reaches only those the game says may hear it, no later than
 //! the line makes it: one on its way goes again each tick while there is room.
 
-use std::collections::VecDeque;
+mod rig;
 
 use netkit_client::{Client, Heard};
 use netkit_room::{OUTBOX, Room};
 use netkit_sim::{Events, Game, Hasher, Pcg32, View, Who, record};
+use rig::{Page, Rig, Shape};
 
 record! { pub struct Nil { x: bits(1) } }
 record! { pub struct Said { by: bits(4), n: bits(24) } }
@@ -109,114 +110,40 @@ impl Game for Loud {
     }
 }
 
-/// One way along a line that delays, shuffles and loses.
-struct Line {
-    going: VecDeque<(f64, Vec<u8>)>,
-    ms: f32,
-    jitter: f32,
-    loss: f32,
-}
-
-impl Line {
-    fn send(&mut self, r: &mut Pcg32, now: f64, b: &[u8]) {
-        if r.unit() < self.loss {
-            return;
-        }
-        let at = now + f64::from(self.ms + r.between(-self.jitter, self.jitter)) / 1000.0;
-        self.going.push_back((at, b.to_vec()));
-    }
-
-    fn take(&mut self, now: f64) -> Option<(f64, Vec<u8>)> {
-        let (k, _) = self.going.iter().enumerate().min_by(|a, b| a.1.0.total_cmp(&b.1.0))?;
-        if self.going[k].0 <= now { self.going.remove(k) } else { None }
-    }
-}
-
-struct Player {
-    seat: usize,
-    client: Client<Loud>,
-    down: Line,
-    up: Line,
-    /// A page whose frames have stopped (a hidden tab): datagrams still reach it, and it answers
-    /// nothing.
-    silent: bool,
-    /// All it has heard, in order, and the tick the room was at when it heard each.
-    heard: Vec<Heard<Said>>,
-    when: Vec<u32>,
-    datagrams: u32,
-}
-
 struct World {
-    room: Room<Loud>,
-    players: Vec<Player>,
-    r: Pcg32,
-    now: f64,
-    /// Every datagram is lost both ways: the line is down.
-    cut: bool,
+    rig: Rig<Loud>,
+    /// All each player has heard, in order, and the tick the room was at when they heard each.
+    heard: Vec<Vec<Heard<Said>>>,
+    when: Vec<Vec<u32>>,
 }
 
 impl World {
     /// Two players, each on a line of `rtt` ms there and back.
     fn new(seed: u64, rtt: f32, jitter: f32, loss: f32) -> Self {
-        let mut room = Room::<Loud>::new(seed, false);
-        let line = || Line { going: VecDeque::new(), ms: rtt / 2.0, jitter, loss };
-        let players = (0..2)
-            .map(|_| Player {
-                seat: room.join().unwrap(),
-                client: Client::new(),
-                down: line(),
-                up: line(),
-                silent: false,
-                heard: vec![],
-                when: vec![],
-                datagrams: 0,
-            })
-            .collect();
-        World { room, players, r: Pcg32::new(99, 3), now: 1.0, cut: false }
+        let mut rig = Rig::new(Room::<Loud>::new(seed, false), 99);
+        (0..2).for_each(|_| _ = rig.join(Shape::lossy(rtt / 2.0, jitter, loss)));
+        World { rig, heard: vec![vec![]; 2], when: vec![vec![]; 2] }
     }
 
-    /// One server tick, with two frames on each page in it.
+    /// One server tick, with two frames on each page in it. (A page whose frames have stopped, a
+    /// hidden tab, hears nothing until it is back.)
     fn tick(&mut self) {
-        self.room.step();
-        let us = |now: f64| (now * 1e6) as u64;
-        let mut out: Vec<(usize, Vec<u8>)> = vec![];
-        self.room.send(us(self.now), &mut |s, b| out.push((s, b.to_vec())));
-        for (s, b) in out {
-            let p = self.players.iter_mut().find(|p| p.seat == s).unwrap();
-            p.datagrams += 1;
-            if !self.cut {
-                p.down.send(&mut self.r, self.now, &b);
+        let (heard, when) = (&mut self.heard, &mut self.when);
+        self.rig.tick_with(|rig, k| {
+            while let Some(h) = rig.pages[k].awake().then(|| rig.pages[k].client.heard(rig.now)).flatten() {
+                heard[k].push(h);
+                when[k].push(rig.room.tick());
             }
-        }
-        for _ in 0..2 {
-            self.now += 1.0 / 60.0;
-            for p in &mut self.players {
-                while let Some((at, b)) = p.down.take(self.now) {
-                    p.client.receive(&b, at).unwrap();
-                }
-                if p.silent {
-                    continue;
-                }
-                if p.client.update(self.now, Nil::default()) {
-                    let mut buf = [0; 1200];
-                    let n = p.client.packet(self.now, &mut buf).unwrap();
-                    if !self.cut {
-                        p.up.send(&mut self.r, self.now, &buf[..n]);
-                    }
-                }
-                while let Some((at, b)) = p.up.take(self.now) {
-                    self.room.receive(p.seat, &b, us(at)).unwrap();
-                }
-                while let Some(h) = p.client.heard(self.now) {
-                    p.heard.push(h);
-                    p.when.push(self.room.tick());
-                }
-            }
-        }
+        });
     }
 
     fn ticks(&mut self, n: u32) {
         (0..n).for_each(|_| self.tick());
+    }
+
+    /// Each player's page, and what it has heard.
+    fn players(&self) -> impl Iterator<Item = (&Page<Loud>, &Vec<Heard<Said>>)> {
+        self.rig.pages.iter().zip(&self.heard)
     }
 }
 
@@ -255,10 +182,10 @@ fn account(heard: &[Heard<Said>]) -> (u32, u32, u32) {
 fn carried(each: u32, rtt: f32) -> (u32, u32) {
     let mut w = World::new(loud(each, 600, false), rtt, 0.0, 0.02);
     w.ticks(600);
-    let (events, _, _) = account(&w.players[0].heard);
+    let (events, _, _) = account(&w.heard[0]);
     w.ticks(150);
-    let (_, missed, _) = account(&w.players[0].heard);
-    assert_eq!(account(&w.players[0].heard).0 + missed, each * 600, "all of it is accounted for");
+    let (_, missed, _) = account(&w.heard[0]);
+    assert_eq!(account(&w.heard[0]).0 + missed, each * 600, "all of it is accounted for");
     (events / 20, missed)
 }
 
@@ -289,22 +216,22 @@ fn past_what_the_line_carries_events_wait_and_then_a_gap_says_how_many_were_miss
     // 7,680 a second for ten seconds, over 300 ms: several times what gets through.
     let mut w = World::new(loud(256, 300, false), 300.0, 20.0, 0.02);
     w.ticks(300);
-    for p in &w.players {
-        assert_eq!(w.room.who(p.seat), Some(Who::Person));
+    for p in &w.rig.pages {
+        assert_eq!(w.rig.room.who(p.seat), Some(Who::Person));
     }
     w.ticks(300);
     let (mut all_missed, mut all_gaps) = (0, 0);
-    for p in &w.players {
-        let (events, missed, gaps) = account(&p.heard);
+    for (p, heard) in w.players() {
+        let (events, missed, gaps) = account(heard);
         println!("seat {}: {events} heard, {missed} missed in {gaps} gaps", p.seat);
         assert_eq!(events + missed, 256 * 300, "every event was heard or counted in its place");
         assert!(gaps > 0 && events > OUTBOX as u32);
         let h = p.client.health();
         assert_eq!((h.events_missed, h.event_gaps), (missed, gaps), "and the page can see it");
         (all_missed, all_gaps) = (all_missed + missed, all_gaps + gaps);
-        assert_eq!(w.room.who(p.seat), Some(Who::Person), "nobody is removed for it");
+        assert_eq!(w.rig.room.who(p.seat), Some(Who::Person), "nobody is removed for it");
     }
-    let s = w.room.stats();
+    let s = w.rig.room.stats();
     assert_eq!((s.events_dropped, s.event_gaps), (u64::from(all_missed), u64::from(all_gaps)));
 }
 
@@ -313,32 +240,32 @@ fn a_listener_who_answers_nothing_is_told_once_what_they_missed_and_nobody_waits
     // Two a tick for two minutes: 7,200 events, and one page is hidden for the first minute.
     let mut w = World::new(loud(2, 3_600, false), 100.0, 10.0, 0.02);
     w.ticks(60);
-    w.players[0].silent = true;
-    let sent_before = w.players[0].datagrams;
+    w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
+    let sent_before = w.rig.pages[0].down.offered;
     for t in 60..1_860u32 {
         w.tick();
         // The other player hears everything as it happens, all the while.
-        let (events, missed, _) = account(&w.players[1].heard);
+        let (events, missed, _) = account(&w.heard[1]);
         assert_eq!(missed, 0);
         assert!(events + 2 * 15 >= 2 * t, "tick {t}: {events} heard by the player who answers");
     }
-    let silent = &w.players[0];
-    assert_eq!(w.room.who(silent.seat), Some(Who::Person), "a minute of silence and still seated");
-    assert!(silent.datagrams - sent_before >= 1_800, "and still sent every tick");
-    assert!(w.room.stats().events_dropped > 0 && w.room.stats().event_gaps == 0);
+    let silent = &w.rig.pages[0];
+    assert_eq!(w.rig.room.who(silent.seat), Some(Who::Person), "a minute of silence and still seated");
+    assert!(silent.down.offered - sent_before >= 1_800, "and still sent every tick");
+    assert!(w.rig.room.stats().events_dropped > 0 && w.rig.room.stats().event_gaps == 0);
 
     // They come back.
-    w.players[0].silent = false;
+    w.rig.pages[0].wake();
     w.ticks(1_740 + 150);
-    let (events, missed, gaps) = account(&w.players[0].heard);
+    let (events, missed, gaps) = account(&w.heard[0]);
     println!("the silent one: {events} heard, {missed} missed in {gaps} gap");
     assert_eq!(gaps, 1, "told once");
     assert_eq!(events + missed, 7_200);
     assert!(missed >= 3_600 - 120 - OUTBOX as u32, "{missed}");
-    assert_eq!(u64::from(missed), w.room.stats().events_dropped);
-    let h = w.players[0].client.health();
+    assert_eq!(u64::from(missed), w.rig.room.stats().events_dropped);
+    let h = w.rig.pages[0].client.health();
     assert_eq!((h.events_missed, h.event_gaps), (missed, 1));
-    assert_eq!(account(&w.players[1].heard), (7_200, 0, 0), "the other never missed one");
+    assert_eq!(account(&w.heard[1]), (7_200, 0, 0), "the other never missed one");
 }
 
 /// The twin of the two above: nothing in them touches a player who answers, however bad the line.
@@ -349,16 +276,19 @@ fn a_player_who_answers_on_a_bad_line_hears_everything_and_is_told_of_no_gap() {
     let mut w = World::new(loud(8, 1_800, false), 300.0, 40.0, 0.1);
     w.ticks(900);
     // And the line goes for two seconds.
-    w.cut = true;
-    w.ticks(60);
-    w.cut = false;
-    w.ticks(840 + 300);
-    for p in &w.players {
-        assert_eq!(account(&p.heard), (8 * 1_800, 0, 0), "seat {}", p.seat);
-        assert_eq!(p.client.health().event_gaps, 0);
-        assert_eq!(w.room.who(p.seat), Some(Who::Person));
+    let now = w.rig.now;
+    for p in &mut w.rig.pages {
+        p.down.cut(now, 2.0);
+        p.up.cut(now, 2.0);
     }
-    let s = w.room.stats();
+    w.ticks(60);
+    w.ticks(840 + 300);
+    for (p, heard) in w.players() {
+        assert_eq!(account(heard), (8 * 1_800, 0, 0), "seat {}", p.seat);
+        assert_eq!(p.client.health().event_gaps, 0);
+        assert_eq!(w.rig.room.who(p.seat), Some(Who::Person));
+    }
+    let s = w.rig.room.stats();
     assert_eq!((s.events_dropped, s.event_gaps, s.malformed), (0, 0, 0));
 }
 
@@ -366,8 +296,8 @@ fn a_player_who_answers_on_a_bad_line_hears_everything_and_is_told_of_no_gap() {
 fn a_step_that_tells_more_than_a_step_may_is_counted_for_everyone() {
     let mut w = World::new(loud(3_000, 1, false), 100.0, 0.0, 0.0);
     w.ticks(120);
-    for p in &w.players {
-        let (events, missed, gaps) = account(&p.heard);
+    for (p, heard) in w.players() {
+        let (events, missed, gaps) = account(heard);
         assert_eq!((events, missed, gaps), (1_024, 3_000 - 1_024, 1), "seat {}", p.seat);
     }
 }
@@ -378,19 +308,18 @@ fn a_step_that_tells_more_than_a_step_may_is_counted_for_everyone() {
 fn what_a_full_step_told_one_seat_is_no_gap_to_another() {
     let mut w = World::new(aside(loud(3_000, 1, false)), 100.0, 0.0, 0.0);
     w.ticks(120);
-    assert_eq!((w.players[0].seat, w.players[1].seat), (0, 1));
-    assert!(w.players[0].heard.is_empty(), "{:?}", w.players[0].heard.first());
-    assert_eq!(w.players[0].client.health().event_gaps, 0);
-    assert_eq!(account(&w.players[1].heard), (1_024, 3_000 - 1_024, 1));
-    assert_eq!(w.room.stats().events_dropped, 3_000 - 1_024, "counted once, for the one seat");
+    assert_eq!((w.rig.pages[0].seat, w.rig.pages[1].seat), (0, 1));
+    assert!(w.heard[0].is_empty(), "{:?}", w.heard[0].first());
+    assert_eq!(w.rig.pages[0].client.health().event_gaps, 0);
+    assert_eq!(account(&w.heard[1]), (1_024, 3_000 - 1_024, 1));
+    assert_eq!(w.rig.room.stats().events_dropped, 3_000 - 1_024, "counted once, for the one seat");
 }
 
 /// The delay in ticks between the step that told each event and the player hearing it, sorted.
-fn delays(p: &Player, each: u32) -> Vec<u32> {
-    let mut all: Vec<u32> = p
-        .heard
+fn delays(heard: &[Heard<Said>], when: &[u32], each: u32) -> Vec<u32> {
+    let mut all: Vec<u32> = heard
         .iter()
-        .zip(&p.when)
+        .zip(when)
         .map(|(h, at)| match h {
             Heard::Event(e) => at - (e.n / each + 1),
             Heard::Missed(_) => panic!("nothing was missed"),
@@ -416,8 +345,8 @@ fn an_event_on_a_bad_line_comes_no_later_than_the_line_makes_it() {
     ] {
         let mut w = World::new(loud(1, 9_000, false), rtt, jitter, loss);
         w.ticks(9_000 + 150);
-        for p in &w.players {
-            let d = delays(p, 1);
+        for (heard, when) in w.heard.iter().zip(&w.when) {
+            let d = delays(heard, when, 1);
             assert_eq!(d.len(), 9_000);
             let at = |q: usize| d[d.len() * q / 100];
             println!(
@@ -441,9 +370,9 @@ fn a_game_that_tells_much_again_closes_the_gap_once() {
     for again in [64, 70, 500, 1_023, 3_000] {
         let mut w = World::new(retelling(loud(3_000, 1, false), again), 100.0, 10.0, 0.02);
         w.ticks(1_800);
-        for p in &w.players {
-            let (events, missed, gaps) = account(&p.heard);
-            let retold = p.heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
+        for (p, heard) in w.players() {
+            let (events, missed, gaps) = account(heard);
+            let retold = heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
             println!(
                 "retell tells {again}: {events} heard, {missed} missed in {gaps} gap, {retold} told again"
             );
@@ -451,7 +380,7 @@ fn a_game_that_tells_much_again_closes_the_gap_once() {
             assert_eq!(retold, again.min(1_023) as usize, "all of it that a player may have waiting");
             assert_eq!(p.client.health().event_gaps, 1);
         }
-        let s = w.room.stats();
+        let s = w.rig.room.stats();
         assert_eq!((s.event_gaps, s.events_dropped), (2, 2 * (3_000 - 1_024)));
         assert_eq!(s.retold_dropped, 2 * u64::from(again.saturating_sub(1_023)), "past that, counted");
     }
@@ -464,18 +393,18 @@ fn much_told_again_reaches_a_player_on_a_bad_line_while_the_game_goes_on() {
     // A hidden tab for a minute of 4 events a tick, then back: 300 ms, ±40, a tenth lost.
     let mut w = World::new(retelling(loud(4, 3_600, false), 500), 300.0, 40.0, 0.1);
     w.ticks(60);
-    w.players[0].silent = true;
+    w.rig.pages[0].hide(w.rig.now, f64::INFINITY);
     w.ticks(1_800);
-    w.players[0].silent = false;
+    w.rig.pages[0].wake();
     w.ticks(1_740 + 600);
-    let p = &w.players[0];
-    let (events, missed, gaps) = account(&p.heard);
-    let retold = p.heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
+    let (p, heard) = (&w.rig.pages[0], &w.heard[0]);
+    let (events, missed, gaps) = account(heard);
+    let retold = heard.iter().filter(|h| matches!(h, Heard::Event(e) if e.by == STATE)).count();
     println!("{events} heard, {missed} missed in {gaps} gaps, {retold} told again");
     assert_eq!(events + missed, 4 * 3_600);
     assert!(gaps >= 1 && retold == 500 * gaps as usize, "each gap with all the game's word");
-    assert_eq!(w.room.who(p.seat), Some(Who::Person));
-    assert_eq!(account(&w.players[1].heard), (4 * 3_600, 0, 0), "the other never missed one");
+    assert_eq!(w.rig.room.who(p.seat), Some(Who::Person));
+    assert_eq!(account(&w.heard[1]), (4 * 3_600, 0, 0), "the other never missed one");
 }
 
 #[test]
@@ -483,14 +412,14 @@ fn an_event_reaches_only_those_the_game_says_may_hear_it() {
     let mut w = World::new(loud(4, 900, true), 100.0, 20.0, 0.05);
     w.ticks(900 + 120);
     let heard = |k: usize| {
-        let all = w.players[k].heard.iter().map(|h| match h {
+        let all = w.heard[k].iter().map(|h| match h {
             Heard::Event(e) => *e,
             Heard::Missed(_) => panic!("nothing was missed"),
         });
         all.collect::<Vec<_>>()
     };
     let (even, odd) = (heard(0), heard(1));
-    assert_eq!((w.players[0].seat % 2, w.players[1].seat % 2), (0, 1));
+    assert_eq!((w.rig.pages[0].seat % 2, w.rig.pages[1].seat % 2), (0, 1));
     // The odd seat hears all of it, as told.
     assert_eq!(odd.len(), 3_600);
     assert!(odd.iter().enumerate().all(|(k, e)| (e.n, e.by) == (k as u32, k as u32 % 4)));
@@ -499,7 +428,7 @@ fn an_event_reaches_only_those_the_game_says_may_hear_it() {
     assert!(even.iter().all(|e| e.by != 1 && e.by != 3), "a hidden seat's event got out");
     let should = (0..3_600u32).filter(|n| n % 4 != 1).map(|n| (n, if n % 4 == 3 { SOMEONE } else { n % 4 }));
     assert!(even.iter().map(|e| (e.n, e.by)).eq(should));
-    assert_eq!(w.room.stats().events_dropped, 0);
+    assert_eq!(w.rig.room.stats().events_dropped, 0);
 }
 
 /// Without a rule of its own a game's events go to whoever they were told to, as they always have.
@@ -507,9 +436,9 @@ fn an_event_reaches_only_those_the_game_says_may_hear_it() {
 fn a_game_with_no_rule_tells_everyone_as_before() {
     let mut w = World::new(loud(4, 300, false), 100.0, 20.0, 0.05);
     w.ticks(300 + 120);
-    for p in &w.players {
-        assert_eq!(account(&p.heard), (1_200, 0, 0));
-        assert!(p.heard.iter().any(|h| matches!(h, Heard::Event(e) if e.by == 1)));
+    for heard in &w.heard {
+        assert_eq!(account(heard), (1_200, 0, 0));
+        assert!(heard.iter().any(|h| matches!(h, Heard::Event(e) if e.by == 1)));
     }
 }
 
@@ -519,9 +448,9 @@ fn a_datagram_of_any_bits_is_refused_whole_or_taken_and_never_panics() {
     let mut odd = Client::<Loud>::new();
     let mut dice = Pcg32::new(4, 4);
     for _ in 0..200 {
-        w.room.step();
+        w.rig.room.step();
         let mut out = vec![];
-        w.room.send(0, &mut |_, b| out.push(b.to_vec()));
+        w.rig.room.send(0, &mut |_, b| out.push(b.to_vec()));
         for mut b in out {
             // A few bits turned, or cut short.
             for _ in 0..dice.next_u32() % 4 {
