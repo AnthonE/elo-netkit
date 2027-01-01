@@ -24,6 +24,8 @@ const OTHER_RULES: &str =
 const OWN_SHARE: &str =
     "too many rooms were opened from your address: play in one that is open, or try again in a minute";
 
+const NO_ANSWER: &str = "that room is not answering: try another, or again in a minute";
+
 /// Tells the room they've gone, however this ends.
 struct Seated {
     room: Handle,
@@ -49,12 +51,23 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
     })
     .await??;
     let hello: Value = serde_json::from_slice(&hello).unwrap_or(Value::Null);
-    let seated = seat(&hello, &line, rooms).await;
+    // A room whose thread is stuck answers nobody: the seat kept for them is given back, and they
+    // are told, as they would never be by waiting.
+    let seated = tokio::time::timeout(HELLO, seat(&hello, &line, rooms)).await.unwrap_or(Err(NO_ANSWER));
     let answer = match &seated {
         Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
         Err(why) => json!({ "error": why }),
     };
-    tx.write_all(format!("{answer}\n").as_bytes()).await?;
+    // Their seat is taken by now, and a line that lets nothing be written to it (no credit on the
+    // stream, while it answers pings) would hold it without playing: the answer goes in time, or
+    // the seat goes to someone who is there.
+    match tokio::time::timeout(HELLO, tx.write_all(format!("{answer}\n").as_bytes())).await {
+        Ok(written) => written?,
+        Err(_) => {
+            line.close(VarInt::from_u32(2), b"the answer to your hello could not be sent");
+            anyhow::bail!("the hello's answer could not be written in {HELLO:?}");
+        }
+    }
     let Ok(seated) = seated else {
         // Give the answer time to arrive before the line goes.
         let _ = tokio::time::timeout(HELLO, line.closed()).await;
@@ -93,7 +106,7 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
             Full::Server => "the server is full",
             Full::Share => OWN_SHARE,
         })?;
-        if let Some(who) = room.join(line.clone()).await {
+        if let Some((room, who)) = room.join(line.clone()).await {
             return Ok(Seated { room, who });
         }
     }

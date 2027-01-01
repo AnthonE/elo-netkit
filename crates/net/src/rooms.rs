@@ -124,14 +124,60 @@ impl<L: Line> Handle<L> {
     pub fn leave(&self, who: Seating) {
         let _ = self.door.send(Door::Leave(who));
     }
+}
 
-    /// Seats someone, or `None` if it filled up or closed meanwhile.
-    pub async fn join(&self, line: L) -> Option<Seating> {
+/// A seat kept for someone on their way in ([`Rooms::find`]). However their coming in ends
+/// (seated, refused, or given up on half-way, as a deadline does), it is not kept after: a seat
+/// kept for nobody would count as taken for good, and its room would never close.
+pub struct Kept<L: Line = Connection> {
+    room: Handle<L>,
+}
+
+impl<L: Line> Kept<L> {
+    fn of(room: Handle<L>) -> Self {
+        room.gauge.coming.fetch_add(1, Ordering::AcqRel);
+        Self { room }
+    }
+
+    /// Seats them, or `None` if the room filled up or closed meanwhile. Given up on before the
+    /// room answers, a seat it gives all the same is given back.
+    pub async fn join(self, line: L) -> Option<(Handle<L>, Seating)> {
         let (answer, seat) = oneshot::channel();
-        let asked = self.door.send(Door::Join { line, answer }).is_ok();
-        let seat = if asked { seat.await.ok().flatten() } else { None };
-        self.gauge.coming.fetch_sub(1, Ordering::AcqRel);
-        seat
+        if self.room.door.send(Door::Join { line, answer }).is_err() {
+            return None;
+        }
+        let mut asked = Asked { room: &self.room, seat, answered: false };
+        let who = (&mut asked.seat).await.ok().flatten();
+        asked.answered = true;
+        who.map(|who| (self.room.clone(), who))
+    }
+}
+
+impl<L: Line> Drop for Kept<L> {
+    fn drop(&mut self) {
+        self.room.gauge.coming.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A seat asked for and not yet answered. Dropped then, whatever the room answers is undone: the
+/// answer may already be on its way to nobody.
+struct Asked<'a, L: Line> {
+    room: &'a Handle<L>,
+    seat: oneshot::Receiver<Option<Seating>>,
+    answered: bool,
+}
+
+impl<L: Line> Drop for Asked<'_, L> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        // From here the room can't answer (it takes the seat back itself when it tries); an
+        // answer it had already given is read here, and the seat given back.
+        self.seat.close();
+        if let Ok(Some(who)) = self.seat.try_recv() {
+            self.room.leave(who);
+        }
     }
 }
 
@@ -206,16 +252,16 @@ impl<G: Game> Rooms<G> {
     }
 
     /// A room for a player at `from` who asked for `code`, or for anyone's (an empty code): the
-    /// fullest with a seat, or a new one. Their seat is kept until [`Handle::join`] is done.
+    /// fullest with a seat, or a new one. Their seat is kept until [`Kept::join`] is done.
     ///
     /// A room that exists is anyone's to join. A new one is charged to the address it is opened
     /// for, until it ends: an address has a share of the rooms ([`Limits::rooms_per_address`]),
     /// or sixteen hellos would take every room there is and leave none for anyone else.
-    pub fn find(&self, code: &str, from: IpAddr) -> Result<Handle, Full> {
+    pub fn find(&self, code: &str, from: IpAddr) -> Result<Kept, Full> {
         self.find_at(code, from, Instant::now())
     }
 
-    fn find_at(&self, code: &str, from: IpAddr, now: Instant) -> Result<Handle, Full> {
+    fn find_at(&self, code: &str, from: IpAddr, now: Instant) -> Result<Kept, Full> {
         let from = from.to_canonical();
         let by = (!(from.is_loopback() && self.loopback_excepted)).then(|| whose(from));
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
@@ -267,8 +313,7 @@ impl<G: Game> Rooms<G> {
                 r
             }
         };
-        room.gauge.coming.fetch_add(1, Ordering::AcqRel);
-        Ok(room)
+        Ok(Kept::of(room))
     }
 
     fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
@@ -384,6 +429,8 @@ impl<G: Game, L: Line> Table<G, L> {
                         self.lines[seat] = Some(line);
                         Seating { seat, sitting: self.sittings[seat] }
                     });
+                    // Counted before they are told, so the seat kept for them is never neither.
+                    gauge.people.store(self.room.people(), Ordering::Release);
                     if answer.send(who).is_err()
                         && let Some(who) = who
                     {
@@ -619,6 +666,54 @@ mod tests {
         assert_eq!(desk.people(), 1);
     }
 
+    /// Asks for a seat as far as a task gets before it must wait for the room.
+    type Asking = std::pin::Pin<Box<dyn Future<Output = Option<(Handle<Wire>, Seating)>>>>;
+
+    fn ask(desk: &Desk) -> Asking {
+        let mut asking: Asking = Box::pin(Kept::of(desk.room.clone()).join(Wire::default()));
+        let waker = std::task::Waker::noop();
+        assert!(asking.as_mut().poll(&mut std::task::Context::from_waker(waker)).is_pending());
+        asking
+    }
+
+    #[test]
+    fn a_seat_kept_for_someone_who_gives_up_is_not_kept_after() {
+        let mut desk = Desk::new();
+        let coming = |desk: &Desk| desk.room.gauge.coming.load(Ordering::Acquire);
+        // Given up on before the room has looked (a deadline passed: the room was slow).
+        let asking = ask(&desk);
+        assert_eq!(coming(&desk), 1);
+        drop(asking);
+        assert_eq!(coming(&desk), 0, "a seat is kept for someone who has gone");
+        desk.hear();
+        assert_eq!(desk.people(), 0, "and the room seated them");
+        // Given up on between the room's answer and its being read.
+        let asking = ask(&desk);
+        desk.hear();
+        assert_eq!(desk.people(), 1);
+        drop(asking);
+        desk.hear();
+        assert_eq!((desk.people(), coming(&desk)), (0, 0), "the seat the room gave was kept by nobody");
+        assert!(desk.table.lines.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn whoever_waits_for_their_seat_gets_it() {
+        let mut desk = Desk::new();
+        let mut asking = ask(&desk);
+        desk.hear();
+        let waker = std::task::Waker::noop();
+        let std::task::Poll::Ready(Some((room, who))) =
+            asking.as_mut().poll(&mut std::task::Context::from_waker(waker))
+        else {
+            panic!("no seat");
+        };
+        drop(asking);
+        desk.hear();
+        assert_eq!((desk.people(), room.gauge.coming.load(Ordering::Acquire)), (1, 0));
+        assert!(desk.table.sits(who) && desk.table.lines[who.seat].is_some());
+    }
+
     #[test]
     fn a_room_nobody_can_reach_any_more_stops() {
         let Desk { room, mail, mut table } = Desk::new();
@@ -636,7 +731,7 @@ mod tests {
     fn an_address_opens_its_share_of_the_rooms_and_the_rest_are_for_others() {
         let rooms = Rooms::<Toy>::new(16, false, Limits::default());
         let now = Instant::now();
-        let find = |code: &str, from: u8| rooms.find_at(code, ip(from), now).map(|r| r.code);
+        let find = |code: &str, from: u8| rooms.find_at(code, ip(from), now).map(|k| k.room.code.clone());
         assert_eq!(find("ours", 1).unwrap(), "ours");
         assert_eq!(find("theirs", 1).unwrap(), "theirs");
         // Its two are open: it is let open no third, by a code or by asking for anyone's.
@@ -666,12 +761,13 @@ mod tests {
     fn a_room_is_charged_to_its_opener_until_it_ends_and_opening_has_a_pace() {
         let rooms = Rooms::<Toy>::new(16, false, Limits::default());
         let t0 = Instant::now();
-        let find = |code: &str, at: Duration| rooms.find_at(code, ip(1), t0 + at).map(|r| r.code);
+        let find =
+            |code: &str, at: Duration| rooms.find_at(code, ip(1), t0 + at).map(|k| k.room.code.clone());
         let first = rooms.find_at("one", ip(1), t0).unwrap();
         assert!(find("two", Duration::ZERO).is_ok());
         // One ends (as a room does, half a minute after its last player left). If rooms ever end
         // sooner than that, an address still opens only its share each half minute...
-        first.gauge.over.store(true, Ordering::Release);
+        first.room.gauge.over.store(true, Ordering::Release);
         assert_eq!(find("three", Duration::ZERO).err(), Some(Full::Share));
         assert_eq!(rooms.list().len(), 1);
         // ...and by then it may.
