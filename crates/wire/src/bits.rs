@@ -8,20 +8,12 @@
 pub struct BitWriter<'a> {
     buf: &'a mut [u8],
     bit_pos: usize,
-    limit_bits: usize,
     overflow: bool,
 }
 
 impl<'a> BitWriter<'a> {
     pub fn new(buf: &'a mut [u8]) -> Self {
-        let limit_bits = buf.len() * 8;
-        Self { buf, bit_pos: 0, limit_bits, overflow: false }
-    }
-
-    /// Like [`new`](Self::new) but never writes past `max_bytes`.
-    pub fn with_limit(buf: &'a mut [u8], max_bytes: usize) -> Self {
-        let limit_bits = buf.len().min(max_bytes) * 8;
-        Self { buf, bit_pos: 0, limit_bits, overflow: false }
+        Self { buf, bit_pos: 0, overflow: false }
     }
 
     /// Writes the low `bits` bits of `value` (`bits` ≤ 32).
@@ -31,7 +23,7 @@ impl<'a> BitWriter<'a> {
         if bits == 0 {
             return;
         }
-        if self.overflow || self.bit_pos + bits as usize > self.limit_bits {
+        if self.overflow || self.bit_pos + bits as usize > self.buf.len() * 8 {
             self.overflow = true;
             return;
         }
@@ -91,7 +83,7 @@ impl<'a> BitWriter<'a> {
     }
 
     pub fn bits_remaining(&self) -> usize {
-        self.limit_bits.saturating_sub(self.bit_pos)
+        (self.buf.len() * 8).saturating_sub(self.bit_pos)
     }
 
     /// Bytes touched so far (rounded up).
@@ -101,19 +93,6 @@ impl<'a> BitWriter<'a> {
 
     pub fn overflowed(&self) -> bool {
         self.overflow
-    }
-
-    /// Rewinds to an earlier position, e.g. to drop a partially written item.
-    pub fn rewind(&mut self, bit_pos: usize) {
-        debug_assert!(bit_pos <= self.bit_pos);
-        self.bit_pos = bit_pos;
-        // The byte at the new position may carry stale high bits; clear them so later writes
-        // (which OR into partially filled bytes) stay correct.
-        let offset = (bit_pos & 7) as u32;
-        if offset != 0 {
-            let byte = bit_pos >> 3;
-            self.buf[byte] &= ((1u16 << offset) - 1) as u8;
-        }
     }
 }
 
@@ -259,21 +238,5 @@ mod tests {
         let mut r = BitReader::new(&buf[..1]);
         assert_eq!(r.read_bits(16), 0);
         assert!(r.overflowed());
-    }
-
-    #[test]
-    fn rewind_clears_partial_byte() {
-        let mut buf = [0u8; 4];
-        let mut w = BitWriter::new(&mut buf);
-        w.write_bits(0b101, 3);
-        let mark = w.bits_written();
-        w.write_bits(0b11111, 5);
-        w.rewind(mark);
-        w.write_bits(0b00000, 5);
-        w.write_bits(0xff, 8);
-        let mut r = BitReader::new(&buf);
-        assert_eq!(r.read_bits(3), 0b101);
-        assert_eq!(r.read_bits(5), 0);
-        assert_eq!(r.read_bits(8), 0xff);
     }
 }
