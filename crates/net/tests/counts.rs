@@ -96,6 +96,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "join_address_share",
     "join_address_pace",
     "join_room_stalled",
+    "join_seat_gone",
     "join_stopping",
     "join_no_answer",
     "join_answer_unsent",
@@ -122,6 +123,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "send_refused",
     "found_full",
     "seats_swept",
+    "back_refused",
 ];
 
 fn moved(counts: &Value) -> Vec<(&'static str, u64)> {

@@ -92,6 +92,17 @@ counted! {
         left,
         /// Seats freed because their line was found gone, with no word of leaving.
         seats_swept,
+        /// Seats kept for a player whose line had gone ([`Game::HOLD_SECS`]), each time one was;
+        /// those taken back by their players on a new line; and those given up when nobody came
+        /// back in time. (The first is the other two and the seats kept now.)
+        ///
+        /// [`Game::HOLD_SECS`]: netkit_sim::Game::HOLD_SECS
+        seats_kept,
+        seats_taken_back,
+        seats_given_up,
+        /// Times a seat was asked back and not given: the token was not that seat's, or the
+        /// seat was no longer anyone's.
+        back_refused,
     }
 }
 
@@ -138,6 +149,9 @@ counted! {
         /// Joins refused at once: the room asked for was stalled, or (asking for anyone's) every
         /// room with a seat was and no more may be opened.
         join_room_stalled,
+        /// Hellos that asked for a seat back and did not get it: no such room, or no such seat
+        /// kept for their token (each is also the room's `back_refused`, if the room was there).
+        join_seat_gone,
         /// Joins refused: the server had been asked to stop.
         join_stopping,
         /// Joins refused: the room did not answer in time.
@@ -156,7 +170,8 @@ counted! {
         ended_line_lost,
         /// Seated sessions that ended: their room had closed.
         ended_room_closed,
-        /// Seated sessions that ended: the server closed the line (it was stopping).
+        /// Seated sessions that ended: the server closed the line (it was stopping, or the
+        /// player had taken their seat to a new line and this was the old one).
         ended_by_server,
         /// Seated sessions that ended some other way (a protocol error).
         ended_otherwise,

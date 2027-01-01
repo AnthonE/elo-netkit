@@ -21,6 +21,6 @@ fn the_page_gives_up_on_a_server_that_does_not_answer_and_never_on_one_that_does
 }
 
 #[test]
-fn the_page_says_why_a_match_ended_and_why_a_join_was_refused_in_the_servers_words() {
+fn the_page_says_why_a_match_ended_or_a_join_was_refused_and_takes_a_kept_seat_back() {
     node("line.mjs");
 }

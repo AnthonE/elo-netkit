@@ -73,6 +73,8 @@ impl Game for Toy {
 
     fn leave(&mut self, seat: usize) {
         self.here[seat] = false;
+        // What they picked goes with them: whoever sits here next starts with nothing.
+        self.at[seat].picked = 0;
     }
 
     fn act(&mut self, seat: usize, a: &Pick, events: &mut Events<Picked>) {

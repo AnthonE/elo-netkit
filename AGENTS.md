@@ -115,6 +115,17 @@ needs changing.
   was asked to stop. `connect` throws the reason a join was refused (`that
   room is full`), with `error.code` and, when the server knows, the seconds
   to wait in `error.retry`.
+- A player whose line drops (a tunnel, a change of network) is out of the
+  match, and someone new when they return: a lost line is a leave unless the
+  game keeps seats. `const HOLD_SECS: u32 = 20;` in your `impl Game` keeps a
+  seat that long after its line goes: the player stays in the game (`leave`
+  is not called; each tick's input is `stand_in` of their last), their page
+  dials again by itself and takes the seat back (`match.away`, `onaway`,
+  `onback`), and after the hold the seat is given up as before. `cargo play
+  --hold 20` tries it without changing the game. Only a line that has gone
+  starts a hold: a slow or silent one is never touched. `match.close()`
+  leaves at once. A page that is reloaded or closed is a new player, and its
+  old seat stays taken until the hold is over.
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0

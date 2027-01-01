@@ -66,6 +66,9 @@ pub struct Config {
     /// seated meanwhile, and whoever is playing is told at once. Nothing: every line is told and
     /// closed there and then.
     pub grace: Duration,
+    /// How long a seat is kept for a player whose line has gone, if not the game's own
+    /// [`Game::HOLD_SECS`]. Nothing: a lost line is a leave.
+    pub hold: Option<Duration>,
 }
 
 impl Default for Config {
@@ -82,6 +85,7 @@ impl Default for Config {
             limits: Limits::default(),
             journal: Duration::from_secs(10),
             grace: Duration::from_secs(5),
+            hold: None,
         }
     }
 }
@@ -216,7 +220,11 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
         stopped.clone(),
     ));
 
-    let rooms = Arc::new(Rooms::<G>::new(config.rooms.max(1), config.bots, config.limits));
+    let mut rooms = Rooms::<G>::new(config.rooms.max(1), config.bots, config.limits);
+    if let Some(hold) = config.hold {
+        rooms.hold = hold;
+    }
+    let rooms = Arc::new(rooms);
     tokio::spawn(take_players(door.clone(), rooms.clone(), Admission::new(config.limits), stopped.clone()));
     tokio::spawn(keep_watch(door.clone(), rooms.clone(), config.journal, stopped.clone()));
     let counts = rooms.counts.clone();

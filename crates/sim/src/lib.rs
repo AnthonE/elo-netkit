@@ -44,6 +44,14 @@ pub trait Game: Sized + 'static {
     /// act faster (at least one of each).
     const ACTS_A_SECOND: u32 = 10;
     const ACTS_AT_ONCE: u32 = 4;
+    /// How many seconds a seat is kept for a player whose line has gone (a tunnel, a change of
+    /// network, a laptop's lid), before it is given up as it is at once when this is 0. While it
+    /// is kept they are still in the game, neither [`leave`](Self::leave) nor
+    /// [`join`](Self::join) is called, and each tick's input is what [`stand_in`](Self::stand_in)
+    /// makes of their last, as for any tick whose input never came. Their page dials again by
+    /// itself and takes the seat back with the token it was given when it sat down; nobody else
+    /// can. Only a line that has gone starts this: one that is slow, or silent, is never touched.
+    const HOLD_SECS: u32 = 0;
 
     /// What a player is holding this tick: a stick, keys down. Sent every tick, many times over.
     /// For a press, say the key is down and act on the tick it wasn't down before. No `float` field

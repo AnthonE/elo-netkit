@@ -1,7 +1,9 @@
 // The page's line once it is in a match, with no browser and no server: a transport that does as
 // this file says, and the game's WebAssembly stood in for (none of this is the game's). What it
 // holds: why a match ended is what the server said, and a line that only went is said to be
-// lost; a refused join is told in the server's words, with its code and its wait.
+// lost; a refused join is told in the server's words, with its code and its wait; and where seats
+// are kept, a line that drops is dialled again and the seat taken back with its token, in the
+// same match, for as long as the hold and no longer.
 //   node e2e/line.mjs
 import assert from "node:assert/strict";
 import { connect } from "../web/netkit.js";
@@ -30,10 +32,11 @@ globalThis.WebAssembly = {
   },
 };
 
-/** A server, as the page meets it. `answers(hello, wt)` is what it says to each hello: an object
- * (its answer), or null for a connection it refuses before a word. Each transport made is kept,
- * with `tell(words)` to say a line on its stream, and `cut()` to lose the line with no word. */
-function server(answers) {
+/** A server, as the page meets it. `answers(hello, n)` is what it says to the hello on the nth
+ * connection; `refuses(n)`: whether that connection is turned away before a word. Each transport
+ * made is kept, with `tell(words)` to say a line on its stream, `cut()` to lose the line with no
+ * word, and what the page said on it in `heard`. */
+function server(answers, refuses = () => false) {
   const made = [];
   globalThis.location = { href: "http://127.0.0.1:8080/" };
   globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => site });
@@ -42,8 +45,8 @@ function server(answers) {
       const wt = this;
       made.push(wt);
       wt.heard = [];
-      wt.refused = answers.length > 1 ? false : answers({ probe: true }, wt) === null;
-      wt.ready = wt.refused ? Promise.reject(new Error("Opening handshake failed.")) : Promise.resolve();
+      wt.n = made.length - 1;
+      wt.ready = refuses(wt.n) ? Promise.reject(new Error("Opening handshake failed.")) : Promise.resolve();
       wt.ready.catch(() => {});
       wt.closed = new Promise((ok, no) => ((wt.hung = ok), (wt.cut = () => no(new Error("lost")))));
       wt.closed.catch(() => {});
@@ -63,7 +66,7 @@ function server(answers) {
             for (const line of text(chunk).split("\n").filter(Boolean)) {
               const said = JSON.parse(line);
               wt.heard.push(said);
-              if (said.rules) wt.tell(answers(said, wt));
+              if (said.rules) wt.tell(answers(said, wt.n));
             }
           },
         }),
@@ -80,8 +83,10 @@ function server(answers) {
 /** Connects, and keeps how the match ends and what it was told meanwhile. */
 async function playing(options = {}) {
   const match = await connect(kit, "/", { timeout: 2, ...options });
-  const seen = { ended: [], stopping: [] };
+  const seen = { ended: [], stopping: [], away: 0, back: 0 };
   match.onend = (why, code) => seen.ended.push([why, code]);
+  match.onaway = () => seen.away++;
+  match.onback = () => seen.back++;
   match.onstopping = (why, seconds) => seen.stopping.push([why, seconds]);
   return { match, seen };
 }
@@ -122,6 +127,9 @@ async function playing(options = {}) {
   made[0].cut();
   await wait(20);
   assert.deepEqual(seen.ended, [["the connection was lost", "lost"]]);
+  // (Where no seat is kept, as here, nothing is dialled again.)
+  await wait(400);
+  assert.equal(made.length, 1);
 }
 // And a player who is only told the server will stop is not ended by being told.
 {
@@ -148,12 +156,90 @@ for (const refusal of [
 // A connection turned away before a word (the server's or an address's share of connections):
 // said as that, at once, and not as a blocked port after ten seconds.
 {
-  server(() => null);
+  server(() => null, () => true);
   const began = performance.now();
   const e = await connect(kit, "/", { timeout: 2 }).then(() => null, (e) => e);
   assert.match(e?.message ?? "", /did not take the connection/);
   assert.equal(e.code, "refused");
   assert.ok(performance.now() - began < 500);
+}
+
+// ── a seat that is kept ──────────────────────────────────────────────────────────────────────
+const token = "00112233445566778899aabbccddeeff";
+const kept = (hold) => ({ seat: 2, room: "abcd", token, hold });
+
+// The line drops; the page dials again with its token and is back in its seat, in the same
+// match, on a client that starts afresh (the server tells it everything again).
+{
+  const made = server(() => kept(5));
+  const { match, seen } = await playing({ room: "" });
+  const [instances, received] = [wasm.made, wasm.received];
+  made[0].cut();
+  await wait(600);
+  assert.equal(made.length, 2, "the page did not dial again");
+  assert.deepEqual(made[1].heard[0], { rules: kit.rules, room: "abcd", seat: 2, token });
+  assert.ok(match.open && !match.away && !made[1].shut);
+  assert.deepEqual([seen.away, seen.back, seen.ended], [1, 1, []]);
+  assert.equal(wasm.made, instances + 1, "the old client was kept for a line that starts again");
+  // It hears the match on the new line, and nothing more from the old.
+  made[1].datagram(new Uint8Array(3));
+  made[0].datagram(new Uint8Array(3));
+  await wait(20);
+  assert.equal(wasm.received, received + 1);
+  // And the new line is a line like the first: it can drop and be taken back too, or be told
+  // goodbye, which is an ending and is not dialled past.
+  made[1].cut();
+  await wait(600);
+  assert.deepEqual([made.length, seen.away, seen.back], [3, 2, 2]);
+  made[2].tell({ bye: "the server is stopping", code: "stopping" });
+  await wait(600);
+  assert.deepEqual(seen.ended, [["the server is stopping", "stopping"]]);
+  assert.equal(made.length, 3, "a goodbye was dialled past");
+}
+// The way back is down for a while (connections refused, no answer): the page keeps trying,
+// and is back as soon as there is one. A bad line delays it; it does not end the match.
+{
+  const made = server(() => kept(5), (n) => n === 1 || n === 2);
+  const { match, seen } = await playing();
+  made[0].cut();
+  await wait(1500);
+  assert.equal(made.length, 4, `dialled ${made.length - 1} times`);
+  assert.ok(match.open && !match.away);
+  assert.deepEqual([seen.away, seen.back, seen.ended], [1, 1, []]);
+}
+// The seat was given up before the page got back: it ends, once, in the server's words.
+{
+  const made = server((_, n) => (n === 0 ? kept(5) : { error: "your seat was not kept: you were away too long", code: "seat_gone" }));
+  const { seen } = await playing();
+  made[0].cut();
+  await wait(600);
+  assert.deepEqual(seen.ended, [["your seat was not kept: you were away too long", "lost"]]);
+  await wait(600);
+  assert.equal(made.length, 2, "a final answer was dialled past");
+}
+// Nothing answers for the whole hold: the page gives up when the hold is over, and not before.
+{
+  const made = server(() => kept(1), (n) => n > 0);
+  const { match, seen } = await playing();
+  made[0].cut();
+  await wait(700);
+  assert.ok(match.open && match.away && seen.ended.length === 0, "given up inside the hold");
+  await wait(700);
+  assert.deepEqual(seen.ended, [["the connection was lost", "lost"]]);
+  const tried = made.length;
+  assert.ok(tried > 2, "it tried once and waited");
+  await wait(600);
+  assert.equal(made.length, tried, "it went on dialling for a seat that is gone");
+}
+// Leaving on purpose: said to the server, so the seat is not kept; and never dialled again.
+{
+  const made = server(() => kept(5));
+  const { match, seen } = await playing();
+  match.close();
+  await wait(600);
+  assert.deepEqual(made[0].heard[1], { leave: true });
+  assert.ok(made[0].shut && made.length === 1 && seen.away === 0);
+  assert.deepEqual(seen.ended, []);
 }
 console.log("the page's line: ok");
 process.exit(0);

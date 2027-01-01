@@ -76,6 +76,9 @@ what you want to play. [`AGENTS.md`](AGENTS.md) tells it the rules.
 - **Presses and events arrive once, in order**, however many packets are lost.
   A page that answered nothing for so long that the server stopped keeping
   events for it is told how many it missed; nobody is dropped for it.
+- **A dropped line needn't end a match.** A game that sets `HOLD_SECS` keeps a
+  player's seat that long after their line goes: their page dials again and
+  they are back in it, as they were. (Off unless the game asks.)
 - **Small.** Tag's game and netcode are 54 KB gzipped. Watching 23 others move
   is about 5 KB/s.
 - **Quick.** A room allocates nothing once it's made. 200 bots in nine rooms on

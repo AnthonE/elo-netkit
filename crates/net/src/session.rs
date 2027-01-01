@@ -11,7 +11,7 @@ use wtransport::error::ConnectionError;
 use wtransport::{Connection, SendStream, VarInt};
 
 use crate::counts::{ServerCounts, up};
-use crate::rooms::{Full, Handle, Rooms, Seating, Tide};
+use crate::rooms::{Full, Handle, Rooms, Sat, Seating, Tide, Token};
 
 /// How long someone has to say hello, and how much they may say.
 const HELLO: Duration = Duration::from_secs(5);
@@ -57,15 +57,48 @@ impl Refused {
     }
 }
 
-/// Tells the room they've gone, however this ends.
+/// Said to someone who asks for a seat back that is not kept for them: they were away longer
+/// than seats are kept, or the server has been started again since.
+const SEAT_GONE: &str = "your seat was not kept: you were away too long";
+
+/// Tells the room their line has ended, however this ends.
 struct Seated {
     room: Handle,
     who: Seating,
+    /// What takes the seat back, if seats are kept here.
+    token: Option<Token>,
+    /// Whether the seat is theirs no longer when the line ends: until they have been told they
+    /// have it (nobody could come back for a seat they never heard of), and once they say they
+    /// are leaving. Otherwise it is kept for them a while ([`Game::HOLD_SECS`]).
+    for_good: bool,
+}
+
+impl Seated {
+    /// Someone new to their seat: until they are [`told`](Self::told) of it, it is not kept.
+    fn new(room: Handle, (who, token): Sat) -> Self {
+        Self { room, who, token, for_good: true }
+    }
+
+    /// Someone back in a seat that was kept for them. If they never hear so it is kept again,
+    /// not given up: they know of it, and have its token still.
+    fn back(room: Handle, (who, token): Sat) -> Self {
+        Self { room, who, token, for_good: false }
+    }
+
+    /// They know of their seat, and how to take it back: from here it is kept if the line goes.
+    fn told(&mut self) {
+        self.for_good = false;
+    }
+
+    /// They said they are leaving: the seat is not kept for someone who will not be back.
+    fn leaving(&mut self) {
+        self.for_good = true;
+    }
 }
 
 impl Drop for Seated {
     fn drop(&mut self) {
-        self.room.leave(self.who);
+        self.room.leave(self.who, self.for_good);
     }
 }
 
@@ -122,7 +155,7 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     };
     // (Their end of the stream is kept to the session's end: let go of, it would tell them to
     // stop, and what they park on it is bounded by what it takes unread.)
-    let (mut tx, _rx, hello) = match hello {
+    let (mut tx, mut rx, hello) = match hello {
         Ok(Ok(hello)) => hello,
         Ok(Err(e)) => {
             up(&counts.hello_never_came);
@@ -143,6 +176,11 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     // A refusal is told in words, for the player, and by a code, for their page; and with how
     // long to wait where that is known. (A page reads all three: `web/netkit.js`.)
     let answer = match &seated {
+        // With a token, the seat is kept `hold` seconds if their line goes, and the token takes
+        // it back. (It is theirs alone: written to them here, and nowhere else.)
+        Ok(Seated { who, room, token: Some(token), .. }) => json!({
+            "seat": who.seat, "room": room.code, "token": token.hex(), "hold": rooms.hold.as_secs_f64(),
+        }),
         Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
         Err(Refused { why, code, retry: Some(secs) }) => json!({ "error": why, "code": code, "retry": secs }),
         Err(Refused { why, code, retry: None }) => json!({ "error": why, "code": code }),
@@ -169,11 +207,15 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
             anyhow::bail!("the hello's answer could not be written in {HELLO:?}");
         }
     }
-    let Ok(seated) = seated else {
+    let Ok(mut seated) = seated else {
         // Give the answer time to arrive before the line goes, and them time to hang up first.
         let _ = tokio::time::timeout(HELLO, line.closed()).await;
         return Ok(());
     };
+    seated.told();
+    // What they say after their hello: one thing, that they are leaving. (As much is read as
+    // that takes, and the rest left where it is.)
+    let (mut words, mut word, mut listening) = (Vec::new(), [0u8; 64], true);
 
     up(&counts.sessions_seated);
     let _playing = Playing::one(&rooms.playing);
@@ -205,6 +247,20 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
                 Ok(datagram) => datagram,
                 Err(why) => break ended(counts, &why),
             },
+            said = rx.read(&mut word), if listening => {
+                match said {
+                    Ok(Some(n)) if words.len() < HELLO_MOST => words.extend_from_slice(&word[..n]),
+                    _ => listening = false,
+                }
+                // Leaving on purpose (the page went to play elsewhere): the seat is not kept
+                // for someone who said they would not be back.
+                if words.windows(7).any(|w| w == b"\"leave\"") {
+                    seated.leaving();
+                    line.close(VarInt::from_u32(0), b"");
+                    break &counts.ended_by_player;
+                }
+                continue;
+            }
             changed = tide.changed() => {
                 // (The server itself gone, with no word: the same to whoever is playing.)
                 if changed.is_err() {
@@ -274,16 +330,38 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
         up(if old { &counts.hello_other_rules } else { &counts.hello_bad });
         return Err(Refused::new(OTHER_RULES, if old { "other_rules" } else { "bad_hello" }));
     }
+    let code = hello["room"].as_str().unwrap_or("").to_ascii_lowercase();
+    if code.len() > 24 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        up(&counts.hello_bad);
+        return Err(Refused::new("a room's code is letters, digits and dashes, 24 at most", "bad_hello"));
+    }
+    // Someone whose line went, back for the seat kept for them: theirs if they show its token.
+    // (While the server only waits to stop, too: they are one of those it waits for.)
+    if !hello["token"].is_null() {
+        if *rooms.tide.borrow() == Tide::Gone {
+            up(&counts.join_stopping);
+            return Err(Refused::new(STOPPING, "stopping"));
+        }
+        let asked = hello["token"].as_str().and_then(Token::parse).zip(hello["seat"].as_u64());
+        let Some((token, seat)) = asked else {
+            up(&counts.hello_bad);
+            return Err(Refused::new(SEAT_GONE, "bad_hello"));
+        };
+        let back = match rooms.get(&code) {
+            Some(room) => room.back(line.clone(), seat as usize, token).await.map(|sat| (room, sat)),
+            None => None,
+        };
+        let Some((room, sat)) = back else {
+            up(&counts.join_seat_gone);
+            return Err(Refused::new(SEAT_GONE, "seat_gone"));
+        };
+        return Ok(Seated::back(room, sat));
+    }
     // A server on its way out seats nobody new, and says so: the one thing a page can do about
     // it is ask again once it is back.
     if *rooms.tide.borrow() != Tide::Up {
         up(&counts.join_stopping);
         return Err(Refused::new("the server is stopping: try again in a moment", "stopping").retry(5));
-    }
-    let code = hello["room"].as_str().unwrap_or("").to_ascii_lowercase();
-    if code.len() > 24 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        up(&counts.hello_bad);
-        return Err(Refused::new("a room's code is letters, digits and dashes, 24 at most", "bad_hello"));
     }
     // One may fill or close between being found and being joined: look again.
     for _ in 0..3 {
@@ -308,8 +386,8 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
             up(count);
             refused
         })?;
-        if let Some((room, who)) = room.join(line.clone()).await {
-            return Ok(Seated { room, who });
+        if let Some((room, sat)) = room.join(line.clone()).await {
+            return Ok(Seated::new(room, sat));
         }
     }
     up(&counts.join_room_full);
@@ -329,6 +407,30 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn a_seat_is_kept_at_a_lines_end_only_for_someone_who_knows_of_it_and_did_not_say_goodbye() {
+        let (room, mut left) = Handle::told_of_leaving();
+        let sat = || (Handle::sitting(3), None);
+        // Seated, and gone before they could be told: nobody could come back for that seat.
+        drop(Seated::new(room.clone(), sat()));
+        assert_eq!(left(), Some(true));
+        // Told, and then their line goes: kept.
+        let mut seated = Seated::new(room.clone(), sat());
+        seated.told();
+        drop(seated);
+        assert_eq!(left(), Some(false));
+        // Told, and then they say they are leaving: not kept.
+        let mut seated = Seated::new(room.clone(), sat());
+        seated.told();
+        seated.leaving();
+        drop(seated);
+        assert_eq!(left(), Some(true));
+        // Back for a seat kept for them, and gone again before they heard they had it: they
+        // have its token still, so it is kept again, and not given up as a newcomer's is.
+        drop(Seated::back(room.clone(), sat()));
+        assert_eq!((left(), left()), (Some(false), None));
+    }
 
     #[test]
     fn a_session_that_ends_is_counted_under_how_and_under_nothing_else() {

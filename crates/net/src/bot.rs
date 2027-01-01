@@ -16,6 +16,10 @@ pub struct Bot<G: Game> {
     pub client: Client<G>,
     pub seat: usize,
     pub room: String,
+    /// What takes the seat back if the line goes ([`back`](Self::back)), and for how many
+    /// seconds the server keeps it: `None` and 0 where seats are not kept.
+    pub token: Option<String>,
+    pub hold: f64,
     /// Set once the server has said it is stopping: in how many seconds.
     pub stopping: Option<u32>,
     /// The server's last word, once it has said it: its code and its reason.
@@ -32,6 +36,26 @@ impl<G: Game> Bot<G> {
     /// Takes a seat at `host:port`. `cert` is the server's own certificate's hash
     /// (`netkit.json`'s `cert`), or `None` for one a browser would trust.
     pub async fn join(host: &str, port: u16, cert: Option<&str>, room: &str) -> anyhow::Result<Self> {
+        let hello = json!({ "rules": format!("{:016x}", rules::<G>()), "room": room });
+        Self::hello(host, port, cert, hello).await
+    }
+
+    /// Takes back the `seat` in `room` that was this player's, on a new line, with the `token`
+    /// they were given when they sat down: the same player in the game, told everything again.
+    pub async fn back(
+        host: &str,
+        port: u16,
+        cert: Option<&str>,
+        room: &str,
+        seat: usize,
+        token: &str,
+    ) -> anyhow::Result<Self> {
+        let rules = format!("{:016x}", rules::<G>());
+        Self::hello(host, port, cert, json!({ "rules": rules, "room": room, "seat": seat, "token": token }))
+            .await
+    }
+
+    async fn hello(host: &str, port: u16, cert: Option<&str>, hello: Value) -> anyhow::Result<Self> {
         crate::install_crypto();
         let pin = cert.map(unhex).transpose()?;
         let build = |bind| -> anyhow::Result<ClientConfig> {
@@ -50,7 +74,6 @@ impl<G: Game> Bot<G> {
         };
         let line = endpoint.connect(format!("https://{host}:{port}{}", crate::endpoint::PATH)).await?;
         let (mut tx, mut rx) = line.open_bi().await?.await?;
-        let hello = json!({ "rules": format!("{:016x}", rules::<G>()), "room": room });
         tx.write_all(format!("{hello}\n").as_bytes()).await?;
         let (mut said, mut buf) = (Vec::new(), [0u8; 256]);
         while !said.contains(&b'\n') {
@@ -67,6 +90,8 @@ impl<G: Game> Bot<G> {
             client: Client::new(),
             seat,
             room,
+            token: answer["token"].as_str().map(str::to_string),
+            hold: answer["hold"].as_f64().unwrap_or(0.0),
             stopping: None,
             bye: None,
             line,
@@ -76,8 +101,20 @@ impl<G: Game> Bot<G> {
         })
     }
 
-    /// Leaves, as a player who closes the page: the line is closed, and the server hears of it.
-    pub async fn leave(self) {
+    /// Leaves, and says so first, as a page does that goes to play elsewhere: the seat is free
+    /// at once, and not kept as it would be for a line that went.
+    pub async fn leave(mut self) {
+        let said = async {
+            self.said.0.write_all(b"{\"leave\":true}\n").await?;
+            self.said.0.finish().await
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), said).await;
+        self.cut().await;
+    }
+
+    /// The line goes with no word, as one that is lost. (Or a page that is closed: the server
+    /// cannot tell the two apart, and keeps the seat for either where seats are kept.)
+    pub async fn cut(self) {
         self.line.close(0u32.into(), b"");
         // (Its closing is sent by the connection's own task: a moment for that.)
         tokio::time::sleep(Duration::from_millis(50)).await;

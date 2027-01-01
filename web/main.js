@@ -155,6 +155,8 @@ async function play(online) {
       say(`${why[0].toUpperCase()}${why.slice(1)}. Playing here instead.`);
       play(false);
     };
+    next.onaway = () => say("The line dropped. Getting your seat back…");
+    next.onback = () => say("Back in your seat.");
     next.onstopping = (why, seconds) => say(`${why[0].toUpperCase()}${why.slice(1)} in ${seconds} s.`);
     $("play").textContent = online ? "Play here with bots" : "Play online";
   } catch (e) {

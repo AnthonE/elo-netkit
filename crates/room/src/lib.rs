@@ -31,8 +31,9 @@ pub struct Stats {
     pub bytes: u64,
     pub records: u64,
     /// Events there was no room to keep: for a player with [`OUTBOX`] waiting already (one who
-    /// has answered nothing for a long while), or past what one step may tell. Each is counted
-    /// for every player it was for, and each of them is told how many they missed.
+    /// has answered nothing for a long while), past what one step may tell, or while their seat
+    /// was kept for them with no line to hear on ([`Room::hold`]). Each is counted for every
+    /// player it was for, and each of them is told how many they missed.
     pub events_dropped: u64,
     /// Times a player was told they missed events: once for each run of them.
     pub event_gaps: u64,
@@ -66,6 +67,10 @@ pub struct Stats {
 
 struct Seat<G: Game> {
     who: Option<Who>,
+    /// Kept for a player whose line has gone ([`Room::hold`]): stepped, and sent nothing.
+    away: bool,
+    /// Events they would have heard meanwhile: they are told how many when they are back.
+    unheard: u32,
     inputs: Inputs<G>,
     replica: Replica<G>,
 }
@@ -190,7 +195,13 @@ impl<G: Game> Room<G> {
             tick: 0,
             bots,
             seats: (0..G::SEATS)
-                .map(|_| Seat { who: None, inputs: Inputs::default(), replica: Replica::new() })
+                .map(|_| Seat {
+                    who: None,
+                    away: false,
+                    unheard: 0,
+                    inputs: Inputs::default(),
+                    replica: Replica::new(),
+                })
                 .collect(),
             held: vec![G::Input::default(); G::SEATS],
             events: Events::with_room_for(EVENTS_A_STEP).for_seats(G::SEATS),
@@ -206,6 +217,7 @@ impl<G: Game> Room<G> {
 
     fn sit(&mut self, seat: usize, who: Who) {
         self.seats[seat].who = Some(who);
+        (self.seats[seat].away, self.seats[seat].unheard) = (false, 0);
         self.game.join(seat, who);
     }
 
@@ -229,6 +241,7 @@ impl<G: Game> Room<G> {
         }
         self.game.leave(seat);
         self.seats[seat].who = None;
+        (self.seats[seat].away, self.seats[seat].unheard) = (false, 0);
         // What they did a few ticks ahead goes with them, or whoever sits here next does it.
         self.seats[seat].inputs = Inputs::default();
         if self.bots {
@@ -236,10 +249,47 @@ impl<G: Game> Room<G> {
         }
     }
 
+    /// The player in `seat` has lost their line, and the seat is kept for them: they stay in
+    /// the game (it is told nothing), stepped with what [`Game::stand_in`] makes of their last
+    /// input, and nothing is made to send them. Then [`back`](Self::back), or
+    /// [`leave`](Self::leave) when they have been waited for long enough: that is the caller's
+    /// clock, a room has none.
+    pub fn hold(&mut self, seat: usize) {
+        let s = &mut self.seats[seat];
+        if s.who == Some(Who::Person) {
+            s.away = true;
+        }
+    }
+
+    /// The player in `seat` is on a new line (whether or not the seat was on
+    /// [`hold`](Self::hold)): everything is told again from the start, as to a page that knows
+    /// nothing, and the count of what they did not hear while away goes first
+    /// ([`Game::retell`] follows it). What they are in the game is as they left it. False if
+    /// nobody holds that seat.
+    pub fn back(&mut self, seat: usize) -> bool {
+        let s = &mut self.seats[seat];
+        if s.who != Some(Who::Person) {
+            return false;
+        }
+        // A new page counts its acts from the start, and acks nothing of the old one's.
+        s.inputs = Inputs::default();
+        s.replica.reset();
+        if s.unheard > 0 {
+            s.replica.miss(s.unheard, &mut self.stats);
+        }
+        (s.away, s.unheard) = (false, 0);
+        true
+    }
+
+    /// Whether `seat` is kept for a player whose line has gone.
+    pub fn away(&self, seat: usize) -> bool {
+        self.seats[seat].away
+    }
+
     /// A datagram from the player in `seat`, which came at `now_us`.
     pub fn receive(&mut self, seat: usize, bytes: &[u8], now_us: u64) -> Result<(), DecodeError> {
         let s = &mut self.seats[seat];
-        if s.who != Some(Who::Person) {
+        if s.who != Some(Who::Person) || s.away {
             return Ok(());
         }
         let p = InputPacket::<G::Input, G::Act>::decode(bytes).inspect_err(|_| self.stats.malformed += 1)?;
@@ -282,12 +332,22 @@ impl<G: Game> Room<G> {
                     && to.is_none_or(|t| t == k)
                     && let Some(e) = self.game.hears(k, e)
                 {
-                    s.replica.event(next, &e, &mut self.stats);
+                    // Nothing is kept for someone with no line to hear it on: it is counted,
+                    // and they are told the count when they are back.
+                    if s.away {
+                        s.unheard = s.unheard.saturating_add(1);
+                    } else {
+                        s.replica.event(next, &e, &mut self.stats);
+                    }
                 }
             }
         }
         for (k, s) in self.seats.iter_mut().enumerate() {
             if s.who != Some(Who::Person) {
+                continue;
+            }
+            if s.away {
+                s.unheard = s.unheard.saturating_add(self.events.lost_for(k));
                 continue;
             }
             // Past what a step may tell, each player missed what was told to them or to all: one
@@ -318,7 +378,8 @@ impl<G: Game> Room<G> {
     /// Hands `emit` what each player is sent after a step: a seat, and a datagram for it.
     pub fn send(&mut self, now_us: u64, emit: &mut dyn FnMut(usize, &[u8])) {
         for (k, s) in self.seats.iter_mut().enumerate() {
-            if s.who != Some(Who::Person) {
+            // (Nobody on a seat's line: nothing is made for it.)
+            if s.who != Some(Who::Person) || s.away {
                 continue;
             }
             self.game.view(k, &mut View::new(&mut self.slate));
@@ -348,7 +409,7 @@ impl<G: Game> Room<G> {
         self.seats[seat].who
     }
 
-    /// People in the room.
+    /// People in the room, those whose seats are kept for them among them.
     pub fn people(&self) -> usize {
         self.seats.iter().filter(|s| s.who == Some(Who::Person)).count()
     }

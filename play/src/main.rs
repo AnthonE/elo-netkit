@@ -30,6 +30,8 @@ options
   --rooms-per-address N   the most rooms opened from one address (2, and never over half)
   --grace SECS       asked to stop (Ctrl-C, SIGTERM) with players in: how long their matches go
                      on, told and with nobody new seated (5; 0 closes every line at once)
+  --hold SECS        how long a seat is kept for a player whose line has gone, if not the
+                     game's own HOLD_SECS (0: a lost line is a leave)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -81,6 +83,11 @@ fn play(args: &[String]) -> anyhow::Result<()> {
                 let secs: f64 = value()?.parse().context("--grace is a number of seconds")?;
                 ensure!(secs.is_finite() && (0.0..=86_400.0).contains(&secs), "--grace is 0 to 86400");
                 c.grace = Duration::from_secs_f64(secs);
+            }
+            "--hold" => {
+                let secs: f64 = value()?.parse().context("--hold is a number of seconds")?;
+                ensure!(secs.is_finite() && (0.0..=3_600.0).contains(&secs), "--hold is 0 to 3600");
+                c.hold = Some(Duration::from_secs_f64(secs));
             }
             "--no-bots" => c.bots = false,
             "--no-build" => build = false,

@@ -28,6 +28,13 @@
 // words when it refused ("that room is full"); `error.code` is then its code ("room_full",
 // "server_full", "address_rooms", "not_answering", "stopping", "other_rules") and `error.retry`
 // the seconds to wait before asking again, when the server knows.
+//
+// A game that keeps seats (`HOLD_SECS` in its `impl Game`) gets its player back after a line
+// that dropped: the page dials again by itself, for as long as the seat is kept, and takes the
+// seat back with the token it was given. The match object is the same one throughout, and what
+// `frame()` returns goes on from where the server has it: `match.away` is true meanwhile,
+// `match.onaway(seconds)` and `match.onback()` say when. `onend` comes only if the seat could not
+// be had back in time. `match.close()` leaves for good: that seat is not kept.
 
 const now = () => performance.now() / 1000;
 
@@ -98,7 +105,7 @@ function by(until, what, late) {
  * UDP port that is blocked, or a server that is up and stuck, answers nothing, and a browser left
  * to itself waits on that for as long as it likes.
  */
-export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
+export async function dial(kit, url = "/", { room = "", timeout = DIAL, seat, token } = {}) {
   if (!("WebTransport" in globalThis)) throw new Error("this browser can't play online (no WebTransport)");
   const until = now() + timeout;
   const asking = new AbortController();
@@ -140,7 +147,8 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
     const w = hello.writable.getWriter();
     const say = (words) => w.write(new TextEncoder().encode(JSON.stringify(words) + "\n"));
     // (Not waited on: a server that takes nothing is the deadline's to find, below.)
-    say({ rules: kit.rules, room }).catch(() => {});
+    // (With a token: for the seat that was this page's, and is kept for it.)
+    say(token ? { rules: kit.rules, room, seat, token } : { rules: kit.rules, room }).catch(() => {});
     const said = lines(hello.readable);
     const answer = JSON.parse(
       (await by(
@@ -166,49 +174,102 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL } = {}) {
  * (ten, unless you say), or this throws an error that says why not.
  */
 export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}) {
-  const { wt, answer, said } = await dial(kit, url, { room, timeout });
-  const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
-  const line = {
-    // Never waits: a datagram there is no room for is one the next will cover.
-    send: (b) => void (out.desiredSize > 0 && out.write(b).catch(() => {})),
-    close: () => wt.close(),
+  const first = await dial(kit, url, { room, timeout });
+  const { seat, room: code, token, hold = 0 } = first.answer;
+  const match = await Match.on(kit, null, { seat, room: code, where: "online" });
+
+  /** Puts the match on a line that has just been dialled. */
+  const take = ({ wt, said, say, done }) => {
+    const out = wt.datagrams.writable?.getWriter?.() ?? wt.datagrams.createWritable().getWriter();
+    wt.datagrams.outgoingHighWaterMark = 8;
+    const line = {
+      // Never waits: a datagram there is no room for is one the next will cover.
+      send: (b) => void (out.desiredSize > 0 && out.write(b).catch(() => {})),
+      // Leaving on purpose is said first, so the seat is not kept for someone who won't be
+      // back; then the line is closed, heard or not.
+      close: () => {
+        const hang = () => {
+          try {
+            wt.close();
+          } catch {}
+        };
+        say({ leave: true }).then(done).catch(() => {});
+        setTimeout(hang, 250);
+      },
+    };
+    match.line = line;
+    (async () => {
+      const r = wt.datagrams.readable.getReader();
+      for (;;) {
+        const { value, done } = await r.read();
+        if (done) break;
+        if (match.line === line) match.receive(value);
+      }
+    })().catch(() => {});
+    // What the server says after its answer comes on the same stream: that it is stopping, and
+    // its last word before it closes the line. (Why a connection was closed, a browser tells no
+    // page: without these every ending would read as a line that was lost.)
+    (async () => {
+      for (let words; (words = await said()) !== null; ) {
+        let word;
+        try {
+          word = JSON.parse(words);
+        } catch {
+          continue;
+        }
+        if (match.line !== line) return;
+        if (word.stopping) {
+          match.stopping = { why: word.stopping, at: now() + (word.in ?? 0) };
+          if (match.open) match.onstopping?.(word.stopping, word.in ?? 0);
+        }
+        if (word.bye) {
+          match.ended(word.bye, word.code ?? "closed");
+          // Heard: hanging up spares the server its wait for us.
+          return wt.close();
+        }
+      }
+    })().catch(() => {});
+    const gone = (why) => {
+      if (match.line !== line || !match.open) return;
+      // The line went with no word from the server. If the seat is kept, it is taken back.
+      if (token && hold > 0) again();
+      else match.ended(why, "lost");
+    };
+    wt.closed.then(
+      (c) => gone(c?.reason || "the server closed the match"),
+      () => gone("the connection was lost"),
+    );
   };
-  wt.datagrams.outgoingHighWaterMark = 8;
-  const match = await Match.on(kit, line, { seat: answer.seat, room: answer.room, where: "online" });
-  (async () => {
-    const r = wt.datagrams.readable.getReader();
-    for (;;) {
-      const { value, done } = await r.read();
-      if (done) break;
-      match.receive(value);
-    }
-  })().catch(() => {});
-  // What the server says after its answer comes on the same stream: that it is stopping, and
-  // its last word before it closes the line. (Why a connection was closed, a browser tells no
-  // page: without these every ending would read as a line that was lost.)
-  (async () => {
-    for (let line; (line = await said()) !== null; ) {
-      let word;
+
+  /** Dials again for the seat that is kept, until it is had or the hold is over. */
+  const again = async () => {
+    const until = now() + hold;
+    match.away = true;
+    match.onaway?.(hold);
+    for (let pause = 0.25; match.open && now() < until; pause = Math.min(pause * 2, 2)) {
       try {
-        word = JSON.parse(line);
-      } catch {
-        continue;
+        const next = await dial(kit, url, { room: code, seat, token, timeout: Math.min(DIAL, until - now()) });
+        if (!match.open) return void next.wt.close();
+        // The server tells it all again from the start, to a client that knows nothing: so
+        // that is what it is given. What was drawn stays up until the new one has caught up.
+        await match.renew(kit);
+        take(next);
+        match.away = false;
+        match.onback?.();
+        return;
+      } catch (e) {
+        // An answer that is a refusal is final: the seat was given up, or the server is
+        // stopping. No answer at all is a line still down: try again while there is time.
+        if (e.code && e.code !== "refused" && e.code !== "not_answering") {
+          return match.ended(e.message, e.code === "seat_gone" ? "lost" : e.code);
+        }
       }
-      if (word.stopping) {
-        match.stopping = { why: word.stopping, at: now() + (word.in ?? 0) };
-        if (match.open) match.onstopping?.(word.stopping, word.in ?? 0);
-      }
-      if (word.bye) {
-        match.ended(word.bye, word.code ?? "closed");
-        // Heard: hanging up spares the server its wait for us.
-        return wt.close();
-      }
+      await new Promise((ok) => setTimeout(ok, Math.max(0, Math.min(pause, until - now())) * 1000));
     }
-  })().catch(() => {});
-  wt.closed.then(
-    (c) => match.ended(c?.reason || "the server closed the match", "lost"),
-    () => match.ended("the connection was lost", "lost"),
-  );
+    match.ended("the connection was lost", "lost");
+  };
+
+  take(first);
   return match;
 }
 
@@ -217,7 +278,7 @@ class Match {
   static async on(kit, line, about) {
     const m = new Match();
     Object.assign(m, await open(kit.module), about, { line, open: true, onend: null, onmissed: null });
-    Object.assign(m, { onstopping: null, stopping: null });
+    Object.assign(m, { onstopping: null, stopping: null, away: false, onaway: null, onback: null });
     m.eventsMissed = 0;
     m.things = new Map();
     m.me = null;
@@ -236,7 +297,7 @@ class Match {
     this.#write(schema.input, held);
     if (nk.nk_update(t)) {
       const n = nk.nk_packet(t);
-      if (n) {
+      if (n && !this.away) {
         this.stats.bytesOut += n;
         this.line.send(this.bytes().slice(0, n));
       }
@@ -276,6 +337,12 @@ class Match {
     return !!this.nk.nk_act();
   }
 
+  /** A new client for the same match: for a seat taken back on a new line. */
+  async renew(kit) {
+    Object.assign(this, await open(kit.module));
+    this.eventsMissed = 0;
+  }
+
   /** How the connection is doing. */
   health() {
     this.nk.nk_health();
@@ -290,9 +357,10 @@ class Match {
     };
   }
 
+  /** Leaves the match, for good. */
   close() {
     this.open = false;
-    this.line.close();
+    this.line?.close();
   }
 
   receive(b) {

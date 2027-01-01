@@ -74,6 +74,9 @@ pub trait Line: Send + 'static {
     /// can't go now (too big for the path, no room for it) is one lost, which the room counts by
     /// its cause, and the next covers it.
     fn send(&self, datagram: &[u8]) -> Sent;
+
+    /// Closes it: the player it was has taken their seat to another.
+    fn close(&self) {}
 }
 
 impl Line for Connection {
@@ -92,6 +95,10 @@ impl Line for Connection {
             Err(SendDatagramError::NotConnected) => Sent::Gone,
         }
     }
+
+    fn close(&self) {
+        Connection::close(self, 3u32.into(), b"your seat is on another line now");
+    }
 }
 
 /// A seat, and which of its sittings: whoever sat there before, or sits there after, is another.
@@ -102,12 +109,73 @@ pub struct Seating {
     sitting: u32,
 }
 
+/// What proves a seat is theirs to whoever was given it: sixteen bytes from the operating
+/// system, told to the player alone when they sit down, and shown again to take the seat back on
+/// a new line while it is kept ([`Game::HOLD_SECS`]). It is the whole of the proof, so it is
+/// never logged (it does not print), never served, and gone with the sitting it was for. Kept
+/// as it is and only in memory: nothing outlives the process that a copy could be taken from.
+#[derive(Clone, Copy)]
+pub struct Token([u8; 16]);
+
+impl Token {
+    fn draw(random: Source) -> Option<Self> {
+        let mut b = [0; 16];
+        random(&mut b).then_some(Self(b))
+    }
+
+    /// As it is told to a player.
+    pub fn hex(&self) -> String {
+        crate::hex(&self.0)
+    }
+
+    /// One a player showed, if it is the shape of one.
+    pub fn parse(hex: &str) -> Option<Self> {
+        let mut b = [0; 16];
+        if hex.len() != 32 || !hex.is_ascii() {
+            return None;
+        }
+        for (k, b) in b.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).ok()?;
+        }
+        Some(Self(b))
+    }
+
+    /// Whether they are the same, in the same time whichever byte differs.
+    fn same(&self, other: &Self) -> bool {
+        self.0.iter().zip(&other.0).fold(0, |d, (a, b)| d | (a ^ b)) == 0
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+/// A seat given: which, and the token to take it back with, if seats are kept here.
+pub type Sat = (Seating, Option<Token>);
+
 /// Who comes and who goes. These have a lane of their own, which takes every one: a leave lost
 /// behind a crowd of datagrams would leave its seat taken by nobody for good. (It holds at most a
 /// few a connection, and the server takes only so many of those: `admit`.)
 enum Door<L: Line> {
-    Join { line: L, answer: oneshot::Sender<Option<Seating>> },
-    Leave(Seating),
+    Join {
+        line: L,
+        answer: oneshot::Sender<Option<Sat>>,
+    },
+    /// Someone on a new line, for the seat they say is theirs.
+    Back {
+        line: L,
+        seat: usize,
+        token: Token,
+        answer: oneshot::Sender<Option<Sat>>,
+    },
+    /// Their line ended. `for_good`: they said they were leaving, or never knew they had sat
+    /// down, so the seat is not kept for them.
+    Leave {
+        who: Seating,
+        for_good: bool,
+    },
 }
 
 /// A datagram from a player.
@@ -262,9 +330,41 @@ impl<L: Line> Handle<L> {
         }
     }
 
-    /// `who` has gone. However full the room's hands are, it hears this.
-    pub fn leave(&self, who: Seating) {
-        let _ = self.door.send(Door::Leave(who));
+    /// `who`'s line has ended. However full the room's hands are, it hears this. Their seat is
+    /// kept for them a while if seats are ([`Game::HOLD_SECS`]), unless it ended `for_good`:
+    /// they said they were leaving, or were never told they had a seat.
+    pub fn leave(&self, who: Seating, for_good: bool) {
+        let _ = self.door.send(Door::Leave { who, for_good });
+    }
+
+    /// Takes `seat` back for whoever shows its `token`, on `line`: the same seat and the same
+    /// player in the game, on a new sitting. `None` if the seat is not kept for that token (it
+    /// never was, or was and has been given up), or the room has closed. Given up on before the
+    /// room answers, the seat goes back to being kept.
+    pub async fn back(&self, line: L, seat: usize, token: Token) -> Option<Sat> {
+        let (answer, sat) = oneshot::channel();
+        self.door.send(Door::Back { line, seat, token, answer }).ok()?;
+        let mut asked = Asked { room: self, seat: sat, answered: false, for_good: false };
+        let who = (&mut asked.seat).await.ok().flatten();
+        asked.answered = true;
+        who
+    }
+}
+
+#[cfg(test)]
+impl Handle {
+    /// A room with nobody behind it, and what it is told of each leave (`for_good`), in order:
+    /// for the session's tests.
+    pub(crate) fn told_of_leaving() -> (Self, impl FnMut() -> Option<bool>) {
+        let (room, mail) = Self::lanes("test".into(), true, None, Arc::default());
+        (room, move || match mail.door.try_recv() {
+            Ok(Door::Leave { for_good, .. }) => Some(for_good),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn sitting(seat: usize) -> Seating {
+        Seating { seat, sitting: 1 }
     }
 }
 
@@ -283,12 +383,12 @@ impl<L: Line> Kept<L> {
 
     /// Seats them, or `None` if the room filled up or closed meanwhile. Given up on before the
     /// room answers, a seat it gives all the same is given back.
-    pub async fn join(self, line: L) -> Option<(Handle<L>, Seating)> {
+    pub async fn join(self, line: L) -> Option<(Handle<L>, Sat)> {
         let (answer, seat) = oneshot::channel();
         if self.room.door.send(Door::Join { line, answer }).is_err() {
             return None;
         }
-        let mut asked = Asked { room: &self.room, seat, answered: false };
+        let mut asked = Asked { room: &self.room, seat, answered: false, for_good: true };
         let who = (&mut asked.seat).await.ok().flatten();
         asked.answered = true;
         who.map(|who| (self.room.clone(), who))
@@ -305,8 +405,11 @@ impl<L: Line> Drop for Kept<L> {
 /// answer may already be on its way to nobody.
 struct Asked<'a, L: Line> {
     room: &'a Handle<L>,
-    seat: oneshot::Receiver<Option<Seating>>,
+    seat: oneshot::Receiver<Option<Sat>>,
     answered: bool,
+    /// Whether a seat given all the same is given up (a newcomer's), or kept as it was (one
+    /// being taken back: its player still has the token).
+    for_good: bool,
 }
 
 impl<L: Line> Drop for Asked<'_, L> {
@@ -317,8 +420,8 @@ impl<L: Line> Drop for Asked<'_, L> {
         // From here the room can't answer (it takes the seat back itself when it tries); an
         // answer it had already given is read here, and the seat given back.
         self.seat.close();
-        if let Ok(Some(who)) = self.seat.try_recv() {
-            self.room.leave(who);
+        if let Ok(Some((who, _))) = self.seat.try_recv() {
+            self.room.leave(who, self.for_good);
         }
     }
 }
@@ -369,6 +472,9 @@ pub struct Rooms<G: Game> {
     /// Whether this machine's own address is let off that.
     loopback_excepted: bool,
     bots: bool,
+    /// How long a seat is kept for a player whose line has gone ([`Game::HOLD_SECS`], unless
+    /// the server was told otherwise).
+    pub hold: Duration,
     /// Where seeds and names are drawn: the operating system.
     random: Source,
     /// What the server counts: every room adds its own to it.
@@ -400,6 +506,7 @@ impl<G: Game> Rooms<G> {
             share: (limits.rooms_per_address as usize).min(most.div_ceil(2)).max(1),
             loopback_excepted: limits.loopback_excepted,
             bots,
+            hold: Duration::from_secs(u64::from(G::HOLD_SECS)),
             random,
             counts: Arc::default(),
             tide: Arc::new(watch::channel(Tide::Up).0),
@@ -509,7 +616,7 @@ impl<G: Game> Rooms<G> {
 
     fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
         let (handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
-        let (g, bots) = (handle.gauge.clone(), self.bots);
+        let (g, bots, hold, random) = (handle.gauge.clone(), self.bots, self.hold, self.random);
         up(&self.counts.server.rooms_opened);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be, and counted by how it ended: a
@@ -524,7 +631,7 @@ impl<G: Game> Rooms<G> {
                 }
             }
             let _over = Over(g.clone());
-            let table = Table::<G, Connection>::new(Room::new(seed, bots));
+            let table = Table::<G, Connection>::keeping(Room::new(seed, bots), hold, random);
             g.made();
             run(table, &mail, &g, EMPTY);
         };
@@ -534,6 +641,12 @@ impl<G: Game> Rooms<G> {
             handle.gauge.over.store(true, Ordering::Release);
         }
         handle
+    }
+
+    /// The room called `code`, if there is one: nobody is kept a seat in it, and none is opened.
+    pub fn get(&self, code: &str) -> Option<Handle> {
+        let open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.rooms.get(code).filter(|r| !r.gauge.over.load(Ordering::Acquire)).cloned()
     }
 
     pub fn list(&self) -> Vec<Handle> {
@@ -618,18 +731,35 @@ struct Table<G: Game, L: Line> {
     sittings: Vec<u32>,
     /// Seats whose lines were found gone while sending to them.
     gone: Vec<bool>,
+    /// How long a seat is kept for a player whose line has gone. Nothing: it is freed at once.
+    hold: Duration,
+    random: Source,
+    /// The token each seat's player was given, while it is theirs.
+    tokens: Vec<Option<Token>>,
+    /// Seats kept for players whose lines have gone, and until when.
+    kept: Vec<Option<Instant>>,
     /// What the room had counted when its counts were last brought up to date outside it.
     told: Stats,
     began: Instant,
 }
 
 impl<G: Game, L: Line> Table<G, L> {
+    #[cfg(test)]
     fn new(room: Room<G>) -> Self {
+        Self::keeping(room, Duration::from_secs(u64::from(G::HOLD_SECS)), os)
+    }
+
+    /// A table whose seats are kept for `hold` after their lines go, with tokens from `random`.
+    fn keeping(room: Room<G>, hold: Duration, random: Source) -> Self {
         Self {
             room,
             lines: (0..G::SEATS).map(|_| None).collect(),
             sittings: vec![0; G::SEATS],
             gone: vec![false; G::SEATS],
+            hold,
+            random,
+            tokens: vec![None; G::SEATS],
+            kept: vec![None; G::SEATS],
             told: Stats::default(),
             began: Instant::now(),
         }
@@ -653,18 +783,30 @@ impl<G: Game, L: Line> Table<G, L> {
                     let who = self.room.join().map(|seat| {
                         self.sittings[seat] = self.sittings[seat].wrapping_add(1);
                         self.lines[seat] = Some(line);
-                        Seating { seat, sitting: self.sittings[seat] }
+                        // With no token there is no taking a seat back, so none is kept: if the
+                        // operating system gives no randomness, a lost line is a leave, as ever.
+                        self.tokens[seat] = if self.hold.is_zero() { None } else { Token::draw(self.random) };
+                        (Seating { seat, sitting: self.sittings[seat] }, self.tokens[seat])
                     });
                     gauge.add(if who.is_some() { |c| &c.seated } else { |c| &c.found_full }, 1);
                     // Counted before they are told, so the seat kept for them is never neither.
                     gauge.people.store(self.room.people(), Ordering::Release);
                     if answer.send(who).is_err()
-                        && let Some(who) = who
+                        && let Some((who, _)) = who
                     {
-                        self.leave(who, gauge); // they left while they waited
+                        self.leave(who, true, Instant::now(), gauge); // they left while they waited
                     }
                 }
-                Ok(Door::Leave(who)) => self.leave(who, gauge),
+                Ok(Door::Back { line, seat, token, answer }) => {
+                    let who = self.back(line, seat, &token, gauge);
+                    if answer.send(who).is_err()
+                        && let Some((who, _)) = who
+                    {
+                        // Gone again before they heard: kept again, for whoever has the token.
+                        self.leave(who, false, Instant::now(), gauge);
+                    }
+                }
+                Ok(Door::Leave { who, for_good }) => self.leave(who, for_good, Instant::now(), gauge),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return false,
             }
@@ -682,20 +824,82 @@ impl<G: Game, L: Line> Table<G, L> {
         true
     }
 
-    /// `who` leaves, if they are still the one in their seat: a leave that comes after the seat
-    /// was freed and taken again is about someone who has already gone.
-    fn leave(&mut self, who: Seating, gauge: &Gauge) {
-        if self.sits(who) && self.lines[who.seat].is_some() {
-            self.room.leave(who.seat);
-            self.lines[who.seat] = None;
+    /// `who`'s line has ended, if they are still the one in their seat: word that comes after
+    /// the seat was freed and taken again is about someone who has already gone. The seat is
+    /// freed, or, if seats are kept here and it did not end `for_good`, kept for them from `now`.
+    fn leave(&mut self, who: Seating, for_good: bool, now: Instant, gauge: &Gauge) {
+        if !self.sits(who) {
+            return;
+        }
+        let seat = who.seat;
+        if self.lines[seat].take().is_some() {
+            if !for_good && self.keep(seat, now, gauge) {
+                return;
+            }
+            self.free(seat);
+            gauge.add(|c| &c.left, 1);
+        } else if for_good && self.kept[seat].is_some() {
+            // Already kept (the room found the line gone before this word of it came), and now
+            // known to have been meant: there is nobody to keep it for.
+            self.free(seat);
             gauge.add(|c| &c.left, 1);
         }
     }
 
+    /// Keeps `seat` for its player, whose line has just gone, if seats are kept here and they
+    /// have the token to take it back with. False if it is not kept.
+    fn keep(&mut self, seat: usize, now: Instant, gauge: &Gauge) -> bool {
+        if self.hold.is_zero() || self.tokens[seat].is_none() {
+            return false;
+        }
+        self.kept[seat] = Some(now + self.hold);
+        self.room.hold(seat);
+        gauge.add(|c| &c.seats_kept, 1);
+        true
+    }
+
+    /// `seat` is nobody's: its player has left the game, and its token opens nothing.
+    fn free(&mut self, seat: usize) {
+        self.room.leave(seat);
+        (self.lines[seat], self.tokens[seat], self.kept[seat]) = (None, None, None);
+    }
+
+    /// Whoever shows `seat`'s token takes it to `line`: a new sitting, so nothing of the old
+    /// line's is taken for theirs, and the same player in the game. The token proves it whether
+    /// or not the old line has been found gone yet (its page saw it go first, or the player
+    /// changed network and the old one is still timing out): that one is closed. A wrong token
+    /// changes nothing, however often it is tried: the seat stays kept, and its player's.
+    fn back(&mut self, line: L, seat: usize, token: &Token, gauge: &Gauge) -> Option<Sat> {
+        let theirs = self.tokens.get(seat).copied().flatten().filter(|t| t.same(token));
+        if theirs.is_none() || !self.room.back(seat) {
+            gauge.add(|c| &c.back_refused, 1);
+            return None;
+        }
+        if let Some(old) = self.lines[seat].replace(line) {
+            old.close();
+        }
+        self.kept[seat] = None;
+        self.sittings[seat] = self.sittings[seat].wrapping_add(1);
+        gauge.add(|c| &c.seats_taken_back, 1);
+        Some((Seating { seat, sitting: self.sittings[seat] }, theirs))
+    }
+
     /// A step, and what goes out after it.
     fn step(&mut self, gauge: &Gauge) {
+        self.step_at(Instant::now(), gauge);
+    }
+
+    fn step_at(&mut self, at: Instant, gauge: &Gauge) {
+        // A seat kept long enough for someone who has not come back is given up, as it used to
+        // be the moment their line went.
+        for seat in 0..self.kept.len() {
+            if self.kept[seat].is_some_and(|until| at >= until) {
+                self.free(seat);
+                gauge.add(|c| &c.seats_given_up, 1);
+            }
+        }
         self.room.step();
-        let now = self.us(Instant::now());
+        let now = self.us(at);
         let Self { room, lines, gone, .. } = self;
         room.send(now, &mut |seat, b| {
             let Some(line) = &lines[seat] else { return };
@@ -707,15 +911,19 @@ impl<G: Game, L: Line> Table<G, L> {
                 Sent::Gone => gone[seat] = true,
             }
         });
-        // A line that has gone is a player who has: the seat is free whether or not word of their
-        // leaving ever comes. One that is only quiet, or slow, keeps its seat.
-        for seat in 0..gone.len() {
-            if std::mem::take(&mut gone[seat]) {
-                room.leave(seat);
-                lines[seat] = None;
-                gauge.add(|c| &c.seats_swept, 1);
+        // A line that has gone is a player who has: the seat is free, or kept for them if seats
+        // are, whether or not word of their leaving ever comes. One that is only quiet, or slow,
+        // keeps its seat and its line: nothing here looks at how long since a player last spoke.
+        for seat in 0..self.gone.len() {
+            if std::mem::take(&mut self.gone[seat]) {
+                self.lines[seat] = None;
+                if !self.keep(seat, at, gauge) {
+                    self.free(seat);
+                    gauge.add(|c| &c.seats_swept, 1);
+                }
             }
         }
+        let room = &self.room;
         gauge.people.store(room.people(), Ordering::Release);
         gauge.add(|c| &c.ticks, 1);
         // The room's own counts are brought up to date outside it once a tick, here.
@@ -819,6 +1027,8 @@ mod tests {
         cut: Arc<AtomicBool>,
         /// What it says became of each datagram, while it is not cut.
         says: Arc<Mutex<Sent>>,
+        /// Closed by the room: its player is on another.
+        closed: Arc<AtomicBool>,
     }
 
     impl Line for Wire {
@@ -831,6 +1041,10 @@ mod tests {
             }
             *self.says.lock().unwrap()
         }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
     }
 
     /// A room with no thread: the test is its clock.
@@ -838,12 +1052,19 @@ mod tests {
         room: Handle<Wire>,
         mail: Mail<Wire>,
         table: Table<Toy, Wire>,
+        /// The token each seat's player was given, as they keep it.
+        tokens: BTreeMap<usize, Token>,
     }
 
     impl Desk {
         fn new() -> Self {
+            Self::keeping(Duration::ZERO)
+        }
+
+        /// A desk whose seats are kept for `hold` after their lines go.
+        fn keeping(hold: Duration) -> Self {
             let (room, mail) = Handle::lanes("desk".into(), true, None, Arc::default());
-            Self { room, mail, table: Table::new(Room::new(7, false)) }
+            Self { room, mail, table: Table::keeping(Room::new(7, false), hold, os), tokens: BTreeMap::new() }
         }
 
         fn hear(&mut self) {
@@ -855,7 +1076,22 @@ mod tests {
             let (answer, mut seat) = oneshot::channel();
             self.room.door.send(Door::Join { line: line.clone(), answer }).unwrap();
             self.hear();
-            seat.try_recv().unwrap()
+            let sat: Option<Sat> = seat.try_recv().unwrap();
+            self.tokens.extend(sat.and_then(|(who, token)| Some((who.seat, token?))));
+            sat.map(|(who, _)| who)
+        }
+
+        /// Someone shows `token` for `seat` on `line`, as [`Handle::back`] asks, and is answered.
+        fn back(&mut self, line: &Wire, seat: usize, token: Token) -> Option<Seating> {
+            let (answer, mut sat) = oneshot::channel();
+            self.room.door.send(Door::Back { line: line.clone(), seat, token, answer }).unwrap();
+            self.hear();
+            sat.try_recv().unwrap().map(|(who, _)| who)
+        }
+
+        /// A step at `secs` on the test's own clock.
+        fn step_at(&mut self, secs: f64) {
+            self.table.step_at(self.table.began + Duration::from_secs_f64(secs), &self.room.gauge);
         }
 
         fn people(&self) -> usize {
@@ -872,7 +1108,7 @@ mod tests {
         for _ in 0..INBOX + 500 {
             assert!(desk.room.hear(other, vec![0xFF], Instant::now()));
         }
-        desk.room.leave(who);
+        desk.room.leave(who, false);
         desk.hear();
         // Every one of them is accounted for: taken up, or counted as dropped for want of room.
         let c = &desk.room.gauge.counts;
@@ -899,7 +1135,7 @@ mod tests {
         // Now what the first one's connection sent on its way out arrives: nothing of it is the
         // second's. (What a room can't read, it counts.)
         desk.room.hear(first, vec![0xFF; 3], Instant::now());
-        desk.room.leave(first);
+        desk.room.leave(first, false);
         desk.hear();
         assert_eq!(desk.people(), 1, "a leave from before unseated who sits there now");
         assert!(desk.table.lines[second.seat].is_some());
@@ -909,7 +1145,7 @@ mod tests {
         desk.room.hear(second, vec![0xFF; 3], Instant::now());
         desk.hear();
         assert_eq!(desk.table.room.stats().malformed, 1);
-        desk.room.leave(second);
+        desk.room.leave(second, false);
         desk.hear();
         assert_eq!(desk.people(), 0);
     }
@@ -941,13 +1177,199 @@ mod tests {
         let c = &c.counts;
         assert_eq!((count(&c.seats_swept), count(&c.left), count(&c.seated)), (1, 0, 2));
         // Word of their leaving, come late, is not a second going.
-        desk.room.leave(a);
+        desk.room.leave(a, false);
         desk.hear();
         assert_eq!((count(&c.seats_swept), count(&c.left)), (1, 0));
     }
 
     fn count(c: &AtomicU64) -> u64 {
         c.load(Ordering::Relaxed)
+    }
+
+    const HOLD: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_line_cut_and_back_inside_the_hold_has_its_seat_and_a_stranger_with_no_token_has_not() {
+        let mut desk = Desk::keeping(HOLD);
+        let (first, other) = (Wire::default(), Wire::default());
+        let (who, by) = (desk.sit(&first).unwrap(), desk.sit(&other).unwrap());
+        let (token, theirs) = (desk.tokens[&who.seat], desk.tokens[&by.seat]);
+        assert!(!token.same(&theirs), "two seats were given one token");
+        desk.step_at(1.0);
+        // The line goes, with no word. The seat is not freed: it is kept, and its player is
+        // still in the game, as they were.
+        first.cut.store(true, Ordering::Relaxed);
+        desk.step_at(2.0);
+        let c = desk.room.gauge.clone();
+        let read =
+            |c: &Gauge| [&c.counts.seats_kept, &c.counts.seats_taken_back, &c.counts.back_refused].map(count);
+        assert_eq!((desk.people(), read(&c)), (2, [1, 0, 0]));
+        assert_eq!((count(&c.counts.seats_swept), count(&c.counts.left)), (0, 0));
+        assert!(desk.table.room.away(who.seat) && desk.table.room.game().here[who.seat]);
+        assert!(desk.table.lines[who.seat].is_none());
+        // Word of the line's end coming after changes nothing: it is kept once, from when it went.
+        desk.room.leave(who, false);
+        desk.hear();
+        assert_eq!(read(&c), [1, 0, 0]);
+        // A stranger asks for the seat: with nothing of a token, with a guess, with the token of
+        // the seat beside it. None gets it, as often as they try, and the seat stays kept.
+        let stranger = Wire::default();
+        let guesses = [Token([0; 16]), Token([0xA5; 16]), theirs];
+        for k in 0..30 {
+            assert_eq!(desk.back(&stranger, who.seat, guesses[k % 3]), None);
+        }
+        assert_eq!(desk.back(&stranger, Toy::SEATS + 3, token), None, "a seat there is not");
+        assert_eq!(desk.back(&stranger, by.seat, token), None, "their token, for another's seat");
+        assert_eq!((desk.people(), read(&c)), (2, [1, 0, 32]));
+        assert!(desk.table.room.away(who.seat) && desk.table.lines[who.seat].is_none());
+        assert!(desk.table.lines[by.seat].is_some() && !other.closed.load(Ordering::Relaxed));
+        // Its player, on a new line, inside the hold: the same seat, a new sitting.
+        desk.step_at(2.0 + HOLD.as_secs_f64() - 0.1);
+        let second = Wire::default();
+        let back = desk.back(&second, who.seat, token).expect("their own seat was not given back");
+        assert_eq!(back.seat, who.seat);
+        assert_ne!(back, who, "the old line's words would be taken for the new one's");
+        assert_eq!((desk.people(), read(&c)), (2, [1, 1, 32]));
+        assert!(!desk.table.room.away(who.seat) && desk.table.room.game().here[who.seat]);
+        // They are sent to again, on the new line and not the old; and nothing gives the seat
+        // up later: it is theirs as any seat is.
+        let sent = (first.sent.load(Ordering::Relaxed), second.sent.load(Ordering::Relaxed));
+        desk.step_at(2.0 + HOLD.as_secs_f64() + 5.0);
+        desk.step_at(2.0 + HOLD.as_secs_f64() * 3.0);
+        assert_eq!(first.sent.load(Ordering::Relaxed), sent.0);
+        assert!(second.sent.load(Ordering::Relaxed) > sent.1);
+        assert_eq!((desk.people(), count(&c.counts.seats_given_up)), (2, 0));
+        // What the old line sent on its way out is nobody's.
+        desk.room.hear(who, vec![0xFF; 3], Instant::now());
+        desk.hear();
+        assert_eq!((count(&c.counts.after_leaving), desk.table.room.stats().malformed), (1, 0));
+    }
+
+    #[test]
+    fn after_the_hold_the_seat_is_free_and_its_token_opens_nothing() {
+        let mut desk = Desk::keeping(HOLD);
+        let line = Wire::default();
+        let who = desk.sit(&line).unwrap();
+        let token = desk.tokens[&who.seat];
+        line.cut.store(true, Ordering::Relaxed);
+        desk.step_at(1.0);
+        // Kept to the end of the hold, and not a tick past it.
+        desk.step_at(1.0 + HOLD.as_secs_f64() - 0.05);
+        assert!(desk.people() == 1 && desk.table.room.away(who.seat));
+        desk.step_at(1.0 + HOLD.as_secs_f64());
+        let c = desk.room.gauge.clone();
+        assert_eq!(desk.people(), 0);
+        assert_eq!(c.people.load(Ordering::Relaxed), 0, "and it is counted so outside");
+        assert!(!desk.table.room.game().here[who.seat], "the game was not told they left");
+        assert_eq!([&c.counts.seats_kept, &c.counts.seats_given_up, &c.counts.left].map(count), [1, 1, 0]);
+        // Whoever comes for it now, token and all, is too late...
+        assert_eq!(desk.back(&Wire::default(), who.seat, token), None);
+        // ...and the seat is the next player's, who is someone else: the old token is not theirs.
+        let next = desk.sit(&Wire::default()).unwrap();
+        assert_eq!(next.seat, who.seat);
+        assert!(!desk.tokens[&next.seat].same(&token));
+        assert_eq!(desk.back(&Wire::default(), who.seat, token), None);
+        assert_eq!((desk.people(), count(&c.counts.seats_taken_back)), (1, 0));
+    }
+
+    /// The twin of the two above: keeping seats removes nobody. A player is put on hold only by
+    /// a line that has gone, and given up only after that and the whole hold: never for being
+    /// slow, crowded or silent, for however long.
+    #[test]
+    fn a_line_that_is_only_slow_or_silent_is_never_put_on_hold_or_given_up() {
+        let hold = Duration::from_secs(1);
+        let mut desk = Desk::keeping(hold);
+        let (quiet, slow) = (Wire::default(), Wire::default());
+        let (a, b) = (desk.sit(&quiet).unwrap(), desk.sit(&slow).unwrap());
+        // One says nothing at all; the other's line drops what it is sent, and then takes none.
+        for tick in 0..60 * Toy::TICK_HZ {
+            *slow.says.lock().unwrap() = [Sent::Crowded, Sent::TooLarge, Sent::Refused][tick as usize / 600];
+            desk.step_at(f64::from(tick) / f64::from(Toy::TICK_HZ));
+        }
+        // A minute, sixty holds long: both are in their seats, on their lines, never away.
+        let c = desk.room.gauge.clone();
+        assert_eq!(desk.people(), 2);
+        assert!(!desk.table.room.away(a.seat) && !desk.table.room.away(b.seat));
+        assert!(desk.table.lines[a.seat].is_some() && desk.table.lines[b.seat].is_some());
+        assert!(!quiet.closed.load(Ordering::Relaxed) && !slow.closed.load(Ordering::Relaxed));
+        let moved = [&c.counts.seats_kept, &c.counts.seats_given_up, &c.counts.seats_swept, &c.counts.left];
+        assert_eq!(moved.map(count), [0, 0, 0, 0]);
+        // And a wrong token shown for a seat whose player is there does nothing to them.
+        assert_eq!(desk.back(&Wire::default(), a.seat, Token([7; 16])), None);
+        assert!(desk.table.lines[a.seat].is_some() && !quiet.closed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_seat_is_kept_only_for_someone_who_could_come_back_for_it() {
+        let mut desk = Desk::keeping(HOLD);
+        let c = desk.room.gauge.clone();
+        let read = |c: &Gauge| [&c.counts.seats_kept, &c.counts.left, &c.counts.seats_swept].map(count);
+        // Someone who says they are leaving: gone at once, as before.
+        let who = desk.sit(&Wire::default()).unwrap();
+        desk.room.leave(who, true);
+        desk.hear();
+        assert_eq!((desk.people(), read(&c)), (0, [0, 1, 0]));
+        // Someone whose line the room found gone first, and who then turns out to have meant it.
+        let line = Wire::default();
+        let who = desk.sit(&line).unwrap();
+        line.cut.store(true, Ordering::Relaxed);
+        desk.step_at(1.0);
+        assert_eq!((desk.people(), read(&c)), (1, [1, 1, 0]));
+        desk.room.leave(who, true);
+        desk.hear();
+        assert_eq!((desk.people(), read(&c)), (0, [1, 2, 0]));
+        // With no randomness there is no token, so nothing to come back with: a lost line is a
+        // leave, and the seat is never kept for nobody.
+        fn none(_: &mut [u8]) -> bool {
+            false
+        }
+        desk.table.random = none;
+        let line = Wire::default();
+        let (answer, mut sat) = oneshot::channel();
+        desk.room.door.send(Door::Join { line: line.clone(), answer }).unwrap();
+        desk.hear();
+        assert!(matches!(sat.try_recv().unwrap(), Some((_, None))));
+        line.cut.store(true, Ordering::Relaxed);
+        desk.step_at(2.0);
+        assert_eq!((desk.people(), read(&c)), (0, [1, 2, 1]));
+        // And where seats are not kept (the default), none of this is: a line gone is a seat free.
+        let mut desk = Desk::new();
+        let line = Wire::default();
+        let who = desk.sit(&line).unwrap();
+        assert!(!desk.tokens.contains_key(&who.seat), "a token was given where no seat is kept");
+        line.cut.store(true, Ordering::Relaxed);
+        desk.step_at(1.0);
+        assert_eq!((desk.people(), read(&desk.room.gauge)), (0, [0, 0, 1]));
+    }
+
+    #[test]
+    fn a_player_back_before_their_old_line_is_found_gone_takes_the_seat_and_the_old_line_is_closed() {
+        let mut desk = Desk::keeping(HOLD);
+        let (old, new) = (Wire::default(), Wire::default());
+        let who = desk.sit(&old).unwrap();
+        let token = desk.tokens[&who.seat];
+        desk.step_at(1.0);
+        // Their page saw the line go and dialled again; here the old one still looks alive.
+        let back = desk.back(&new, who.seat, token).expect("the token is theirs");
+        assert!(old.closed.load(Ordering::Relaxed) && !new.closed.load(Ordering::Relaxed));
+        assert_eq!((back.seat, desk.people()), (who.seat, 1));
+        // The old session ends, and says so: it is about a sitting that is over.
+        desk.room.leave(who, false);
+        desk.hear();
+        let c = &desk.room.gauge.counts;
+        assert_eq!((desk.people(), count(&c.seats_kept), count(&c.left)), (1, 0, 0));
+        assert!(desk.table.lines[who.seat].is_some() && !desk.table.room.away(who.seat));
+    }
+
+    #[test]
+    fn a_token_is_told_as_hex_read_back_the_same_and_never_printed() {
+        let t = Token::draw(os).unwrap();
+        assert!(Token::parse(&t.hex()).unwrap().same(&t) && t.hex().len() == 32);
+        assert!(!Token::draw(os).unwrap().same(&t));
+        assert!(!format!("{t:?}").contains(&t.hex()[..6]));
+        for not in ["", "zz", &t.hex()[1..], &format!("{}0", t.hex()), &"é".repeat(16)] {
+            assert!(Token::parse(not).is_none(), "{not:?}");
+        }
     }
 
     #[test]
@@ -957,7 +1379,7 @@ mod tests {
         // One more than there are seats: told no, and counted so.
         assert_eq!(desk.sit(&Wire::default()), None);
         for who in sat.drain(..5) {
-            desk.room.leave(who);
+            desk.room.leave(who, false);
         }
         desk.hear();
         let c = &desk.room.gauge.counts;
@@ -1115,7 +1537,7 @@ mod tests {
 
     #[test]
     fn a_room_ends_when_it_has_been_empty_or_its_server_has_gone_and_is_counted_by_which() {
-        let Desk { room, mail, table } = Desk::new();
+        let Desk { room, mail, table, .. } = Desk::new();
         let all = room.gauge.all.clone();
         // Nobody in it for as long as an empty room is kept (a moment, here).
         run(table, &mail, &room.gauge, Duration::from_millis(40));
@@ -1123,7 +1545,7 @@ mod tests {
         assert_eq!(read(), (1, 0));
         assert!(count(&room.gauge.counts.ticks) > 0);
         // Its server gone: it ends at its next look, long before it would for being empty.
-        let Desk { room, mail, table } = Desk::new();
+        let Desk { room, mail, table, .. } = Desk::new();
         let gauge = Arc::new(Gauge::new(all.clone()));
         drop(room);
         run(table, &mail, &gauge, EMPTY);
@@ -1216,7 +1638,7 @@ mod tests {
     }
 
     /// Asks for a seat as far as a task gets before it must wait for the room.
-    type Asking = std::pin::Pin<Box<dyn Future<Output = Option<(Handle<Wire>, Seating)>>>>;
+    type Asking = std::pin::Pin<Box<dyn Future<Output = Option<(Handle<Wire>, Sat)>>>>;
 
     fn ask(desk: &Desk) -> Asking {
         let mut asking: Asking = Box::pin(Kept::of(desk.room.clone()).join(Wire::default()));
@@ -1252,7 +1674,7 @@ mod tests {
         let mut asking = ask(&desk);
         desk.hear();
         let waker = std::task::Waker::noop();
-        let std::task::Poll::Ready(Some((room, who))) =
+        let std::task::Poll::Ready(Some((room, (who, _)))) =
             asking.as_mut().poll(&mut std::task::Context::from_waker(waker))
         else {
             panic!("no seat");
@@ -1265,7 +1687,7 @@ mod tests {
 
     #[test]
     fn a_room_nobody_can_reach_any_more_stops() {
-        let Desk { room, mail, mut table } = Desk::new();
+        let Desk { room, mail, mut table, .. } = Desk::new();
         let gauge = room.gauge.clone();
         assert!(table.hear(&mail, &gauge));
         drop(room);
