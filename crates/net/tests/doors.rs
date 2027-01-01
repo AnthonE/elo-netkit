@@ -365,6 +365,45 @@ async fn an_address_leaving_handshakes_half_done_cant_fill_quic() -> anyhow::Res
     Ok(())
 }
 
+/// An HTTP/3 request to open a WebTransport session at `path`, written by hand: the frame a page's
+/// browser would send on a stream of its own.
+fn connect_to(path: &str) -> Vec<u8> {
+    // (No dynamic table; `:method CONNECT` and `:scheme https` by their places in the static one.)
+    let mut fields = vec![0, 0, 0xc0 | 15, 0xc0 | 23];
+    fields.extend([0x27, 2].iter().chain(b":protocol").chain(&[12]).chain(b"webtransport"));
+    fields.extend([0x50, 9].iter().chain(b"localhost"));
+    fields.extend([0x51, path.len() as u8].iter().chain(path.as_bytes()));
+    let mut frame = vec![0x01, fields.len() as u8];
+    frame.extend(fields);
+    frame
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_that_isnt_ours_holds_no_connection_whatever_else_it_left() -> anyhow::Result<()> {
+    let (server, at) = server(Limits::default()).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let conn = peer(HERE, transport)?.connect(at, "localhost")?.await?;
+    // Its settings, half a header on a stream beside them, and a whole request for somewhere
+    // else: answered at once, and never the library's to keep for the stream left half done.
+    let mut control = conn.open_uni().await?;
+    control.write_all(&[0x00, 0x04, 0x00]).await?;
+    let mut half = conn.open_uni().await?;
+    half.write_all(&[0x40]).await?;
+    let (mut ask, _answer) = conn.open_bi().await?;
+    ask.write_all(&connect_to("/nope")).await?;
+    let began = Instant::now();
+    let left = held(&server, 0, 4.0).await;
+    println!(
+        "a request for a path that isn't ours, half a header beside it: QUIC holds {left} {:.2} s after",
+        began.elapsed().as_secs_f64()
+    );
+    assert_eq!(left, 0, "QUIC still holds a connection that asked for another path");
+    assert_eq!(server.counts().get("handshakes_wrong_path"), Some(1), "counted once, as what it was");
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(0));
+    Ok(())
+}
+
 /// A line to `server` that is `each_way` long and loses every packet `lost` says, counted each
 /// way from 0: the port a page on it dials.
 async fn slow_line(server: SocketAddr, each_way: Duration, lost: fn(usize) -> bool) -> anyhow::Result<u16> {

@@ -322,7 +322,12 @@ async fn take_players<G: Game>(
                 let request = incoming.await?;
                 if request.path() != endpoint::PATH {
                     wrong_path.store(true, Ordering::Relaxed);
-                    request.not_found().await;
+                    // Taken and closed, not told "not found": an answer given, the library
+                    // keeps the connection for any stream its peer left half a header on, and
+                    // only a session taken gives a hold on it to close it by.
+                    if let Ok(line) = request.accept().await {
+                        line.close(0u32.into(), b"no such path");
+                    }
                     return Ok(None);
                 }
                 anyhow::Ok(Some(request.accept().await?))
@@ -330,6 +335,7 @@ async fn take_players<G: Game>(
             // One handshake, one count: done, or under the one cause it was not.
             let shaken = tokio::time::timeout(admit::HANDSHAKE, shake).await;
             let counts = &rooms.counts.server;
+            let late = shaken.is_err();
             match shaken {
                 Ok(Ok(Some(line))) => {
                     pass.established();
@@ -338,6 +344,10 @@ async fn take_players<G: Game>(
                     }
                 }
                 _ if wrong_path.load(Ordering::Relaxed) => {
+                    // (Out of time before it was taken, it is the library's as any other.)
+                    if late {
+                        pass.stalled();
+                    }
                     up(&counts.handshakes_wrong_path);
                     tracing::debug!("a handshake asked for a path that isn't ours");
                 }
