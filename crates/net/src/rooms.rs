@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,16 +12,58 @@ use netkit_sim::Game;
 use tokio::sync::oneshot;
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
+use wtransport::error::SendDatagramError;
 
-/// Datagrams and requests a room may have waiting. Past it a datagram is dropped, as any may be.
+/// Datagrams a room may have waiting. Past it one is dropped, as any may be.
 const INBOX: usize = 4_096;
 /// How long a room with nobody in it is kept.
 const EMPTY: Duration = Duration::from_secs(30);
 
-pub enum ToRoom {
-    Join { line: Connection, answer: oneshot::Sender<Option<usize>> },
-    Leave { seat: usize },
-    Data { seat: usize, datagram: Datagram, at: Instant },
+/// A player's line, as a room needs it: somewhere to send. (A test has its own.)
+pub trait Line: Send + 'static {
+    /// What comes in on it.
+    type Datagram: std::ops::Deref<Target = [u8]> + Send + 'static;
+
+    /// Sends one, never waiting. False only when the line has gone for good: one that can't go
+    /// now (too big for the path, no room for it) is one lost, and the next covers it.
+    fn send(&self, datagram: &[u8]) -> bool;
+}
+
+impl Line for Connection {
+    type Datagram = Datagram;
+
+    fn send(&self, datagram: &[u8]) -> bool {
+        !matches!(self.send_datagram(datagram), Err(SendDatagramError::NotConnected))
+    }
+}
+
+/// A seat, and which of its sittings: whoever sat there before, or sits there after, is another.
+/// A word about one sitting (that it left, a datagram of its) is never taken as about the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Seating {
+    pub seat: usize,
+    sitting: u32,
+}
+
+/// Who comes and who goes. These have a lane of their own, which takes every one: a leave lost
+/// behind a crowd of datagrams would leave its seat taken by nobody for good. (It holds at most a
+/// few a connection, and the server takes only so many of those: `admit`.)
+enum Door<L: Line> {
+    Join { line: L, answer: oneshot::Sender<Option<Seating>> },
+    Leave(Seating),
+}
+
+/// A datagram from a player.
+struct Heard<L: Line> {
+    from: Seating,
+    datagram: L::Datagram,
+    at: Instant,
+}
+
+/// The room's end of both lanes.
+struct Mail<L: Line> {
+    door: Receiver<Door<L>>,
+    inbox: Receiver<Heard<L>>,
 }
 
 /// How a room is doing, read from outside its thread.
@@ -38,25 +80,49 @@ pub struct Gauge {
     over: AtomicBool,
 }
 
-#[derive(Clone)]
-pub struct Handle {
+pub struct Handle<L: Line = Connection> {
     pub code: String,
     /// Asked for by its code: strangers aren't put in it.
     pub private: bool,
-    inbox: SyncSender<ToRoom>,
+    door: Sender<Door<L>>,
+    inbox: SyncSender<Heard<L>>,
     pub gauge: Arc<Gauge>,
 }
 
-impl Handle {
-    /// False if the room has gone.
-    pub fn send(&self, m: ToRoom) -> bool {
-        !matches!(self.inbox.try_send(m), Err(TrySendError::Disconnected(_)))
+impl<L: Line> Clone for Handle<L> {
+    fn clone(&self) -> Self {
+        Self {
+            code: self.code.clone(),
+            private: self.private,
+            door: self.door.clone(),
+            inbox: self.inbox.clone(),
+            gauge: self.gauge.clone(),
+        }
+    }
+}
+
+impl<L: Line> Handle<L> {
+    /// A room's two lanes, and the room's end of them.
+    fn lanes(code: String, private: bool) -> (Self, Mail<L>) {
+        let ((door, at_door), (inbox, in_box)) = (channel(), sync_channel(INBOX));
+        let gauge = Arc::new(Gauge::default());
+        (Self { code, private, door, inbox, gauge }, Mail { door: at_door, inbox: in_box })
+    }
+
+    /// A datagram of `from`'s, for the room. False if the room has gone.
+    pub fn hear(&self, from: Seating, datagram: L::Datagram, at: Instant) -> bool {
+        !matches!(self.inbox.try_send(Heard { from, datagram, at }), Err(TrySendError::Disconnected(_)))
+    }
+
+    /// `who` has gone. However full the room's hands are, it hears this.
+    pub fn leave(&self, who: Seating) {
+        let _ = self.door.send(Door::Leave(who));
     }
 
     /// Seats someone, or `None` if it filled up or closed meanwhile.
-    pub async fn join(&self, line: Connection) -> Option<usize> {
+    pub async fn join(&self, line: L) -> Option<Seating> {
         let (answer, seat) = oneshot::channel();
-        let asked = self.send(ToRoom::Join { line, answer });
+        let asked = self.door.send(Door::Join { line, answer }).is_ok();
         let seat = if asked { seat.await.ok().flatten() } else { None };
         self.gauge.coming.fetch_sub(1, Ordering::AcqRel);
         seat
@@ -136,9 +202,8 @@ impl<G: Game> Rooms<G> {
     }
 
     fn start(&self, code: String, private: bool, seed: u64) -> Handle {
-        let (inbox, mail) = sync_channel(INBOX);
-        let gauge = Arc::new(Gauge::default());
-        let (g, bots) = (gauge.clone(), self.bots);
+        let (handle, mail) = Handle::lanes(code, private);
+        let (g, bots) = (handle.gauge.clone(), self.bots);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be: a panic in a game closes that
             // room and no other.
@@ -149,13 +214,13 @@ impl<G: Game> Rooms<G> {
                 }
             }
             let _over = Over(g.clone());
-            run::<G>(Room::new(seed, bots), &mail, &g);
+            run(Table::<G, Connection>::new(Room::new(seed, bots)), &mail, &g);
         };
-        if let Err(e) = thread::Builder::new().name(format!("room {code}")).spawn(run) {
+        if let Err(e) = thread::Builder::new().name(format!("room {}", handle.code)).spawn(run) {
             tracing::error!("no thread for a room: {e}");
-            gauge.over.store(true, Ordering::Release);
+            handle.gauge.over.store(true, Ordering::Release);
         }
-        Handle { code, private, inbox, gauge }
+        handle
     }
 
     pub fn list(&self) -> Vec<Handle> {
@@ -207,56 +272,121 @@ fn name<T>(random: Source, open: &BTreeMap<String, T>) -> Option<String> {
     None
 }
 
-/// A room's thread: what came in, a step, what goes out, and sleep until the next.
-fn run<G: Game>(mut room: Room<G>, mail: &Receiver<ToRoom>, gauge: &Gauge) {
-    let period = Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ));
-    let began = Instant::now();
-    let us = |t: Instant| t.saturating_duration_since(began).as_micros() as u64;
-    let mut lines: Vec<Option<Connection>> = vec![None; G::SEATS];
-    let mut empty_since = Instant::now();
-    let mut next = Instant::now() + period;
-    loop {
-        while let Ok(m) = mail.try_recv() {
-            match m {
-                ToRoom::Join { line, answer } => {
-                    let seat = room.join();
-                    if let Some(s) = seat {
-                        lines[s] = Some(line);
-                    }
-                    if answer.send(seat).is_err()
-                        && let Some(s) = seat
+/// A room and its players' lines: what a room's thread runs, a step at a time.
+struct Table<G: Game, L: Line> {
+    room: Room<G>,
+    lines: Vec<Option<L>>,
+    /// How many times each seat has been sat in ([`Seating`]).
+    sittings: Vec<u32>,
+    /// Seats whose lines were found gone while sending to them.
+    gone: Vec<bool>,
+    began: Instant,
+}
+
+impl<G: Game, L: Line> Table<G, L> {
+    fn new(room: Room<G>) -> Self {
+        Self {
+            room,
+            lines: (0..G::SEATS).map(|_| None).collect(),
+            sittings: vec![0; G::SEATS],
+            gone: vec![false; G::SEATS],
+            began: Instant::now(),
+        }
+    }
+
+    fn us(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.began).as_micros() as u64
+    }
+
+    /// Whether `who` is the one sitting in their seat now.
+    fn sits(&self, who: Seating) -> bool {
+        self.sittings.get(who.seat) == Some(&who.sitting)
+    }
+
+    /// Takes in what is waiting: who came and went first, then what those seated sent. False once
+    /// nobody is left who could ever ask to come in.
+    fn hear(&mut self, mail: &Mail<L>, gauge: &Gauge) -> bool {
+        loop {
+            match mail.door.try_recv() {
+                Ok(Door::Join { line, answer }) => {
+                    let who = self.room.join().map(|seat| {
+                        self.sittings[seat] = self.sittings[seat].wrapping_add(1);
+                        self.lines[seat] = Some(line);
+                        Seating { seat, sitting: self.sittings[seat] }
+                    });
+                    if answer.send(who).is_err()
+                        && let Some(who) = who
                     {
-                        room.leave(s); // they left while they waited
-                        lines[s] = None;
+                        self.leave(who); // they left while they waited
                     }
                 }
-                ToRoom::Leave { seat } => {
-                    room.leave(seat);
-                    lines[seat] = None;
-                }
-                // (A packet that isn't one is counted by the room, and is nothing worse.)
-                ToRoom::Data { seat, datagram, at } => {
-                    let _ = room.receive(seat, &datagram, us(at));
-                }
+                Ok(Door::Leave(who)) => self.leave(who),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return false,
+            }
+        }
+        while let Ok(Heard { from, datagram, at }) = mail.inbox.try_recv() {
+            // (A packet that isn't one is counted by the room, and is nothing worse.)
+            if self.sits(from) {
+                let _ = self.room.receive(from.seat, &datagram, self.us(at));
+            }
+        }
+        gauge.people.store(self.room.people(), Ordering::Release);
+        true
+    }
+
+    /// `who` leaves, if they are still the one in their seat: a leave that comes after the seat
+    /// was freed and taken again is about someone who has already gone.
+    fn leave(&mut self, who: Seating) {
+        if self.sits(who) {
+            self.room.leave(who.seat);
+            self.lines[who.seat] = None;
+        }
+    }
+
+    /// A step, and what goes out after it.
+    fn step(&mut self, gauge: &Gauge) {
+        self.room.step();
+        let now = self.us(Instant::now());
+        let Self { room, lines, gone, .. } = self;
+        room.send(now, &mut |seat, b| {
+            if let Some(line) = &lines[seat]
+                && !line.send(b)
+            {
+                gone[seat] = true;
+            }
+        });
+        // A line that has gone is a player who has: the seat is free whether or not word of their
+        // leaving ever comes. One that is only quiet, or slow, keeps its seat.
+        for seat in 0..gone.len() {
+            if std::mem::take(&mut gone[seat]) {
+                room.leave(seat);
+                lines[seat] = None;
             }
         }
         gauge.people.store(room.people(), Ordering::Release);
-        if room.people() > 0 {
+        gauge.ticks.fetch_add(1, Ordering::Relaxed);
+        gauge.bytes_out.store(room.stats().bytes, Ordering::Relaxed);
+    }
+}
+
+/// A room's thread: what came in, a step, what goes out, and sleep until the next.
+fn run<G: Game, L: Line>(mut table: Table<G, L>, mail: &Mail<L>, gauge: &Gauge) {
+    let period = Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ));
+    let mut empty_since = Instant::now();
+    let mut next = Instant::now() + period;
+    loop {
+        if !table.hear(mail, gauge) {
+            return; // the server that kept it has gone
+        }
+        if table.room.people() > 0 {
             empty_since = Instant::now();
         } else if empty_since.elapsed() > EMPTY && gauge.coming.load(Ordering::Acquire) == 0 {
             return;
         }
 
         let start = Instant::now();
-        room.step();
-        room.send(us(Instant::now()), &mut |seat, b| {
-            if let Some(line) = &lines[seat] {
-                // One that can't go is one lost: the next covers it.
-                let _ = line.send_datagram(b);
-            }
-        });
-        gauge.ticks.fetch_add(1, Ordering::Relaxed);
-        gauge.bytes_out.store(room.stats().bytes, Ordering::Relaxed);
+        table.step(gauge);
         gauge.longest_us.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         let now = Instant::now();
@@ -301,6 +431,131 @@ mod tests {
         SCRIPT.set((bytes.to_vec(), 0));
         let s = seed(scripted)?;
         Some((s, name(scripted, &BTreeMap::<String, ()>::new())?))
+    }
+
+    /// A line to nowhere: it counts what it is sent, and can be cut, or made to fail and stay.
+    #[derive(Clone, Default)]
+    struct Wire {
+        sent: Arc<AtomicUsize>,
+        cut: Arc<AtomicBool>,
+    }
+
+    impl Line for Wire {
+        type Datagram = Vec<u8>;
+
+        fn send(&self, _: &[u8]) -> bool {
+            self.sent.fetch_add(1, Ordering::Relaxed);
+            !self.cut.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A room with no thread: the test is its clock.
+    struct Desk {
+        room: Handle<Wire>,
+        mail: Mail<Wire>,
+        table: Table<Toy, Wire>,
+    }
+
+    impl Desk {
+        fn new() -> Self {
+            let (room, mail) = Handle::lanes("desk".into(), true);
+            Self { room, mail, table: Table::new(Room::new(7, false)) }
+        }
+
+        fn hear(&mut self) {
+            assert!(self.table.hear(&self.mail, &self.room.gauge));
+        }
+
+        /// Someone comes in on `line`, as [`Handle::join`] asks, and is answered.
+        fn sit(&mut self, line: &Wire) -> Option<Seating> {
+            let (answer, mut seat) = oneshot::channel();
+            self.room.door.send(Door::Join { line: line.clone(), answer }).unwrap();
+            self.hear();
+            seat.try_recv().unwrap()
+        }
+
+        fn people(&self) -> usize {
+            self.table.room.people()
+        }
+    }
+
+    #[test]
+    fn a_leave_gets_through_however_many_datagrams_are_waiting() {
+        let mut desk = Desk::new();
+        let (a, b) = (Wire::default(), Wire::default());
+        let (who, other) = (desk.sit(&a).unwrap(), desk.sit(&b).unwrap());
+        // More than the room has room for before it next looks: the rest are dropped, as any may be.
+        for _ in 0..INBOX + 500 {
+            assert!(desk.room.hear(other, vec![0xFF], Instant::now()));
+        }
+        desk.room.leave(who);
+        desk.hear();
+        assert_eq!(desk.people(), 1, "the one who left is not in their seat");
+        assert!(desk.table.lines[who.seat].is_none());
+        // And the seat is there for the next to come.
+        assert_eq!(desk.sit(&Wire::default()).map(|s| s.seat), Some(who.seat));
+    }
+
+    #[test]
+    fn a_late_leave_is_not_taken_for_whoever_sits_there_now() {
+        let mut desk = Desk::new();
+        let (a, b) = (Wire::default(), Wire::default());
+        let first = desk.sit(&a).unwrap();
+        // The line goes before any word of leaving: the room finds out as it sends.
+        a.cut.store(true, Ordering::Relaxed);
+        desk.table.step(&desk.room.gauge);
+        assert_eq!(desk.people(), 0);
+        let second = desk.sit(&b).unwrap();
+        assert_eq!(second.seat, first.seat, "the seat is taken again");
+        assert_ne!(second, first, "by another sitting");
+        // Now what the first one's connection sent on its way out arrives: nothing of it is the
+        // second's. (What a room can't read, it counts.)
+        desk.room.hear(first, vec![0xFF; 3], Instant::now());
+        desk.room.leave(first);
+        desk.hear();
+        assert_eq!(desk.people(), 1, "a leave from before unseated who sits there now");
+        assert!(desk.table.lines[second.seat].is_some());
+        assert_eq!(desk.table.room.stats().malformed, 0, "a datagram from before was taken as theirs");
+        // Their own words are still theirs.
+        desk.room.hear(second, vec![0xFF; 3], Instant::now());
+        desk.hear();
+        assert_eq!(desk.table.room.stats().malformed, 1);
+        desk.room.leave(second);
+        desk.hear();
+        assert_eq!(desk.people(), 0);
+    }
+
+    #[test]
+    fn a_seat_whose_line_has_gone_is_freed_and_no_other() {
+        let mut desk = Desk::new();
+        let (gone, quiet) = (Wire::default(), Wire::default());
+        let (a, b) = (desk.sit(&gone).unwrap(), desk.sit(&quiet).unwrap());
+        // Neither says a word for ten seconds: being quiet is not being gone.
+        for _ in 0..10 * Toy::TICK_HZ {
+            desk.table.step(&desk.room.gauge);
+        }
+        assert_eq!(desk.people(), 2, "a player who sent nothing lost their seat");
+        assert!(gone.sent.load(Ordering::Relaxed) > 0 && quiet.sent.load(Ordering::Relaxed) > 0);
+        // One line goes, and no leave ever comes for it.
+        gone.cut.store(true, Ordering::Relaxed);
+        desk.table.step(&desk.room.gauge);
+        assert_eq!(desk.people(), 1);
+        assert_eq!(desk.room.gauge.people.load(Ordering::Relaxed), 1, "and it is counted so outside");
+        assert!(desk.table.lines[a.seat].is_none() && desk.table.lines[b.seat].is_some());
+        // Nothing more is sent to it, and the other plays on.
+        let sent = gone.sent.load(Ordering::Relaxed);
+        desk.table.step(&desk.room.gauge);
+        assert_eq!(gone.sent.load(Ordering::Relaxed), sent);
+        assert_eq!(desk.people(), 1);
+    }
+
+    #[test]
+    fn a_room_nobody_can_reach_any_more_stops() {
+        let Desk { room, mail, mut table } = Desk::new();
+        let gauge = room.gauge.clone();
+        assert!(table.hear(&mail, &gauge));
+        drop(room);
+        assert!(!table.hear(&mail, &gauge));
     }
 
     #[test]

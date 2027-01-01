@@ -7,7 +7,7 @@ use netkit_sim::wire::MAX_DATAGRAM;
 use serde_json::{Value, json};
 use wtransport::{Connection, VarInt};
 
-use crate::rooms::{Full, Handle, Rooms, ToRoom};
+use crate::rooms::{Full, Handle, Rooms, Seating};
 
 /// How long someone has to say hello, and how much they may say.
 const HELLO: Duration = Duration::from_secs(5);
@@ -23,12 +23,12 @@ const OTHER_RULES: &str =
 /// Tells the room they've gone, however this ends.
 struct Seated {
     room: Handle,
-    seat: usize,
+    who: Seating,
 }
 
 impl Drop for Seated {
     fn drop(&mut self) {
-        self.room.send(ToRoom::Leave { seat: self.seat });
+        self.room.leave(self.who);
     }
 }
 
@@ -47,7 +47,7 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
     let hello: Value = serde_json::from_slice(&hello).unwrap_or(Value::Null);
     let seated = seat(&hello, &line, rooms).await;
     let answer = match &seated {
-        Ok(s) => json!({ "seat": s.seat, "room": s.room.code }),
+        Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
         Err(why) => json!({ "error": why }),
     };
     tx.write_all(format!("{answer}\n").as_bytes()).await?;
@@ -66,7 +66,7 @@ pub async fn run<G: Game>(line: Connection, rooms: &Rooms<G>) -> anyhow::Result<
             continue;
         }
         allowed -= 1.0;
-        if !seated.room.send(ToRoom::Data { seat: seated.seat, datagram, at }) {
+        if !seated.room.hear(seated.who, datagram, at) {
             line.close(VarInt::from_u32(1), b"the match closed");
             break;
         }
@@ -88,8 +88,8 @@ async fn seat<G: Game>(hello: &Value, line: &Connection, rooms: &Rooms<G>) -> Re
             Full::Room => "that room is full",
             Full::Server => "the server is full",
         })?;
-        if let Some(seat) = room.join(line.clone()).await {
-            return Ok(Seated { room, seat });
+        if let Some(who) = room.join(line.clone()).await {
+            return Ok(Seated { room, who });
         }
     }
     Err("that room is full")
