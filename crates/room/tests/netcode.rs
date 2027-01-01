@@ -135,6 +135,43 @@ fn a_player_is_where_they_predicted_and_every_act_is_done_once() {
         s.records as f64 / s.datagrams as f64
     );
     assert_eq!((s.malformed, s.events_dropped), (0, 0));
+    // An honest player on a bad line is refused nothing and loses nothing: every count of a
+    // fault is still 0. And on this line none of pressure moves either: each packet carries the
+    // inputs before its own, so one lost or late is covered, and everything fits in its tick.
+    assert_eq!(faults(s), [0; 7], "{s:?}");
+    assert_eq!((s.inputs_late, s.events_held, s.records_held), (0, 0, 0), "{s:?}");
+}
+
+/// The counts that an honest player never moves, whatever their line: what was not a packet of a
+/// page's, what was outside its windows, and what was dropped or put off for being too much.
+fn faults(s: &netkit_room::Stats) -> [u64; 7] {
+    [
+        s.malformed,
+        s.inputs_ahead,
+        s.acts_out_of_window,
+        s.acts_deferred,
+        s.events_dropped,
+        s.event_gaps,
+        s.retold_dropped,
+    ]
+}
+
+#[test]
+fn an_honest_match_on_a_clean_line_moves_no_count_of_a_drop_or_a_refusal() {
+    let mut w = World::new(4, true, 0.0, 0.0);
+    let mut done = 0;
+    for n in 0..1_800 {
+        if n > 60 && n % 20 == 0 {
+            done += 1;
+            w.clients.iter_mut().for_each(|c| assert!(c.1.act(Pick { what: done })));
+        }
+        w.tick();
+    }
+    let s = w.room.stats();
+    assert_eq!(faults(s), [0; 7], "{s:?}");
+    // Nor any of pressure: nothing came late, and everything fitted in its tick.
+    assert_eq!((s.inputs_late, s.events_held, s.records_held), (0, 0, 0), "{s:?}");
+    assert!(s.datagrams >= 1_800 * 4 && w.room.game().picks >= (done - 2) * 4);
 }
 
 /// How often a player was not where their page said they would be, over a line that loses `loss`:

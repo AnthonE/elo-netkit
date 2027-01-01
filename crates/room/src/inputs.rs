@@ -39,6 +39,17 @@ pub struct Inputs<G: Game> {
     pub echo: (u16, u64),
 }
 
+/// What became of a packet ([`Inputs::take`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    /// It had inputs, and every one was for a tick already stepped.
+    pub late: bool,
+    /// It had an input for a tick too far ahead to keep.
+    pub ahead: bool,
+    /// Acts in it numbered past the window, and so not kept.
+    pub acts_past: u32,
+}
+
 impl<G: Game> Default for Inputs<G> {
     fn default() -> Self {
         Self {
@@ -78,22 +89,30 @@ impl<G: Game> Inputs<G> {
     };
 
     /// A packet that came at `now_us`, with tick `next` about to be stepped (1 or later).
-    pub fn take(&mut self, p: &InputPacket<G::Input, G::Act>, now_us: u64, next: u32) {
+    ///
+    /// What it could not use is said, for the room to count: nothing here is dropped unseen.
+    pub fn take(&mut self, p: &InputPacket<G::Input, G::Act>, now_us: u64, next: u32) -> Taken {
+        let mut took = Taken { late: p.n_inputs > 0 && p.tick < next, ..Taken::default() };
         for (back, i) in p.inputs[..p.n_inputs].iter().enumerate() {
             // Not one already stepped, nor one so far ahead it would push out a nearer.
-            if let Some(t) = p.tick.checked_sub(back as u32)
-                && t >= next
-                && t - next < SLOTS - 2
-            {
+            let Some(t) = p.tick.checked_sub(back as u32).filter(|t| *t >= next) else { continue };
+            if t - next < SLOTS - 2 {
                 self.held[(t % SLOTS) as usize] = (t, *i);
+            } else {
+                took.ahead = true;
             }
         }
         for a in &p.acts[..p.n_acts] {
-            if usize::from(a.seq.wrapping_sub(self.act_next)) < ACT_WINDOW {
+            let ahead = a.seq.wrapping_sub(self.act_next);
+            if usize::from(ahead) < ACT_WINDOW {
                 self.acts[usize::from(a.seq) % ACT_WINDOW] = Some(*a);
+            } else if ahead < 1 << 15 {
+                // (The other half of the numbers are acts done already, sent until that is known.)
+                took.acts_past += 1;
             }
         }
         self.echo = (p.time_ms, now_us);
+        took
     }
 
     /// The input for tick `t`: the player's, or one to stand in for it.

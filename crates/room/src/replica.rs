@@ -397,7 +397,7 @@ impl<G: Game> Replica<G> {
             let mut again = events;
             if part == 0 {
                 self.write_me(&mut w, now, me);
-                (events, again) = self.write_events(&mut w, now, self.queue.is_empty());
+                (events, again) = self.write_events(&mut w, now, self.queue.is_empty(), stats);
             }
             self.held[k * Self::HELD..][..Self::HELD].fill(0);
             while let Some(&(_, i)) = self.queue.get(next) {
@@ -419,6 +419,8 @@ impl<G: Game> Replica<G> {
             stats.bytes += n as u64;
             emit(&buf[..n]);
         }
+        // What had no room this tick goes in the next, by its weight: said, not silent.
+        stats.records_held += (self.queue.len() - next) as u64;
     }
 
     fn write_me(&mut self, w: &mut BitWriter<'_>, now: u32, me: &G::Me) {
@@ -441,7 +443,13 @@ impl<G: Game> Replica<G> {
     /// the room left, the oldest still on their way go again, so a datagram lost or overtaken
     /// costs them a tick and not a round trip. Returns the numbers the owed ones are among, and
     /// the numbers of which every one not yet arrived is in this datagram.
-    fn write_events(&mut self, w: &mut BitWriter<'_>, now: u32, alone: bool) -> ((u16, u16), (u16, u16)) {
+    fn write_events(
+        &mut self,
+        w: &mut BitWriter<'_>,
+        now: u32,
+        alone: bool,
+        stats: &mut Stats,
+    ) -> ((u16, u16), (u16, u16)) {
         let first = self.event_first;
         let waiting = self.waiting();
         let at = |k: usize| usize::from(first.wrapping_add(k as u16)) % OUTBOX;
@@ -482,6 +490,8 @@ impl<G: Game> Replica<G> {
             k += n;
             to = first.wrapping_add(k as u16);
         }
+        // Those still owed (all are from where the writing stopped) wait for the next tick.
+        stats.events_held += (k..waiting).filter(|j| self.events[at(*j)].post == Post::Owed).count() as u64;
         // Again, from the oldest: runs of those on their way in an earlier datagram, up to the
         // first that doesn't fit or is owed still. Every one before that is in this datagram or
         // has arrived.

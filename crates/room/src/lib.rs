@@ -10,7 +10,7 @@ mod replica;
 #[doc(hidden)]
 pub mod toy;
 
-pub use inputs::Inputs;
+pub use inputs::{Inputs, Taken};
 pub use replica::{GAP_ROOM, MAX_PARTS, OUTBOX, RETOLD, Replica};
 
 use std::any::TypeId;
@@ -46,6 +46,22 @@ pub struct Stats {
     /// held up are not among them if they were made at the pace, so many is a page that isn't ours
     /// or a game whose players do act faster.
     pub acts_deferred: u64,
+    /// Packets none of whose inputs could be used: every tick they were for had been stepped
+    /// already. A line that delays more than the buffer covers does this to an honest player
+    /// (their page reads it as `missed`), so it is pressure and no fault.
+    pub inputs_late: u64,
+    /// Packets with inputs for ticks too far ahead to keep: a clock that has run away, or a
+    /// page that isn't ours.
+    pub inputs_ahead: u64,
+    /// Acts numbered past all a page of ours holds unconfirmed: not kept. (One of ours sends an
+    /// act until it is done, so it loses nothing by it.)
+    pub acts_out_of_window: u64,
+    /// Events that had no room in their tick's datagram and went in a later one: each is
+    /// counted once for every tick it waited.
+    pub events_held: u64,
+    /// Entities with something new to say that had no room in their tick's datagrams, counted
+    /// once for every tick they waited ([`View::put_first`] says which go first).
+    pub records_held: u64,
 }
 
 struct Seat<G: Game> {
@@ -228,7 +244,10 @@ impl<G: Game> Room<G> {
         }
         let p = InputPacket::<G::Input, G::Act>::decode(bytes).inspect_err(|_| self.stats.malformed += 1)?;
         s.replica.on_ack(p.ack);
-        s.inputs.take(&p, now_us, self.tick + 1);
+        let took = s.inputs.take(&p, now_us, self.tick + 1);
+        self.stats.inputs_late += u64::from(took.late);
+        self.stats.inputs_ahead += u64::from(took.ahead);
+        self.stats.acts_out_of_window += u64::from(took.acts_past);
         Ok(())
     }
 
