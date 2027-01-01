@@ -213,6 +213,7 @@ async fn each_refusal_and_each_drop_moves_the_count_of_its_cause() {
     let (_l, said) = say(&s, &hello::<Toy>("no spaces")).await;
     assert!(said.contains("letters, digits and dashes"), "{said}");
     assert_eq!((n("hello_other_rules"), n("hello_bad"), n("handshakes_wrong_path")), (1, 2, 1));
+    assert_eq!((n("handshakes_failed"), n("handshakes_timed_out")), (0, 0), "each under one cause");
 
     // A room of its own, and a second by another code: past its share.
     let (seated, said) = say(&s, &hello::<Toy>("ours")).await;

@@ -112,7 +112,8 @@ counted! {
         refused_address_share,
         /// Connections refused: their address has opened its share this while.
         refused_address_pace,
-        /// Handshakes that failed, that asked for a path that isn't ours, and that ran out of time.
+        /// Handshakes that failed, that asked for a path that isn't ours, and that ran out of time:
+        /// each under one of the three.
         handshakes_failed,
         handshakes_wrong_path,
         handshakes_timed_out,

@@ -244,28 +244,39 @@ async fn take_players<G: Game>(
         up(&counts.connections_admitted);
         let rooms = rooms.clone();
         tokio::spawn(async move {
+            // (Set once a path that isn't ours was asked for: that is then what became of it,
+            // whether or not they are told so in time.)
+            let wrong_path = std::sync::atomic::AtomicBool::new(false);
             let shake = async {
                 let request = incoming.await?;
                 if request.path() != endpoint::PATH {
-                    up(&rooms.counts.server.handshakes_wrong_path);
+                    wrong_path.store(true, Ordering::Relaxed);
                     request.not_found().await;
-                    anyhow::bail!("not a path of ours");
+                    return Ok(None);
                 }
-                anyhow::Ok(request.accept().await?)
+                anyhow::Ok(Some(request.accept().await?))
             };
-            match tokio::time::timeout(admit::HANDSHAKE, shake).await {
-                Ok(Ok(line)) => {
+            // One handshake, one count: done, or under the one cause it was not.
+            let shaken = tokio::time::timeout(admit::HANDSHAKE, shake).await;
+            let counts = &rooms.counts.server;
+            match shaken {
+                Ok(Ok(Some(line))) => {
                     pass.established();
                     if let Err(e) = session::run(line, &rooms).await {
                         tracing::debug!("a player's line ended: {e}");
                     }
                 }
+                _ if wrong_path.load(Ordering::Relaxed) => {
+                    up(&counts.handshakes_wrong_path);
+                    tracing::debug!("a handshake asked for a path that isn't ours");
+                }
+                Ok(Ok(None)) => {}
                 Ok(Err(e)) => {
-                    up(&rooms.counts.server.handshakes_failed);
+                    up(&counts.handshakes_failed);
                     tracing::debug!("a handshake failed: {e}");
                 }
                 Err(_) => {
-                    up(&rooms.counts.server.handshakes_timed_out);
+                    up(&counts.handshakes_timed_out);
                     tracing::debug!("a handshake took too long");
                 }
             }
