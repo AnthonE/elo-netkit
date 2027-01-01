@@ -120,6 +120,53 @@ pub fn read<R: Record>(r: &mut BitReader<'_>, base: &[u32]) -> Result<Words, Dec
 /// let b = Ball { x: 1.0, hue: 3, ..Ball::default() };
 /// assert_eq!(b.crossed().hue, 3);
 /// ```
+///
+/// A width that the kind can't cross in does not compile, and the error names the field: a
+/// `range` takes 2 to 32 bits (one bit has no step between its ends) and its ends go up, an
+/// `angle` 1 to 31, `bits` and `int` 1 to 32.
+///
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(-1.0, 1.0, 1) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(-1.0, 1.0, 33) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { x: range(1.0, 1.0, 8) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { turn: angle(0) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { turn: angle(32) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { hue: bits(0) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { hue: bits(33) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { score: int(0) } }
+/// ```
+/// ```compile_fail
+/// netkit_wire::record! { struct Bad { score: int(33) } }
+/// ```
+///
+/// The narrowest and the widest of each do:
+///
+/// ```
+/// netkit_wire::record! {
+///     struct Ends {
+///         a: range(-1.0, 1.0, 2), b: range(0.0, 1.0, 32), c: angle(1), d: angle(31),
+///         e: bits(1), f: bits(32), g: int(1), h: int(32),
+///     }
+/// }
+/// use netkit_wire::Record;
+/// let e = Ends { a: 1.0, b: 1.0, c: 3.0, d: 3.0, e: 1, f: u32::MAX, g: -1, h: i32::MIN }.crossed();
+/// assert_eq!((e.a, e.b, e.e, e.f, e.g, e.h), (1.0, 1.0, 1, u32::MAX, -1, i32::MIN));
+/// assert!(e.c.is_finite() && (e.d - 3.0).abs() < 1e-6);
+/// ```
 #[macro_export]
 macro_rules! record {
     ($(#[$m:meta])* $v:vis struct $name:ident {
@@ -161,6 +208,12 @@ macro_rules! record {
                 out
             }
         }
+
+        // A width its kind can't cross in stops the build here, by the field's name: in a release
+        // build the shifts it would reach wrap without a word, and a one-bit range divides 0 by 0.
+        const _: () = {
+            $($crate::__field!(check $name $f $k $($($a),+)?);)*
+        };
     };
 }
 
@@ -189,6 +242,43 @@ macro_rules! __field {
     (ty $other:ident) => {
         compile_error!("a field is range(lo, hi, bits), angle(bits), float, bits(n), int(n) or flag")
     };
+
+    (check $r:ident $f:ident range $lo:expr, $hi:expr, $n:expr) => {
+        assert!(
+            $crate::record::within($n, 2, 32),
+            concat!("`", stringify!($r), ".", stringify!($f), "`: a range crosses in 2 to 32 bits")
+        );
+        assert!(
+            $lo < $hi,
+            concat!(
+                "`",
+                stringify!($r),
+                ".",
+                stringify!($f),
+                "`: a range goes from its low end up to its high"
+            )
+        );
+    };
+    (check $r:ident $f:ident angle $n:expr) => {
+        assert!(
+            $crate::record::within($n, 1, 31),
+            concat!("`", stringify!($r), ".", stringify!($f), "`: an angle crosses in 1 to 31 bits")
+        );
+    };
+    (check $r:ident $f:ident bits $n:expr) => {
+        assert!(
+            $crate::record::within($n, 1, 32),
+            concat!("`", stringify!($r), ".", stringify!($f), "`: bits(n) is 1 to 32 bits")
+        );
+    };
+    (check $r:ident $f:ident int $n:expr) => {
+        assert!(
+            $crate::record::within($n, 1, 32),
+            concat!("`", stringify!($r), ".", stringify!($f), "`: int(n) is 1 to 32 bits")
+        );
+    };
+    // (A float and a flag have no width to get wrong; anything else is refused elsewhere.)
+    (check $($rest:tt)*) => {};
 
     (width range $lo:expr, $hi:expr, $n:expr) => {
         $n
@@ -287,6 +377,12 @@ macro_rules! __field {
     };
 }
 
+/// Whether a field's width is one its kind has.
+#[doc(hidden)]
+pub const fn within(bits: u32, least: u32, most: u32) -> bool {
+    least <= bits && bits <= most
+}
+
 /// `v`, or the most `bits` bits hold.
 #[doc(hidden)]
 #[inline]
@@ -350,6 +446,23 @@ mod tests {
         let over = All { hue: 900, score: 900, ..All::default() }.crossed();
         assert_eq!((over.hue, over.score), (31, 31));
         assert_eq!(All { score: -900, ..All::default() }.crossed().score, -32);
+    }
+
+    #[test]
+    fn every_legal_width_keeps_its_ends_whatever_bits_arrive() {
+        crate::record! { struct Wide { a: range(-3.0, 9.0, 32), b: angle(31), c: int(32), d: bits(32) } }
+        crate::record! { struct Thin { a: range(-3.0, 9.0, 2), b: angle(1), c: int(1), d: bits(1) } }
+        for w in [0, 1, 2, 3, 0x7FFF_FFFF, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+            // (As they come off the wire: no more bits than the field has.)
+            let wide = Wide::from_words(&[w, w >> 1, w, w]);
+            let thin = Thin::from_words(&[w & 3, w & 1, w & 1, w & 1]);
+            for (a, b) in [(wide.a, wide.b), (thin.a, thin.b)] {
+                assert!((-3.0..=9.0).contains(&a), "{w:#x}: {a}");
+                assert!(b.is_finite() && b.abs() <= core::f32::consts::PI, "{w:#x}: {b}");
+            }
+            assert_eq!((wide.c, wide.d), (w as i32, w));
+            assert_eq!((thin.c, thin.d), (-((w & 1) as i32), w & 1));
+        }
     }
 
     #[test]

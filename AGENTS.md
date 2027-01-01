@@ -35,7 +35,9 @@ true of yours goes in `e2e/mine.mjs`.
 | `score: int(12)` | `i32` | 12 bits with a sign; more is clamped |
 | `alive: flag` | `bool` | 1 bit |
 
-On the page they are numbers under the same names; a flag is 0 or 1.
+On the page they are numbers under the same names; a flag is 0 or 1. A width
+a kind can't have (a `range` of 1 bit, `bits(33)`) does not compile, and the
+error names the field.
 
 | you want | it goes in |
 |---|---|
