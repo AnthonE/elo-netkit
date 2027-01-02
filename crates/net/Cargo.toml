@@ -30,5 +30,8 @@ tracing = "0.1"
 # the transport profile (`endpoint::transport`).
 wtransport = { git = "https://github.com/BiagioFesta/wtransport", rev = "b16674edca87e52969e32d9f969a34e2c4abd1c2", features = ["dangerous-configuration", "quinn"] }
 
+[dev-dependencies]
+netkit-alloc.workspace = true
+
 [lints]
 workspace = true

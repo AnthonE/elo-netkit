@@ -136,7 +136,7 @@ fn a_page_out_of_view_and_back_allocates_nothing() {
     let seat = room.join().unwrap();
     let mut c = Client::<Chatty>::new();
     let mut mail = [([0u8; 1200], 0usize); 4];
-    let (mut now, mut heard, mut missed) = (1.0, 0, 0);
+    let (mut now, mut heard, mut missed, mut drawn) = (1.0, 0, 0, 0);
     for n in 0..900 {
         let mut k = 0;
         room.step();
@@ -163,6 +163,8 @@ fn a_page_out_of_view_and_back_allocates_nothing() {
                     netkit_client::Heard::Missed(n) => missed += n,
                 }
             }
+            // What a frame draws: the player and the things, as they are at its moment.
+            drawn += c.things(now).count() + usize::from(c.me(now).is_some());
             c.update(now, wander(n, seat)).then(|| c.packet(now, &mut buf).unwrap())
         });
         assert_eq!(heap, 0, "tick {n}");
@@ -172,4 +174,5 @@ fn a_page_out_of_view_and_back_allocates_nothing() {
     }
     // (All it held was heard at its first frame back: two thousand, and word of the rest.)
     assert!(heard > 2_000 && missed > 10_000, "{heard} {missed}");
+    assert!(drawn > 300, "{drawn}");
 }
