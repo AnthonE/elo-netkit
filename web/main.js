@@ -151,17 +151,21 @@ async function play(online) {
       : await local(kit, { ping: Number(ask.get("ping") ?? 0), loss: Number(ask.get("loss") ?? 0) });
     match?.close();
     game.match = next;
+    // A match in the tab that stopped is the game's own failing, and another would stop as it
+    // did: what it said stays up, and nothing is begun again.
     next.onend = (why) => {
-      say(`${why[0].toUpperCase()}${why.slice(1)}. Playing here instead.`);
+      if (!online) return say(`${capital(why)}.`, Infinity);
+      say(`${capital(why)}. Playing here instead.`);
       play(false);
     };
     next.onaway = () => say("The line dropped. Getting your seat back…");
     next.onback = () => say("Back in your seat.");
-    next.onstopping = (why, seconds) => say(`${why[0].toUpperCase()}${why.slice(1)} in ${seconds} s.`);
+    next.onstopping = (why, seconds) => say(`${capital(why)} in ${seconds} s.`);
     $("play").textContent = online ? "Play here with bots" : "Play online";
   } catch (e) {
-    say(`Can't play online: ${e.message}.`);
-    if (!match) await play(false);
+    if (!online) say(`${capital(e.message)}.`, Infinity);
+    else say(`Can't play online: ${e.message}.`);
+    if (online && !match) await play(false);
   }
   $("play").disabled = false;
 }
@@ -173,10 +177,11 @@ function buy() {
   game.match?.act({ what: BUY_SHIELD });
 }
 
+const capital = (words) => `${words[0].toUpperCase()}${words.slice(1)}`;
 let quiet = 0;
-function say(text) {
+function say(text, ms = 4000) {
   $("said").textContent = text;
-  quiet = performance.now() + 4000;
+  quiet = performance.now() + ms;
 }
 
 const called = (seat, me) => (seat === me.seat ? "you" : `player ${seat + 1}`);
