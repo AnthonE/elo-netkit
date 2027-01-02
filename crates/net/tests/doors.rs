@@ -1,8 +1,9 @@
 //! What QUIC really holds, over real sockets. A peer that finishes QUIC's handshake but grants
 //! the server no stream to write on, so that its SETTINGS can never go, is let go once the
-//! handshake's deadline passes, however long it keeps its line alive: that was the transport
-//! library's leak (the revision `Cargo.toml` pins has the fix), and the connection lived on
-//! outside every count. Past a ceiling on what QUIC holds a new connection is refused; and one
+//! handshake's deadline passes, however long it keeps its line alive, and so is one that leaves
+//! the handshakes undone any other way there is: each was the transport library's leak (the
+//! library as kept in `vendor/wtransport` has the fixes), and the connection lived on outside
+//! every count. Past a ceiling on what QUIC holds a new connection is refused; and one
 //! address opening and closing connections as fast as it can, each lingering in QUIC's count
 //! while it closes, can't fill that ceiling and shut everyone else out.
 
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use netkit_net::admit::{HANDSHAKE, Limits, QUIC_HEADROOM};
 use netkit_net::bot::Bot;
-use netkit_net::endpoint::{BIDI_STREAMS, STREAM_WINDOW, UNI_STREAMS};
+use netkit_net::endpoint::{BIDI_STREAMS, PATH, STREAM_WINDOW, UNI_STREAMS};
 use netkit_net::{Config, Server, serve};
 use netkit_room::toy::Toy;
 use rustls::DigitallySignedStruct;
@@ -231,140 +232,6 @@ async fn what_a_player_parks_on_a_stream_nobody_reads_is_bounded() -> anyhow::Re
     Ok(())
 }
 
-/// What a peer does once QUIC is up, in place of WebTransport's handshake.
-#[derive(Clone, Copy, Debug)]
-enum Stall {
-    /// Opens no stream at all.
-    Nothing,
-    /// Opens a stream that goes both ways and writes half of a frame's header on it.
-    HalfABothWays,
-    /// Opens a stream that goes one way and writes half of its kind on it.
-    HalfAOneWay,
-}
-
-/// How long past the handshake's deadline QUIC held a peer that finished QUIC, did `stall` and
-/// then only kept its line alive: watched for `watch` past the deadline.
-async fn held_past_the_deadline(stall: Stall, watch: Duration) -> anyhow::Result<(Duration, Server)> {
-    let (server, at) = server(Limits::default()).await;
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(200)));
-    let began = Instant::now();
-    let conn = peer(HERE, transport)?.connect(at, "localhost")?.await?;
-    // (0x40 opens a two-byte number: the stream's reader waits for the byte that never comes.)
-    let _kept: (Option<quinn::SendStream>, Option<quinn::RecvStream>) = match stall {
-        Stall::Nothing => (None, None),
-        Stall::HalfABothWays => {
-            let (mut tx, rx) = conn.open_bi().await?;
-            tx.write_all(&[0x40]).await?;
-            (Some(tx), Some(rx))
-        }
-        Stall::HalfAOneWay => {
-            let mut tx = conn.open_uni().await?;
-            tx.write_all(&[0x40]).await?;
-            (Some(tx), None)
-        }
-    };
-    assert_eq!(held(&server, 1, 2.0).await, 1, "the connection isn't counted");
-    let deadline = began + HANDSHAKE;
-    while server.connections() > 0 && Instant::now() < deadline + watch {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let past = Instant::now().saturating_duration_since(deadline);
-    println!(
-        "{stall:?}: held {:.2} s past the deadline, {} still held",
-        past.as_secs_f64(),
-        server.connections()
-    );
-    Ok((past, server))
-}
-
-/// Past its deadline a handshake is nobody's: not QUIC's to hold, and counted once as what it was.
-async fn let_go_at_the_deadline(stall: Stall) -> anyhow::Result<()> {
-    let (past, server) = held_past_the_deadline(stall, Duration::from_secs(8)).await?;
-    assert!(past < Duration::from_secs(1), "{stall:?}: QUIC held it {past:?} past the deadline");
-    assert_eq!(server.connections(), 0);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1), "counted once, as what it was");
-    assert_eq!(server.counts().get("handshakes_failed"), Some(0));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_peer_that_opens_no_stream_is_let_go_at_its_deadline() -> anyhow::Result<()> {
-    let_go_at_the_deadline(Stall::Nothing).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_handshake_left_half_done_is_counted_once() -> anyhow::Result<()> {
-    let (_, server) = held_past_the_deadline(Stall::HalfABothWays, Duration::from_secs(1)).await?;
-    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1));
-    assert_eq!(server.counts().get("handshakes_failed"), Some(0));
-    Ok(())
-}
-
-// The two below fail, and are ignored until the transport library closes a connection whose
-// driver was dropped: its tasks reading a stream's header keep the connection, the server is
-// handed nothing to close it by before a session is asked for, and the peer's pings (or the
-// server's own) keep it from idling out. Held 8.00 s of the 8 watched past the deadline, each
-// kind of stream; with that close in the library, 0.09 s. Until then `admit`'s last rule bounds
-// what one address can leave (`an_address_leaving_handshakes_half_done_cant_fill_quic`).
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the transport library keeps the connection: held 8 s of 8 past the deadline"]
-async fn half_a_header_on_a_stream_both_ways_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
-    let_go_at_the_deadline(Stall::HalfABothWays).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "the transport library keeps the connection: held 8 s of 8 past the deadline"]
-async fn half_a_header_on_a_stream_one_way_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
-    let_go_at_the_deadline(Stall::HalfAOneWay).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_address_leaving_handshakes_half_done_cant_fill_quic() -> anyhow::Result<()> {
-    // Four connections in all and sixteen in QUIC, two an address, this machine as any other.
-    let limits = Limits {
-        connections: 4,
-        quic_connections: 4 * QUIC_HEADROOM,
-        per_address: 2,
-        loopback_excepted: false,
-        ..Limits::default()
-    };
-    let (server, at) = server(limits).await;
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(200)));
-    let stingy = peer([127, 0, 0, 2], transport)?;
-    // One address opens all it is let, leaves half a header on each and keeps every line alive,
-    // for four deadlines and a bit.
-    let (mut kept, mut most, began) = (vec![], 0, Instant::now());
-    while began.elapsed() < HANDSHAKE * 4 + Duration::from_secs(2) {
-        if let Ok(Ok(conn)) =
-            tokio::time::timeout(Duration::from_secs(1), stingy.connect(at, "localhost")?).await
-            && let Ok(mut tx) = conn.open_uni().await
-        {
-            tx.write_all(&[0x40]).await?;
-            kept.push((conn, tx));
-        }
-        most = most.max(server.connections());
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    let refused = server.counts().get("refused_address_stalled").unwrap_or(0);
-    println!(
-        "one address opened {} and left each half done: QUIC held {most} at most of {}, {} now; refused for it {refused}",
-        kept.len(),
-        limits.quic_connections,
-        server.connections(),
-    );
-    // What it left is a server's worth and three times its own share at most, not the ceiling...
-    assert!(most <= (limits.connections + 3 * limits.per_address) as usize, "QUIC held {most} of its");
-    assert!(refused > 0, "and it was refused as what it is");
-    // ...and whoever else comes is seated.
-    let player = Bot::<Toy>::join("127.0.0.1", server.udp, server.cert.as_deref(), "").await;
-    assert!(player.is_ok(), "shut out by one address's half handshakes: {:?}", player.err());
-    Ok(())
-}
-
 /// The first packet of a connection to a server, as some client would send it: taken off the
 /// wire on its way to nobody.
 async fn first_packet() -> anyhow::Result<Vec<u8>> {
@@ -375,57 +242,6 @@ async fn first_packet() -> anyhow::Result<Vec<u8>> {
     let n = tokio::time::timeout(Duration::from_secs(2), nobody.recv(&mut packet)).await??;
     packet.truncate(n);
     Ok(packet)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_address_someone_only_wrote_on_packets_is_let_in_all_the_same() -> anyhow::Result<()> {
-    let limits = Limits {
-        connections: 4,
-        quic_connections: 4 * QUIC_HEADROOM,
-        per_address: 2,
-        loopback_excepted: false,
-        ..Limits::default()
-    };
-    let (server, at) = server(limits).await;
-    let stalled = || server.counts().get("refused_address_stalled").unwrap_or(0);
-    // One address makes the pile, and is refused for it.
-    let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(200)));
-    let stingy = peer([127, 0, 0, 2], transport)?;
-    let (mut kept, began) = (vec![], Instant::now());
-    while stalled() == 0 {
-        assert!(began.elapsed() < Duration::from_secs(60), "no pile was made");
-        if let Ok(Ok(conn)) =
-            tokio::time::timeout(Duration::from_secs(1), stingy.connect(at, "localhost")?).await
-            && let Ok(mut tx) = conn.open_uni().await
-        {
-            tx.write_all(&[0x40]).await?;
-            kept.push((conn, tx));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    // Then an address's share of first packets that say they come from someone else, who
-    // answers none of them; and time enough for a handshake begun for them to run out.
-    let (was, retried) = (stalled(), server.counts().get("connections_retried").unwrap_or(0));
-    let forger = tokio::net::UdpSocket::bind("127.0.0.3:0").await?;
-    for _ in 0..limits.per_address {
-        forger.send_to(&first_packet().await?, at).await?;
-    }
-    tokio::time::sleep(HANDSHAKE + Duration::from_secs(1)).await;
-    drop(forger);
-    let retried = server.counts().get("connections_retried").unwrap_or(0) - retried;
-    // Whoever is really at that address comes in.
-    let there = peer([127, 0, 0, 3], quinn::TransportConfig::default())?;
-    let came = tokio::time::timeout(Duration::from_secs(3), there.connect(at, "localhost")?).await;
-    println!(
-        "{} packets naming an address, none answered: sent a Retry {retried}, then its own came {}; refused for them {}",
-        limits.per_address,
-        if matches!(came, Ok(Ok(_))) { "in" } else { "to nothing" },
-        stalled() - was,
-    );
-    assert!(matches!(came, Ok(Ok(_))), "refused for handshakes it never began: {came:?}");
-    assert_eq!(stalled(), was, "and counted as having left them");
-    Ok(())
 }
 
 /// An HTTP/3 request to open a WebTransport session at `path`, written by hand: the frame a page's
@@ -441,6 +257,313 @@ fn connect_to(path: &str) -> Vec<u8> {
     frame
 }
 
+/// A peer's own settings, on the stream they go on: none, which is enough.
+const SETTINGS: [u8; 3] = [0x00, 0x04, 0x00];
+
+/// How many bytes the server writes before it is asked anything: its settings, which a peer
+/// that takes that much and no more leaves it no room to write an answer after.
+async fn what_the_server_says_first(at: SocketAddr) -> anyhow::Result<u32> {
+    let conn = peer(HERE, quinn::TransportConfig::default())?.connect(at, "localhost")?.await?;
+    let mut said = conn.accept_uni().await?;
+    let (mut n, mut buf) = (0, [0u8; 256]);
+    while let Ok(Ok(Some(more))) = tokio::time::timeout(Duration::from_millis(300), said.read(&mut buf)).await
+    {
+        n += more as u32;
+    }
+    conn.close(0u32.into(), b"");
+    Ok(n)
+}
+
+/// What a peer does in place of the handshakes, QUIC's and then WebTransport's: every way found
+/// of leaving them undone while its line stays up.
+#[derive(Clone, Copy, Debug)]
+enum Stall {
+    /// Sends QUIC's first packet and answers nothing the server says to it.
+    NeverFinishesQuic,
+    /// Opens no stream at all.
+    Nothing,
+    /// Opens a stream that goes both ways and writes half of a frame's header on it.
+    HalfABothWays,
+    /// Opens a stream that goes one way and writes half of its kind on it.
+    HalfAOneWay,
+    /// Sends its settings, half a header on a stream of each kind, and asks for no session.
+    SettingsAndHalves,
+    /// Asks for a session and never sends its settings: the request is there, and not looked at.
+    AskedBeforeSettings,
+    /// Asks for a session with half a header beside it, and takes no byte of the answer: the
+    /// request is taken, and never answered.
+    AskedAndTakesNoAnswer,
+    /// The same, for a path that isn't ours.
+    AskedElsewhereAndTakesNoAnswer,
+}
+
+/// How long past the handshake's deadline QUIC held a peer that did `stall` and then only kept
+/// its line alive: watched for `watch` past the deadline.
+async fn held_past_the_deadline(stall: Stall, watch: Duration) -> anyhow::Result<(Duration, Server)> {
+    let (past, server, _) = held_past_the_deadline_of(stall, watch).await?;
+    Ok((past, server))
+}
+
+/// The three ways a handshake that was not done is counted.
+const UNDONE: [&str; 3] = ["handshakes_timed_out", "handshakes_wrong_path", "handshakes_failed"];
+
+/// [`held_past_the_deadline`], and what was counted before the peer came (by a peer that only
+/// listened to what the server says first, where `stall` needs to know that).
+async fn held_past_the_deadline_of(
+    stall: Stall,
+    watch: Duration,
+) -> anyhow::Result<(Duration, Server, [Option<u64>; 3])> {
+    let (server, at) = server(Limits::default()).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    if matches!(stall, Stall::AskedAndTakesNoAnswer | Stall::AskedElsewhereAndTakesNoAnswer) {
+        let first = what_the_server_says_first(at).await?;
+        assert!(first > 0, "the server said nothing first");
+        assert_eq!(held(&server, 0, 3.0).await, 0, "the one that listened is still held");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        transport.receive_window(first.into());
+    }
+    let before = UNDONE.map(|c| server.counts().get(c));
+    let began = Instant::now();
+    // (Whatever keeps the peer's end up is kept to the end.)
+    let mut kept: Vec<Box<dyn std::any::Any>> = vec![];
+    if matches!(stall, Stall::NeverFinishesQuic) {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        silent.send_to(&first_packet().await?, at).await?;
+        kept.push(Box::new(silent));
+    } else {
+        let conn = peer(HERE, transport)?.connect(at, "localhost")?.await?;
+        // (0x40 opens a two-byte number: the stream's reader waits for the byte that never comes.)
+        let (one_way, both_ways, ask) = match stall {
+            Stall::NeverFinishesQuic | Stall::Nothing => (None, false, None),
+            Stall::HalfABothWays => (None, true, None),
+            Stall::HalfAOneWay => (Some(&[0x40][..]), false, None),
+            Stall::SettingsAndHalves => (Some(&SETTINGS[..]), true, None),
+            Stall::AskedBeforeSettings => (None, false, Some(PATH)),
+            Stall::AskedAndTakesNoAnswer => (Some(&SETTINGS[..]), true, Some(PATH)),
+            Stall::AskedElsewhereAndTakesNoAnswer => (Some(&SETTINGS[..]), true, Some("/nope")),
+        };
+        if let Some(first) = one_way {
+            let mut tx = conn.open_uni().await?;
+            tx.write_all(first).await?;
+            kept.push(Box::new(tx));
+            if first == SETTINGS {
+                let mut half = conn.open_uni().await?;
+                half.write_all(&[0x40]).await?;
+                kept.push(Box::new(half));
+            }
+        }
+        // (The request before the half header that goes both ways: the library reads one such
+        // stream's first frame at a time, so behind a half one a request is never read at all,
+        // which is `SettingsAndHalves`.)
+        if let Some(path) = ask {
+            let (mut tx, rx) = conn.open_bi().await?;
+            tx.write_all(&connect_to(path)).await?;
+            kept.push(Box::new((tx, rx)));
+        }
+        if both_ways {
+            let (mut tx, rx) = conn.open_bi().await?;
+            tx.write_all(&[0x40]).await?;
+            kept.push(Box::new((tx, rx)));
+        }
+        kept.push(Box::new(conn));
+    }
+    assert_eq!(held(&server, 1, 2.0).await, 1, "the connection isn't counted");
+    // It is held to its deadline: nothing above ended it sooner, in some other way.
+    tokio::time::sleep(
+        (began + HANDSHAKE - Duration::from_millis(500)).saturating_duration_since(Instant::now()),
+    )
+    .await;
+    assert_eq!(server.connections(), 1, "{stall:?}: let go before its deadline, so not by it");
+    let deadline = began + HANDSHAKE;
+    while server.connections() > 0 && Instant::now() < deadline + watch {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let past = Instant::now().saturating_duration_since(deadline);
+    println!(
+        "{stall:?}: held {:.2} s past the deadline, {} still held",
+        past.as_secs_f64(),
+        server.connections()
+    );
+    drop(kept);
+    Ok((past, server, before))
+}
+
+/// Past its deadline a handshake is nobody's: not QUIC's to hold, and counted once as what it was.
+async fn let_go_at_the_deadline(stall: Stall) -> anyhow::Result<()> {
+    let (past, server, before) = held_past_the_deadline_of(stall, Duration::from_secs(8)).await?;
+    // A connection closed is QUIC's for three more of its probe timeouts, which is what is left
+    // of one let go at the deadline: a tenth of a second here once QUIC has heard the line, and
+    // three seconds of one it never heard back from, a second being its first guess.
+    let closing = match stall {
+        Stall::NeverFinishesQuic => Duration::from_secs(4),
+        _ => Duration::from_secs(1),
+    };
+    assert!(past < closing, "{stall:?}: QUIC held it {past:?} past the deadline");
+    assert_eq!(server.connections(), 0);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ended = [0, 1, 2].map(|c| server.counts().get(UNDONE[c]).unwrap_or(0) - before[c].unwrap_or(0));
+    let as_it_was = match stall {
+        Stall::AskedElsewhereAndTakesNoAnswer => [0, 1, 0],
+        _ => [1, 0, 0],
+    };
+    assert_eq!(ended, as_it_was, "{stall:?}: counted once, as what it was");
+    Ok(())
+}
+
+// Every way there is of leaving the handshakes undone, each let go at the deadline. The two
+// with half a header and nothing else held 8.00 s of the 8 watched past it, each kind of
+// stream, while the transport library kept a connection whose driver was dropped: its tasks
+// reading a stream's header kept it, and the server is handed nothing to close it by before a
+// session is asked for. The library as kept in `vendor/wtransport` closes it there.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_never_finishes_quic_is_let_go_at_its_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::NeverFinishesQuic).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_opens_no_stream_is_let_go_at_its_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::Nothing).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_a_header_on_a_stream_both_ways_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::HalfABothWays).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_a_header_on_a_stream_one_way_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::HalfAOneWay).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handshake_left_half_done_is_counted_once() -> anyhow::Result<()> {
+    let (_, server) = held_past_the_deadline(Stall::HalfABothWays, Duration::from_secs(1)).await?;
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(1));
+    assert_eq!(server.counts().get("handshakes_failed"), Some(0));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_and_no_request_hold_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::SettingsAndHalves).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_before_any_settings_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::AskedBeforeSettings).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_answer_is_never_taken_holds_no_connection_past_the_deadline() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::AskedAndTakesNoAnswer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_another_path_whose_answer_is_never_taken_holds_none_either() -> anyhow::Result<()> {
+    let_go_at_the_deadline(Stall::AskedElsewhereAndTakesNoAnswer).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_leaving_every_handshake_half_done_leaves_quic_nothing_of_them() -> anyhow::Result<()> {
+    // Four connections in all and sixteen in QUIC, two an address, this machine as any other.
+    let limits = Limits {
+        connections: 4,
+        quic_connections: 4 * QUIC_HEADROOM,
+        per_address: 2,
+        loopback_excepted: false,
+        ..Limits::default()
+    };
+    let (server, at) = server(limits).await;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    let stingy = peer([127, 0, 0, 2], transport)?;
+    // One address opens all it is let, leaves half a header on each and keeps every line alive,
+    // for four deadlines and a bit. A second after each one's deadline QUIC holds it no more:
+    // never more than those begun since.
+    let soon = HANDSHAKE + Duration::from_secs(1);
+    let (mut kept, mut most, mut over, began) = (vec![], 0, 0, Instant::now());
+    while began.elapsed() < HANDSHAKE * 4 + Duration::from_secs(2) {
+        if let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_secs(1), stingy.connect(at, "localhost")?).await
+            && let Ok(mut tx) = conn.open_uni().await
+        {
+            tx.write_all(&[0x40]).await?;
+            kept.push((Instant::now(), conn, tx));
+        }
+        let (held, young) = (server.connections(), kept.iter().filter(|k| k.0.elapsed() < soon).count());
+        most = most.max(held);
+        over = over.max(held.saturating_sub(young));
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Every line it left is still kept up at its own end, and none is held at the server's.
+    let left = held(&server, 0, soon.as_secs_f64()).await;
+    let counts = server.counts();
+    println!(
+        "one address opened {} and left each half done, all kept alive: QUIC held {most} at most of {}, {over} at most that were begun over {soon:?} before, {left} in the end; {} handshakes out of time",
+        kept.len(),
+        limits.quic_connections,
+        counts.get("handshakes_timed_out").unwrap_or(0),
+    );
+    assert!(kept.len() >= 3 * limits.per_address as usize, "it opened {} in four deadlines", kept.len());
+    assert_eq!(over, 0, "QUIC held {over} of its past their deadlines");
+    assert_eq!(left, 0, "QUIC holds {left} of its in the end");
+    assert!(most <= limits.per_address as usize + 1, "QUIC held {most} of its at once");
+    assert_eq!(counts.get("handshakes_timed_out"), Some(kept.len() as u64), "each counted as what it was");
+    // Whoever else comes is seated.
+    let player = Bot::<Toy>::join("127.0.0.1", server.udp, server.cert.as_deref(), "").await;
+    assert!(player.is_ok(), "shut out by one address's half handshakes: {:?}", player.err());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_someone_only_wrote_on_packets_is_let_in_all_the_same() -> anyhow::Result<()> {
+    let limits = Limits {
+        connections: 4,
+        quic_connections: 4 * QUIC_HEADROOM,
+        per_address: 2,
+        loopback_excepted: false,
+        ..Limits::default()
+    };
+    let (server, at) = server(limits).await;
+    let refused = || {
+        let counts = server.counts();
+        ["refused_address_share", "refused_address_pace", "refused_server_full", "refused_quic_full"]
+            .map(|c| counts.get(c).unwrap_or(0))
+    };
+    // An address's share of first packets that say they come from someone who answers none of
+    // them: a handshake is begun for each, and runs out of time.
+    let forger = tokio::net::UdpSocket::bind("127.0.0.3:0").await?;
+    let began = Instant::now();
+    for _ in 0..limits.per_address {
+        forger.send_to(&first_packet().await?, at).await?;
+    }
+    assert_eq!(held(&server, limits.per_address as usize, 2.0).await, limits.per_address as usize);
+    tokio::time::sleep((began + HANDSHAKE).saturating_duration_since(Instant::now())).await;
+    // (Closed at the deadline, and QUIC's for three probe timeouts more: three seconds, of a
+    // line it never heard back from.)
+    let left = held(&server, 0, 4.0).await;
+    let past = (began + HANDSHAKE).elapsed();
+    drop(forger);
+    // Whoever is really at that address comes in: nothing is held against them.
+    let was = refused();
+    let there = peer([127, 0, 0, 3], quinn::TransportConfig::default())?;
+    let came = tokio::time::timeout(Duration::from_secs(3), there.connect(at, "localhost")?).await;
+    println!(
+        "{} packets naming an address, none answered: QUIC held them {:.2} s past their deadline and holds {left}, then its own came {}; refused {:?}",
+        limits.per_address,
+        past.as_secs_f64(),
+        if matches!(came, Ok(Ok(_))) { "in" } else { "to nothing" },
+        refused(),
+    );
+    assert_eq!(left, 0, "QUIC holds handshakes nobody was there for");
+    assert!(matches!(came, Ok(Ok(_))), "refused for handshakes it never began: {came:?}");
+    assert_eq!(refused(), was, "and refused at first, for something");
+    assert_eq!(server.counts().get("handshakes_timed_out"), Some(u64::from(limits.per_address)));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_path_that_isnt_ours_holds_no_connection_whatever_else_it_left() -> anyhow::Result<()> {
     let (server, at) = server(Limits::default()).await;
@@ -450,7 +573,7 @@ async fn a_path_that_isnt_ours_holds_no_connection_whatever_else_it_left() -> an
     // Its settings, half a header on a stream beside them, and a whole request for somewhere
     // else: answered at once, and never the library's to keep for the stream left half done.
     let mut control = conn.open_uni().await?;
-    control.write_all(&[0x00, 0x04, 0x00]).await?;
+    control.write_all(&SETTINGS).await?;
     let mut half = conn.open_uni().await?;
     half.write_all(&[0x40]).await?;
     let (mut ask, _answer) = conn.open_bi().await?;

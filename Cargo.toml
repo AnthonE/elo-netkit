@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "game", "play"]
+# The transport library, kept here with one fix of ours (vendor/wtransport/VENDORED.md).
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
