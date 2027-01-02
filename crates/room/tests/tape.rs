@@ -198,6 +198,12 @@ fn a_match_over_bad_lines_plays_again_to_the_same_hash() {
         m.tape.len() as f64 / f64::from(m.ticks)
     );
 
+    // With no bots the seats people left stay empty, and are stepped with nothing held.
+    let bare = played::<0>(true, false);
+    let again = replay::<Odd<0>>(&bare.tape);
+    assert_eq!(again, Ok(Played { ticks: bare.ticks, checked: bare.ticks, end: End::Finished }));
+    assert_ne!(bare.hash, m.hash);
+
     // Written down or not, the same match: every byte on every line, and where the game ends.
     let plain = played::<0>(false, true);
     assert!(plain.tape.is_empty());
