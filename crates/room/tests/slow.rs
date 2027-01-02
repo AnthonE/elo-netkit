@@ -267,7 +267,9 @@ fn a_way_up_that_grew_longer_or_is_full_is_sent_every_tick() {
 /// Tried again as one guess a seat, undone if the seat is behind again within ten seconds: a
 /// lateness that stayed within 300 ms for three seconds of being sent less is taken for the
 /// line's. The three rows here then hold 0 of the last 1,500 ticks and every other row of this
-/// file and of the matrix is as it was, but a line that carries about what one tick in four is
+/// file and of the matrix is as it was, though not every test: the seat the cost test below acks
+/// a second late for good is taken for a longer line too and sent every tick, so that test
+/// fails its own setup. And a line that carries about what one tick in four is
 /// holds its wait as even with nothing lost, and the guess is only found wrong through that
 /// wait, by when it is several times as long: 20 things at 18 kb/s with 64 KB waiting were
 /// 16,433 ms old half the time where 5,250, and 90 datagrams dropped where 0; at 6 kb/s with
