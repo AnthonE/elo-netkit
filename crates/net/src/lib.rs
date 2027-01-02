@@ -201,6 +201,22 @@ struct Site<G: Game> {
 /// Starts a server. It runs until [`Server`] is dropped.
 pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
     install_crypto();
+    // A tape holds its match's salt from its first byte, and the page's folder is handed to
+    // anyone who asks: with the one inside the other a match's salt could be fetched while it
+    // is played. So no server starts that way.
+    if let (Some(page), Some(tapes)) = (&config.page, &config.tapes) {
+        // (Made first: where a folder is, by whatever path it was named, is known once it is.)
+        std::fs::create_dir_all(tapes)?;
+        if let (Ok(page), Ok(tapes)) = (page.canonicalize(), tapes.canonicalize()) {
+            anyhow::ensure!(
+                !tapes.starts_with(&page),
+                "{} is inside the page's folder, {}, which is served: a tape holds its match's \
+                 salt. Keep tapes somewhere else",
+                tapes.display(),
+                page.display()
+            );
+        }
+    }
     let source = match &config.tls {
         Some((cert, key)) => TlsSource::Pem { cert: cert.clone(), key: key.clone() },
         None => TlsSource::SelfSigned { dir: config.keep.clone(), keep: endpoint::KEEP_CERT },

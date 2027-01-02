@@ -28,7 +28,8 @@ refused, not played; any other build's is played, and named where it differs
 if its match comes to what changed. A wrong bit in a file shows as damage or
 as a match that differs, unless it changes nothing the game was handed. A
 tape holds its match's seed and salt from its first byte: DIR is not a
-folder to serve, and a tape is nobody's to see until its match is over.
+folder to serve (with DIR inside the page's folder the server does not
+start), and a tape is nobody's to see until its match is over.
 
 To see what you made, open the page in a browser you can drive. `game.match`
 in its console is the match: `game.match.me`, `game.match.things`,

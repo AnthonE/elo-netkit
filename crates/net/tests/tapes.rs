@@ -88,3 +88,27 @@ async fn every_match_a_real_server_writes_down_plays_again_to_the_same_hash() {
     assert!(played >= ticks, "{played} ticks on tape of the {ticks} counted before the end");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A tape holds its match's salt while the match is played, and the page's folder is served:
+/// a server asked to keep its tapes there does not start, by whatever path it is named.
+#[tokio::test]
+async fn no_server_starts_with_its_tapes_where_its_page_is_served() {
+    let page: PathBuf = std::env::temp_dir().join(format!("netkit-tapes-{}-page", std::process::id()));
+    let _ = std::fs::remove_dir_all(&page);
+    std::fs::create_dir_all(page.join("art")).unwrap();
+    let with = |tapes: PathBuf| Config {
+        http: "127.0.0.1:0".parse().unwrap(),
+        udp: 0,
+        page: Some(page.clone()),
+        tapes: Some(tapes),
+        ..Config::default()
+    };
+    for inside in [page.clone(), page.join("tapes"), page.join("art").join("..").join("kept")] {
+        let Err(why) = serve::<Toy>(with(inside.clone())).await else { panic!("{inside:?} was served") };
+        assert!(why.to_string().contains("inside the page's folder"), "{why}");
+    }
+    // Beside it is somewhere else.
+    let beside = page.with_extension("beside");
+    drop(serve::<Toy>(with(beside.clone())).await.unwrap());
+    let _ = (std::fs::remove_dir_all(&page), std::fs::remove_dir_all(&beside));
+}
