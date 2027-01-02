@@ -194,7 +194,8 @@ needs changing.
   is removed.
 - The server's network (QUIC, every player's line, the page) has two
   threads, and each room one of its own. Two carried 512 players of Tag in
-  0.6 of a core with nothing late: `--net-threads N` (`Config::net_threads`)
+  0.6 of a core with nothing late, on a four-core machine over loopback,
+  which is all that was measured: `--net-threads N` (`Config::net_threads`)
   is for a machine with more players than that and cores to spare.
 
 ## Limits
