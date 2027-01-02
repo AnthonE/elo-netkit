@@ -10,7 +10,10 @@
 //! nothing a room's thread does for it is more than a copy.
 //!
 //! A file is `<seconds>-<number>.tape.part` while its match is played, and `.tape` once its room
-//! has ended; what became of the match (ended, cut short, broken off) is said in the tape. It
+//! has ended; what became of the match (ended, cut short, broken off) is said in the tape. A
+//! room that ends with the queue full for [`LAST_WORD`] lets the last of its tape go: that is
+//! counted (`tapes_failed`), and its file stays a part, cut short, and open until the server
+//! stops. It
 //! holds the match's seed: the folder is not one to serve, and on Unix the files are their
 //! owner's alone to read.
 
@@ -51,6 +54,7 @@ pub(crate) struct Block {
 pub(crate) struct Tapes {
     to: SyncSender<Block>,
     rooms: AtomicU32,
+    counts: Arc<Counts>,
 }
 
 impl Tapes {
@@ -59,14 +63,16 @@ impl Tapes {
         std::fs::create_dir_all(dir)?;
         let (to, from) = sync_channel(QUEUE);
         let dir = dir.to_path_buf();
+        let theirs = counts.clone();
         let writer =
-            thread::Builder::new().name("tapes".into()).spawn(move || write(&dir, &from, &counts))?;
-        Ok((Self { to, rooms: AtomicU32::new(0) }, writer))
+            thread::Builder::new().name("tapes".into()).spawn(move || write(&dir, &from, &theirs))?;
+        Ok((Self { to, rooms: AtomicU32::new(0), counts }, writer))
     }
 
     /// A new room's end of the queue.
     pub fn reel(&self) -> Reel {
-        Reel { to: self.to.clone(), room: self.rooms.fetch_add(1, Ordering::Relaxed) }
+        let room = self.rooms.fetch_add(1, Ordering::Relaxed);
+        Reel { to: self.to.clone(), room, counts: self.counts.clone() }
     }
 }
 
@@ -74,14 +80,17 @@ impl Tapes {
 pub(crate) struct Reel {
     to: SyncSender<Block>,
     room: u32,
+    /// The server's counts: what becomes of a tape as its room ends is counted there, since no
+    /// tick of the room's follows to tell it.
+    counts: Arc<Counts>,
 }
 
 impl Reel {
     /// A reel and the other end of its queue, which holds `queue` blocks.
     #[cfg(test)]
-    pub fn alone(queue: usize) -> (Self, Receiver<Block>) {
+    pub fn alone(queue: usize, counts: Arc<Counts>) -> (Self, Receiver<Block>) {
         let (to, from) = sync_channel(queue);
-        (Self { to, room: 0 }, from)
+        (Self { to, room: 0, counts }, from)
     }
 
     /// The first block of what `room` holds, offered to the queue: false if it had no room.
@@ -112,10 +121,16 @@ impl Reel {
 
     /// The room has ended: the tape says so, unless its game `panicked` (that one is cut short
     /// where it was), and the last of it is handed over. Nobody's tick waits on a room that is
-    /// over, so a full queue is waited on here, for a moment.
+    /// over, so a full queue is waited on here, for a moment: after that the rest is let go,
+    /// and counted.
     pub fn close<G: Game>(&self, room: &mut Room<G>, panicked: bool) {
         if !panicked {
+            let was = room.stats().tape_broken;
             room.end();
+            // A tape with no room left for its end is broken off there, as at any step.
+            if room.stats().tape_broken > was {
+                up(&self.counts.rooms.tapes_broken);
+            }
         }
         let mut tries = LAST_WORD.as_millis() / 5;
         loop {
@@ -124,6 +139,8 @@ impl Reel {
                     return;
                 }
             } else if tries == 0 {
+                up(&self.counts.server.tapes_failed);
+                tracing::warn!("a match's tape is not kept to its end: nothing took it in {LAST_WORD:?}");
                 return;
             } else {
                 tries -= 1;

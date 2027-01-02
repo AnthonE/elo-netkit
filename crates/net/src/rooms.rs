@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn a_rooms_tape_goes_to_the_queue_as_it_is_played_and_ends_with_the_room() {
         use netkit_room::tape::{End, Played, replay};
-        let (reel, from) = Reel::alone(4);
+        let (reel, from) = Reel::alone(4, Arc::default());
         let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
         let mut tape = taped(&mut table, &from, 3_000, true);
         assert_eq!(table.room.stats().tape_broken, 0);
@@ -1900,7 +1900,7 @@ mod tests {
     fn a_tape_nobody_writes_is_broken_off_and_counted_and_the_room_goes_on() {
         use netkit_room::tape::{End, Played, replay};
         // A queue of one block, and nobody at its other end for a hundred seconds.
-        let (reel, from) = Reel::alone(1);
+        let (reel, from) = Reel::alone(1, Arc::default());
         let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
         let gauge = Gauge::default();
         (0..3_000).for_each(|_| table.step(&gauge));
@@ -1916,6 +1916,29 @@ mod tests {
             Ok(Played { ticks, end: End::Broken, .. }) if ticks > 60 && ticks < 3_000 => {}
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_tape_whose_end_goes_nowhere_is_counted_as_its_room_ends() {
+        // Nobody writes. The step at which the room's own tape fills, and is told as any is:
+        let broke = {
+            let (reel, _from) = Reel::alone(1, Arc::default());
+            let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
+            let gauge = Gauge::default();
+            (1..).find(|_| (table.step(&gauge), count(&gauge.counts.tapes_broken) == 1).1).unwrap()
+        };
+        // A room that ends the step before has no room left for its end, which breaks the tape
+        // off with no step after it to say so; and the queue is still full a second on.
+        let counts = Arc::<Counts>::default();
+        let (reel, from) = Reel::alone(1, counts.clone());
+        let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
+        let gauge = Gauge::default();
+        (1..broke).for_each(|_| table.step(&gauge));
+        assert_eq!((count(&gauge.counts.tapes_broken), count(&counts.server.tapes_failed)), (0, 0));
+        drop(table);
+        assert_eq!((count(&counts.rooms.tapes_broken), count(&counts.server.tapes_failed)), (1, 1));
+        // What did go was not its last.
+        assert!(from.try_iter().all(|b| !b.last));
     }
 
     #[test]
