@@ -37,7 +37,7 @@ options
                      game's own HOLD_SECS (0: a lost line is a leave)
   --net-threads N    the threads the network is given, beside a thread a room (2)
   --tapes DIR        write every match down in DIR as it is played, to play again with
-                     verify (each holds its match's seed: not a folder to serve)
+                     verify (each holds its match's seed and salt: not a folder to serve)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -270,7 +270,9 @@ fn verify(dir: &Path) -> anyhow::Result<()> {
                 }
             }
         };
-        println!("{name}: {said}");
+        // What its room said of its salt as it opened, for whoever was told it there.
+        let salt = netkit_room::tape::salt(&bytes).map(|s| netkit_net::commitment(&s));
+        println!("{name}: {said}{}", salt.map_or(String::new(), |c| format!(" (salt_commit {c})")));
     }
     println!(
         "{} tapes: {whole} the same to the end, {part} the same as far as they go, {wrong} not, \
