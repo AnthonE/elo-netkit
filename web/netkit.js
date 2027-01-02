@@ -102,14 +102,14 @@ export async function local(kit, { seed = Date.now(), bots = true, ping = 0, los
   };
   const seat = await new Promise((ok, no) => {
     worker.onmessage = (e) => ok(e.data.seat);
-    worker.onerror = (e) => no(new Error(`the match stopped: ${e.message}`));
+    worker.onerror = (e) => (worker.terminate(), no(new Error(`the match stopped: ${e.message}`)));
   });
   const match = await Match.on(kit, line, { seat, where: "local" });
   // The worker says when each datagram left it, on its own clock: the same one as this page's
   // but for where it starts.
   const left = (at) => (at - performance.timeOrigin) / 1000;
   worker.onmessage = (e) => over((came) => match.receive(e.data.b, came), left(e.data.at));
-  worker.onerror = (e) => match.ended(`the match stopped: ${e.message}`);
+  worker.onerror = (e) => (worker.terminate(), match.ended(`the match stopped: ${e.message}`));
   return match;
 }
 

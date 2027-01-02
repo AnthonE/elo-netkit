@@ -6,9 +6,11 @@ let seat = 0;
 const waiting = [];
 const now = () => performance.now() / 1000;
 
-onmessage = async ({ data }) => {
-  if (data.module) return start(data);
-  if (game) take(data);
+// What goes wrong here is thrown where the page hears it (its `worker.onerror`): a promise that
+// fails in a worker is told to nobody.
+onmessage = ({ data }) => {
+  if (data.module) start(data).catch((e) => setTimeout(() => { throw e; }));
+  else if (game) take(data);
   else waiting.push(data);
 };
 
