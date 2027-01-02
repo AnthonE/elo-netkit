@@ -211,8 +211,10 @@ export async function dial(kit, url = "/", { room = "", timeout = DIAL, seat, to
  */
 export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}) {
   const first = await dial(kit, url, { room, timeout });
-  const { seat, room: code, token, hold = 0 } = first.answer;
-  const match = await Match.on(kit, null, { seat, room: code, where: "online" });
+  const { seat, room: code, token, hold = 0, salt_commit: saltCommit = "" } = first.answer;
+  // (`saltCommit`: what the room says of its secret salt while the match is played. Once the
+  // room has closed, `/status.json` has the salt under `revealed`, and SHA-256 of it is this.)
+  const match = await Match.on(kit, null, { seat, room: code, saltCommit, where: "online" });
 
   // Leaving on purpose is said first, so the seat is not kept for someone who won't be back;
   // then the line is closed, heard or not. Whether it was heard: the server hangs up when it

@@ -177,11 +177,13 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     // long to wait where that is known. (A page reads all three: `web/netkit.js`.)
     let answer = match &seated {
         // With a token, the seat is kept `hold` seconds if their line goes, and the token takes
-        // it back. (It is theirs alone: written to them here, and nowhere else.)
+        // it back. (It is theirs alone: written to them here, and nowhere else.) And what the
+        // room says of its salt, for them to hold the salt to once the room has closed.
         Ok(Seated { who, room, token: Some(token), .. }) => json!({
-            "seat": who.seat, "room": room.code, "token": token.hex(), "hold": rooms.hold.as_secs_f64(),
+            "seat": who.seat, "room": room.code, "salt_commit": &*room.commit,
+            "token": token.hex(), "hold": rooms.hold.as_secs_f64(),
         }),
-        Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code }),
+        Ok(s) => json!({ "seat": s.who.seat, "room": s.room.code, "salt_commit": &*s.room.commit }),
         Err(Refused { why, code, retry: Some(secs) }) => json!({ "error": why, "code": code, "retry": secs }),
         Err(Refused { why, code, retry: None }) => json!({ "error": why, "code": code }),
     };

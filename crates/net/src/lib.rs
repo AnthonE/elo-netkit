@@ -35,6 +35,7 @@ use axum::{Json, Router};
 use counts::{Counts, Reading, up};
 use endpoint::{CertHash, TlsSource};
 use netkit_sim::Game;
+pub use rooms::commitment;
 use rooms::{Rooms, Tide};
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
@@ -76,8 +77,8 @@ pub struct Config {
     pub net_threads: usize,
     /// A folder every match is written down in as it is played: a tape a room, its seed and
     /// all its game was handed, to play again (`netkit_room::tape::replay`). A thread of its
-    /// own writes them; no room's tick waits on it. Each holds its match's seed: not a folder to
-    /// serve. Nothing: none is kept.
+    /// own writes them; no room's tick waits on it. Each holds its match's seed and its salt
+    /// from the first byte: not a folder to serve. Nothing: none is kept.
     pub tapes: Option<PathBuf>,
 }
 
@@ -468,9 +469,16 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
         // Every drop, refusal and ending since the server started, by its cause; and every
         // room's own counts summed, closed rooms' among them.
         "counts": named(s.rooms.counts.read()),
+        // Rooms that have closed, the last 256 of them: what each said of its salt while it
+        // was open, and the salt. (No room still open is among them.)
+        "revealed": s.rooms.revealed().into_iter().map(|(commit, salt)| json!({
+            "salt_commit": commit, "salt": salt,
+        })).collect::<Vec<_>>(),
         // A room asked for by its code is its players' business: it is counted and not named.
         "rooms": rooms.iter().map(|r| json!({
             "room": (!r.private).then_some(&r.code),
+            // What it says of its salt, as its players were told.
+            "salt_commit": &*r.commit,
             "players": people(r),
             "stalled": r.gauge.is_stalled(),
             // Ticks run, those that ended past their time, and those whose own work took longer

@@ -16,6 +16,8 @@ pub struct Bot<G: Game> {
     pub client: Client<G>,
     pub seat: usize,
     pub room: String,
+    /// What the room says of its salt while it keeps it (`netkit_net::commitment`).
+    pub commit: String,
     /// What takes the seat back if the line goes ([`back`](Self::back)), and for how many
     /// seconds the server keeps it: `None` and 0 where seats are not kept.
     pub token: Option<String>,
@@ -93,6 +95,7 @@ impl<G: Game> Bot<G> {
             client: Client::new(),
             seat,
             room,
+            commit: answer["salt_commit"].as_str().unwrap_or("").to_string(),
             token: answer["token"].as_str().map(str::to_string),
             hold: answer["hold"].as_f64().unwrap_or(0.0),
             stopping: None,

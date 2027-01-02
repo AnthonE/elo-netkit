@@ -14,7 +14,7 @@
 //! room that ends with the queue full for [`LAST_WORD`] lets the last of its tape go: that is
 //! counted (`tapes_failed`), and its file stays a part, cut short, and open until the server
 //! stops. It
-//! holds the match's seed: the folder is not one to serve, and on Unix the files are their
+//! holds the match's seed and its salt: the folder is not one to serve, and on Unix the files are their
 //! owner's alone to read.
 
 use std::collections::BTreeMap;
@@ -157,7 +157,7 @@ impl Block {
     }
 }
 
-/// A new file nobody else has: its owner's alone to read, since a match's seed is in it.
+/// A new file nobody else has: its owner's alone to read, since a match's seed and salt are in it.
 fn create(at: &Path) -> std::io::Result<File> {
     let mut new = File::options();
     new.write(true).create_new(true);

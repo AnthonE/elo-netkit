@@ -1,7 +1,7 @@
 //! Rooms, each a match on a thread of its own, and which one a player is put in.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, TrySendError, channel, sync_channel};
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 use netkit_room::{Room, Stats, rules};
-use netkit_sim::Game;
 use netkit_sim::wire::MAX_DATAGRAM;
+use netkit_sim::{Game, Salt};
 use tokio::sync::{oneshot, watch};
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
@@ -56,6 +56,13 @@ pub enum Sent {
 }
 /// How long a room with nobody in it is kept.
 const EMPTY: Duration = Duration::from_secs(30);
+
+/// What each room that has closed said of its salt, and the salt.
+type Told = Arc<Mutex<VecDeque<(Arc<str>, String)>>>;
+
+/// How many rooms' salts are kept to tell once they have closed: the last this many
+/// ([`Rooms::revealed`]).
+pub const REVEALED: usize = 256;
 
 /// Whether the server is taking players, or has been asked to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +467,9 @@ pub struct Handle<L: Line = Connection> {
     door: Sender<Door<L>>,
     inbox: SyncSender<Heard<L>>,
     pub gauge: Arc<Gauge>,
+    /// What the room says of its salt while it keeps it ([`commitment`]): told to each player
+    /// as they sit, and to anyone who asks how the server is doing.
+    pub commit: Arc<str>,
 }
 
 impl<L: Line> Clone for Handle<L> {
@@ -471,6 +481,7 @@ impl<L: Line> Clone for Handle<L> {
             door: self.door.clone(),
             inbox: self.inbox.clone(),
             gauge: self.gauge.clone(),
+            commit: self.commit.clone(),
         }
     }
 }
@@ -480,7 +491,8 @@ impl<L: Line> Handle<L> {
     fn lanes(code: String, private: bool, by: Option<IpAddr>, all: Arc<Counts>) -> (Self, Mail<L>) {
         let ((door, at_door), (inbox, in_box)) = (channel(), sync_channel(INBOX));
         let gauge = Arc::new(Gauge::new(all));
-        (Self { code, private, by, door, inbox, gauge }, Mail { door: at_door, inbox: in_box })
+        let commit = "".into();
+        (Self { code, private, by, door, inbox, gauge, commit }, Mail { door: at_door, inbox: in_box })
     }
 
     /// A datagram of `from`'s, for the room. False if the room has gone. With [`INBOX`] waiting
@@ -649,8 +661,13 @@ pub struct Rooms<G: Game> {
     /// How long a seat is kept for a player whose line has gone ([`Game::HOLD_SECS`], unless
     /// the server was told otherwise).
     pub hold: Duration,
-    /// Where seeds and names are drawn: the operating system.
+    /// Where seeds, salts and names are drawn: the operating system.
     random: Source,
+    /// How long a room with nobody in it is kept.
+    empty: Duration,
+    /// The rooms that have closed, the last [`REVEALED`] of them: what each said of its salt
+    /// while it was open, and the salt.
+    revealed: Told,
     /// What the server counts: every room adds its own to it.
     pub counts: Arc<Counts>,
     /// Whether the server is stopping: every seated session watches it.
@@ -686,6 +703,8 @@ impl<G: Game> Rooms<G> {
             bots,
             hold: Duration::from_secs(u64::from(G::HOLD_SECS)),
             random,
+            empty: EMPTY,
+            revealed: Arc::default(),
             counts: Arc::default(),
             tide: Arc::new(watch::channel(Tide::Up).0),
             playing: Arc::default(),
@@ -786,13 +805,15 @@ impl<G: Game> Rooms<G> {
                 // they are called) says how a match will roll.
                 let random = self.random;
                 let name = |_| if code.is_empty() { name(random, rooms) } else { Some(code.to_string()) };
-                let Some((seed, name)) = seed(random).and_then(|s| Some((s, name(s)?))) else {
+                // And its salt, which the game rolls its hidden things by, apart from both.
+                let drawn = seed(random).and_then(|s| Some((s, name(s)?, salt(random)?)));
+                let Some((seed, name, salt)) = drawn else {
                     // Never the clock instead: better no room than one whose dice can be worked out.
                     tracing::error!("the operating system gave no randomness: no room was opened");
                     up(&self.counts.server.no_randomness);
                     return Err(Full::Server);
                 };
-                let r = self.start(name, !code.is_empty(), by, seed);
+                let r = self.start(name, !code.is_empty(), by, seed, salt);
                 rooms.insert(r.code.clone(), r.clone());
                 if let Some(by) = by {
                     openers.entry(by).or_insert(Opener { opens: share as f64, at: now }).opens -= 1.0;
@@ -803,29 +824,36 @@ impl<G: Game> Rooms<G> {
         Ok(Kept::of(room))
     }
 
-    fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64) -> Handle {
-        let (handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
+    /// A room and its thread. The salt goes to that thread and nowhere else: the room's game
+    /// has it, its tape if there is one, and once the room is over, whoever asks
+    /// ([`revealed`](Self::revealed)). What is said of it meanwhile is its [`commitment`].
+    fn start(&self, code: String, private: bool, by: Option<IpAddr>, seed: u64, salt: Salt) -> Handle {
+        let (mut handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
+        handle.commit = commitment(&salt).into();
         let (g, bots, hold, random) = (handle.gauge.clone(), self.bots, self.hold, self.random);
+        let (empty, commit, revealed) = (self.empty, handle.commit.clone(), self.revealed.clone());
         let kept = self.kept.clone();
         let reel = self.tapes.as_ref().map(Tapes::reel);
         up(&self.counts.server.rooms_opened);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be, and counted by how it ended: a
             // panic in a game closes that room and no other.
-            struct Over(Arc<Gauge>);
+            // And its salt is told: the match is done, and nothing is left to roll by it.
+            struct Over(Arc<Gauge>, Told, Arc<str>, Salt);
             impl Drop for Over {
                 fn drop(&mut self) {
                     if thread::panicking() {
                         up(&self.0.all.server.rooms_failed);
                     }
                     self.0.over.store(true, Ordering::Release);
+                    reveal(&self.1, self.2.clone(), &self.3);
                 }
             }
-            let _over = Over(g.clone());
-            let room = if reel.is_some() { Room::taped(seed, bots) } else { Room::new(seed, bots) };
+            let _over = Over(g.clone(), revealed, commit, salt);
+            let room = Room::salted(seed, salt, bots, reel.is_some());
             let table = Table::<G, Connection>::keeping(room, hold, random).charging(kept).taping(reel);
             g.made();
-            run(table, &mail, &g, EMPTY);
+            run(table, &mail, &g, empty);
         };
         if let Err(e) = thread::Builder::new().name(format!("room {}", handle.code)).spawn(run) {
             tracing::error!("no thread for a room: {e}");
@@ -871,6 +899,14 @@ impl<G: Game> Rooms<G> {
         n
     }
 
+    /// The rooms that have closed, oldest first, the last [`REVEALED`] of them: what each said
+    /// of its salt while it was open ([`Handle::commit`]), and the salt, both in hex. A room
+    /// still open is never here.
+    pub fn revealed(&self) -> Vec<(String, String)> {
+        let told = self.revealed.lock().unwrap_or_else(|e| e.into_inner());
+        told.iter().map(|(commit, salt)| (commit.to_string(), salt.clone())).collect()
+    }
+
     /// The most people there may be.
     pub fn seats(&self) -> usize {
         self.most * G::SEATS
@@ -886,6 +922,31 @@ impl<G: Game> Rooms<G> {
 fn seed(random: Source) -> Option<u64> {
     let mut b = [0; 8];
     random(&mut b).then(|| u64::from_le_bytes(b))
+}
+
+/// A match's salt: sixteen bytes of `random`, and nothing else.
+fn salt(random: Source) -> Option<Salt> {
+    let mut b = [0; 16];
+    random(&mut b).then(|| Salt::new(b))
+}
+
+/// A room is over, and its salt is told with what it said of it: the oldest told goes, past
+/// [`REVEALED`].
+fn reveal(told: &Told, commit: Arc<str>, salt: &Salt) {
+    let mut told = told.lock().unwrap_or_else(|e| e.into_inner());
+    if told.len() >= REVEALED {
+        told.pop_front();
+    }
+    told.push_back((commit, crate::hex(&salt.bytes())));
+}
+
+/// What a room says of its salt while the match is played: SHA-256 of its sixteen bytes, in
+/// hex. It says nothing of the salt that can be used, and no other salt has it: whoever is
+/// told it as they sit can hold the salt the server tells afterwards to it, and then every
+/// roll they saw to the salt.
+pub fn commitment(salt: &Salt) -> String {
+    use sha2::Digest;
+    crate::hex(&sha2::Sha256::digest(salt.bytes()))
 }
 
 const LETTERS: &[u8; 23] = b"abcdefghjkmnpqrstuvwxyz";
@@ -2336,6 +2397,52 @@ mod tests {
         let v6 = |host: u16| IpAddr::from([0x2001, 0xdb8, 1, 2, 0, 0, 0, host]);
         assert!(rooms.find("d", v6(1)).is_ok() && rooms.find("e", v6(2)).is_ok());
         assert_eq!(rooms.find("f", v6(3)).err(), Some(Full::Share));
+    }
+
+    #[test]
+    fn a_rooms_salt_is_drawn_apart_said_only_as_its_commitment_and_told_once_the_room_is_over() {
+        // (SHA-256 of sixteen zeros, as `sha256sum` has it.)
+        assert_eq!(
+            commitment(&Salt::default()),
+            "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb"
+        );
+        // A seed, four letters of a name, and the salt: the sixteen bytes after them.
+        let bytes: Vec<u8> = (0..40).map(|k| k * 5 + 1).collect();
+        SCRIPT.set((bytes.clone(), 0));
+        let mut rooms = Rooms::<Toy>::drawing(4, false, Limits::default(), scripted);
+        rooms.empty = Duration::from_millis(40);
+        let kept = rooms.find("", IpAddr::from([127, 0, 0, 1])).unwrap();
+        let salt = Salt::new(bytes[12..28].try_into().unwrap());
+        let room = kept.room.clone();
+        assert_eq!(&*room.commit, commitment(&salt));
+        // While it is open nothing is told, and what is said of it is not the salt.
+        assert!(rooms.revealed().is_empty() && rooms.list().len() == 1);
+        let hex = crate::hex(&salt.bytes());
+        assert!(!room.commit.contains(&hex[..8]) && !format!("{salt:?}").contains(&hex[..4]));
+        // Nobody comes, and it closes: then it is told, with what was said of it.
+        drop(kept);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !room.gauge.over.load(Ordering::Acquire) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        while rooms.revealed().is_empty() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rooms.revealed(), [(room.commit.to_string(), hex)]);
+        assert!(rooms.list().is_empty());
+    }
+
+    #[test]
+    fn the_salts_told_are_the_last_there_is_room_for() {
+        let told = Told::default();
+        let salt = |n: usize| Salt::new([n as u8; 16]);
+        for n in 0..REVEALED + 3 {
+            reveal(&told, commitment(&salt(n)).into(), &salt(n));
+        }
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), REVEALED);
+        assert_eq!(&*told[0].0, commitment(&salt(3)));
+        assert_eq!(told[REVEALED - 1].1, crate::hex(&salt(REVEALED + 2).bytes()));
     }
 
     #[test]
