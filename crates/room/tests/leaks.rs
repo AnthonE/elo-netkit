@@ -1,15 +1,17 @@
 //! The leak gate, held to its word on the toy: an honest view passes, and a view that shows too
-//! much, an event told too widely and a rule that forbids nothing each fail.
+//! much or never lets go, an event told too widely and a rule that forbids nothing each fail.
 
 use netkit_room::leaks::{Kept, Rule, blind, gate};
 use netkit_room::toy::{Me, Pick, Picked, Push, SEATS, Thing, Toy};
 use netkit_sim::{Events, Game, View, Who};
 
 /// The toy, every tenth tick telling of one walker in turn. `SHOWS`: every rock is shown to
-/// everyone. `TELLS`: everyone hears of every walker, near or not.
-struct Loud<const SHOWS: bool, const TELLS: bool>(Toy, u32);
+/// everyone. `TELLS`: everyone hears of every walker, near or not. `HOLDS`: a rock that lies
+/// still (all but the first six) is shown for good once it was (`see.was` with no further
+/// radius), and nothing more is ever sent of it.
+struct Loud<const SHOWS: bool, const TELLS: bool, const HOLDS: bool = false>(Toy, u32);
 
-impl<const SHOWS: bool, const TELLS: bool> Game for Loud<SHOWS, TELLS> {
+impl<const SHOWS: bool, const TELLS: bool, const HOLDS: bool> Game for Loud<SHOWS, TELLS, HOLDS> {
     const NAME: &'static str = "loud";
     const SEATS: usize = SEATS;
     const MAX_ENTITIES: usize = Toy::MAX_ENTITIES;
@@ -37,10 +39,12 @@ impl<const SHOWS: bool, const TELLS: bool> Game for Loud<SHOWS, TELLS> {
         (TELLS || self.0.near(seat, of.x, of.y)).then_some(*e)
     }
     fn view(&self, seat: usize, see: &mut View<'_, Thing>) {
-        self.0.view(seat, see);
-        if SHOWS {
-            self.0.rocks.iter().enumerate().for_each(|(k, r)| see.put(SEATS + k, r));
+        for (k, r) in self.0.rocks.iter().enumerate() {
+            if SHOWS || HOLDS && k >= 6 && see.was(SEATS + k) {
+                see.put(SEATS + k, r);
+            }
         }
+        self.0.view(seat, see);
     }
     fn me(&self, seat: usize) -> Me {
         self.0.me(seat)
@@ -60,15 +64,15 @@ impl<const SHOWS: bool, const TELLS: bool> Game for Loud<SHOWS, TELLS> {
 /// record says it is.
 struct Near;
 
-impl<const SHOWS: bool, const TELLS: bool> Rule<Loud<SHOWS, TELLS>> for Near {
-    fn thing(&self, game: &Loud<SHOWS, TELLS>, seat: usize, id: usize, _: &Thing) -> bool {
+impl<const SHOWS: bool, const TELLS: bool, const HOLDS: bool> Rule<Loud<SHOWS, TELLS, HOLDS>> for Near {
+    fn thing(&self, game: &Loud<SHOWS, TELLS, HOLDS>, seat: usize, id: usize, _: &Thing) -> bool {
         let (x, y) = match id.checked_sub(SEATS) {
             Some(rock) => (game.0.rocks[rock].x, game.0.rocks[rock].y),
             None => (game.0.at[id].x, game.0.at[id].y),
         };
         game.0.near(seat, x, y)
     }
-    fn event(&self, game: &Loud<SHOWS, TELLS>, seat: usize, e: &Picked) -> bool {
+    fn event(&self, game: &Loud<SHOWS, TELLS, HOLDS>, seat: usize, e: &Picked) -> bool {
         let of = game.0.at[e.seat as usize];
         game.0.near(seat, of.x, of.y)
     }
@@ -85,6 +89,13 @@ fn an_honest_view_passes_and_the_gate_says_what_was_kept() {
 #[should_panic(expected = "was sent entity")]
 fn a_view_that_shows_too_much_fails() {
     gate::<Loud<true, false>>(&Near, 1..2, 600);
+}
+
+/// Nothing is sent of a rock once it is shown, so only what stays on the page says so.
+#[test]
+#[should_panic(expected = "is still shown entity")]
+fn a_view_that_never_lets_go_of_a_still_thing_fails() {
+    gate::<Loud<false, false, true>>(&Near, 1..2, 600);
 }
 
 #[test]

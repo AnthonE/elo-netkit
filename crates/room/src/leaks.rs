@@ -19,9 +19,11 @@
 //! }
 //! ```
 //!
-//! It judges each thing on the tick it was sent. What a player can work out from several ticks
-//! (a coin that is gone says someone took it) is not seen here as such: say it in the rule as
-//! what may not be shown at all (a coin a hidden player could take).
+//! It judges, each tick, everything a seat's page holds: what was sent that tick, and what was
+//! sent before and not taken back, since a thing that lies still is sent once and a view that
+//! never lets go of it shows it for good. What a player can work out from several ticks (a coin
+//! that is gone says someone took it) is not seen here as such: say it in the rule as what may
+//! not be shown at all (a coin a hidden player could take).
 
 use netkit_client::{Client, Heard};
 use netkit_sim::Game;
@@ -53,8 +55,8 @@ pub trait Rule<G: Game> {
 pub struct Kept {
     /// Records, events and own states sent and judged.
     pub sent: u64,
-    /// Times a seat was not shown a thing some other seat's page had, because the rule keeps
-    /// it from them: counted each tick.
+    /// Times a seat's page was without a thing some other seat's page had, which the rule keeps
+    /// from it: counted each tick.
     pub things: u64,
     /// Times a seat did not hear as it was an event another seat heard, because the rule keeps
     /// it from them.
@@ -63,10 +65,10 @@ pub struct Kept {
 
 /// Plays a match of `ticks` steps for each of `seeds`, every seat held by a player who does
 /// what the game's bot would, over lines that lose nothing. Each tick, everything a seat's page
-/// took from its datagrams is judged by `rule` against the game as it is then: the records of
-/// that tick, the events, the seat's own state.
+/// holds is judged by `rule` against the game as it is then: every thing on it, sent that tick
+/// or left there from before, the events, the seat's own state.
 ///
-/// Panics at the first thing sent that the rule forbids, saying which. And panics if in all of
+/// Panics at the first thing a page has that the rule forbids, saying which. And panics if in all of
 /// it the rule kept nothing from anyone: a rule that allows everything, or matches in which
 /// nothing was ever out of sight, prove nothing.
 pub fn gate<G: Game>(rule: &impl Rule<G>, seeds: impl IntoIterator<Item = u64>, ticks: u32) -> Kept {
@@ -98,28 +100,31 @@ fn play<G: Game>(rule: &impl Rule<G>, seed: u64, ticks: u32, kept: &mut Kept) {
             pages[seat].receive(b, now).expect("a page reads every datagram the room sent it");
         });
         let (tick, game) = (room.tick(), room.game());
-        let at = |seat: usize| format!("seed {seed}, tick {tick}: seat {seat} was sent");
+        let at = |seat: usize| format!("seed {seed}, tick {tick}: seat {seat}");
         things.fill(None);
         heard.clear();
         for (seat, page) in pages.iter_mut().enumerate() {
             if let Some((_, me)) = page.told().filter(|t| t.0 == tick) {
                 kept.sent += 1;
-                assert!(rule.me(game, seat, &me), "{} its own state as {me:?}", at(seat));
+                assert!(rule.me(game, seat, &me), "{} was sent its own state as {me:?}", at(seat));
             }
             for (id, sent, e) in page.newest_things() {
                 things[id] = Some(e);
-                if sent == tick {
-                    kept.sent += 1;
-                    assert!(rule.thing(game, seat, id, &e), "{} entity {id} as {e:?}", at(seat));
-                }
+                kept.sent += u64::from(sent == tick);
+                assert!(
+                    rule.thing(game, seat, id, &e),
+                    "{} {} entity {id} as {e:?}",
+                    at(seat),
+                    if sent == tick { "was sent" } else { "is still shown" }
+                );
             }
             // (As of long after: nothing waits for what is drawn to get to it.)
             while let Some(h) = page.heard(now + 1e6) {
                 let Heard::Event(e) = h else {
-                    panic!("{} word of events it missed: the gate judges what is told", at(seat))
+                    panic!("{} was sent word of events it missed: the gate judges what is told", at(seat))
                 };
                 kept.sent += 1;
-                assert!(rule.event(game, seat, &e), "{} the event {e:?}", at(seat));
+                assert!(rule.event(game, seat, &e), "{} was sent the event {e:?}", at(seat));
                 heard.push((seat, e));
             }
         }
@@ -130,6 +135,7 @@ fn play<G: Game>(rule: &impl Rule<G>, seed: u64, ticks: u32, kept: &mut Kept) {
             (0, 0),
             "seed {seed}, tick {tick}: more was told than a tick's datagram carries, and the gate can't judge it late"
         );
+        // (Whatever is counted here is on no page of this seat's: that was judged above.)
         for seat in 0..G::SEATS {
             let known = things.iter().enumerate().filter_map(|(id, e)| Some((id, e.as_ref()?)));
             kept.things += known.filter(|(id, e)| !rule.thing(game, seat, *id, e)).count() as u64;
