@@ -20,7 +20,7 @@ use netkit_sim::wire::snapshot::{
     EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, ME_BACK_BITS, ME_KEPT,
     Place, SLOT_BITS, id_bits,
 };
-use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_FIELDS, Words, record};
+use netkit_sim::wire::{BitReader, Blend, DecodeError, MAX_DATAGRAM, MAX_FIELDS, Words, record};
 use netkit_sim::{Game, Record, floats};
 
 /// Ticks of the player's input and predictions kept.
@@ -205,6 +205,27 @@ pub struct Client<G: Game> {
 impl<G: Game> Default for Client<G> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// `p` into `buf`, in no more than a datagram carries ([`MAX_DATAGRAM`]: the server takes none
+/// larger, and a browser sends none past its line's own limit, without a word to the page
+/// either way). A game whose inputs or acts are that large has fewer of them in a packet: the
+/// oldest ticks said again go first, then the newest acts, which wait for the next as they
+/// would behind eight. `None` only if one tick's input and one act are too much for `buf`.
+fn fitted<I: Record, A: Record>(mut p: InputPacket<I, A>, buf: &mut [u8]) -> Option<usize> {
+    let most = buf.len().min(MAX_DATAGRAM);
+    loop {
+        if let Some(n) = p.encode(&mut buf[..most]) {
+            return Some(n);
+        }
+        if p.n_inputs > 1 {
+            p.n_inputs -= 1;
+        } else if p.n_acts > 1 {
+            p.n_acts -= 1;
+        } else {
+            return None;
+        }
     }
 }
 
@@ -595,7 +616,7 @@ impl<G: Game> Client<G> {
             p.acts[p.n_acts] = *a;
             p.n_acts += 1;
         }
-        p.encode(buf)
+        fitted(p, buf)
     }
 
     /// What to send when a datagram has been taken and the page's frames have stopped (a tab out
@@ -629,7 +650,7 @@ impl<G: Game> Client<G> {
             p.n_acts += 1;
         }
         (self.unsaid, self.acked) = (false, now);
-        p.encode(buf)
+        fitted(p, buf)
     }
 
     /// The player, as they are drawn at `now`.

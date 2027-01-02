@@ -6,7 +6,7 @@ use netkit_client::Client;
 use netkit_room::toy::{Thing, Toy, wander};
 use netkit_room::{Replica, Room, seen};
 use netkit_sim::wire::MAX_DATAGRAM;
-use netkit_sim::{Game, Record};
+use netkit_sim::{Events, Game, Record, View, record};
 
 /// A match of the toy with every seat taken, seat 0's line carrying `most` bytes a datagram:
 /// the largest each of seats 0 and 1 was sent, how many datagrams seat 0 was, and whether seat
@@ -66,4 +66,75 @@ fn a_seat_on_a_line_of_smaller_datagrams_is_sent_the_match_in_datagrams_that_siz
     assert!(own <= Replica::<Toy>::LEAST, "{own}");
     // And more than the kit's largest is the kit's largest: the same datagrams as with no word.
     assert_eq!(played(Some(9_000), 300), played(None, 300));
+}
+
+record! { struct Wide { i0: bits(32), i1: bits(32), i2: bits(32), i3: bits(32), i4: bits(32), i5: bits(32), i6: bits(32), i7: bits(32), i8: bits(32), i9: bits(32), i10: bits(32), i11: bits(32), i12: bits(32), i13: bits(32), i14: bits(32), i15: bits(32), i16: bits(32), i17: bits(32), i18: bits(32), i19: bits(32), i20: bits(32), i21: bits(32), i22: bits(32), i23: bits(32), i24: bits(32), i25: bits(32), i26: bits(32), i27: bits(32), i28: bits(32), i29: bits(32), i30: bits(32), i31: bits(32) } }
+record! { struct Deed { a0: bits(32), a1: bits(32), a2: bits(32), a3: bits(32), a4: bits(32), a5: bits(32), a6: bits(32), a7: bits(32), a8: bits(32), a9: bits(32), a10: bits(32), a11: bits(32), a12: bits(32), a13: bits(32), a14: bits(32), a15: bits(32), a16: bits(32), a17: bits(32), a18: bits(32), a19: bits(32), a20: bits(32), a21: bits(32), a22: bits(32), a23: bits(32), a24: bits(32), a25: bits(32), a26: bits(32), a27: bits(32), a28: bits(32), a29: bits(32), a30: bits(32), a31: bits(32) } }
+
+/// A game whose players hold and do the most a record can say: 133 bytes a tick's input when
+/// all of it changes, and as much an act. It adds up what it was handed.
+#[derive(Default)]
+struct Heavy {
+    held: u64,
+    done: u64,
+}
+
+impl Game for Heavy {
+    const NAME: &'static str = "heavy";
+    const SEATS: usize = 1;
+    type Input = Wide;
+    type Act = Deed;
+    type Me = ();
+    type Entity = ();
+    type Event = ();
+
+    fn new(_: u64) -> Self {
+        Self::default()
+    }
+    fn act(&mut self, _: usize, act: &Deed, _: &mut Events<()>) {
+        self.done += u64::from(act.a0);
+    }
+    fn step(&mut self, inputs: &[Wide], _: &mut Events<()>) {
+        self.held += u64::from(inputs[0].i0 != 0);
+    }
+    fn view(&self, _: usize, _: &mut View<'_, ()>) {}
+    fn me(&self, _: usize) {}
+    fn hash(&self) -> u64 {
+        self.held ^ self.done
+    }
+}
+
+/// The way up has the same limit: a page's packet says its last eight ticks of input again and
+/// the acts not yet done, which for records this large is two kilobytes, more than the server
+/// takes or a browser sends, and neither says so to the page. It is written in a datagram's
+/// size with fewer of them, and nothing of the match is lost by it.
+#[test]
+fn a_pages_packet_is_never_larger_than_a_datagram_however_large_the_games_inputs() {
+    let mut room = Room::<Heavy>::new(1, false);
+    let mut page = Client::<Heavy>::new();
+    assert_eq!(room.join(), Some(0));
+    let mut buf = [0; 4_096];
+    let (mut largest, mut acts) = (0, 0u64);
+    for tick in 0..300u32 {
+        let now = 1.0 + f64::from(tick) / f64::from(Heavy::TICK_HZ);
+        // Every field of what they hold changes every tick, and they act as fast as may be.
+        let held = Wide::from_words(&[if tick % 2 == 0 { 0xAAAA_AAAA } else { 0x5555_5555 }; 32]);
+        if tick.is_multiple_of(3) && tick < 240 && page.act(Deed::from_words(&[u32::MAX; 32])) {
+            acts += 1;
+        }
+        if page.update(now, held)
+            && let Some(n) = page.packet(now, &mut buf)
+        {
+            largest = largest.max(n);
+            room.receive(0, &buf[..n], (now * 1e6) as u64).unwrap();
+        }
+        room.step();
+        room.send((now * 1e6) as u64, &mut |_, b| page.receive(b, now).unwrap());
+    }
+    println!("the largest packet of 300: {largest} bytes; {acts} acts made");
+    assert!(largest > MAX_DATAGRAM * 3 / 4 && largest <= MAX_DATAGRAM, "{largest}");
+    let game = room.game();
+    assert_eq!(game.done, acts * u64::from(u32::MAX), "every act was done, once");
+    assert!(game.held >= 290, "{} ticks of 300 had their input", game.held);
+    assert_eq!(room.stats().malformed, 0);
 }
