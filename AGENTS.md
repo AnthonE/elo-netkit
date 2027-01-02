@@ -82,7 +82,9 @@ games that seat can't tell apart, and its bot must do the same in both.
    Everything in `Entity` is for looking at: give it as few bits as look right.
 4. **`view` is the only way out.** Leave out what a player shouldn't know. Never
    send it and hide it on the page. Remember what else gives it away: a
-   scoreboard made from who you can see will be missing whoever is hidden.
+   scoreboard made from who you can see will be missing whoever is hidden,
+   and a coin that goes says someone took it (so here no coin lies where
+   the grass hides).
    An event is a way out too: one that names or places a hidden player is
    kept from those who can't see them in `hears`, which without a rule of
    yours lets everyone it was told to hear all of it. `Me` goes to its own

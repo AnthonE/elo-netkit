@@ -15,6 +15,12 @@ pub const GRASS_AT: f32 = 12.0;
 pub const GRASS: f32 = 5.0;
 /// How near you must be to see someone in it.
 const RUSTLE: f32 = 4.0;
+/// Someone you were shown is kept this much longer: from further off, and this far into the
+/// grass. So nobody at the edge of either comes and goes with every step.
+const KEEP: f32 = 1.0;
+/// No coin lies nearer the middle of a patch than this: further than anyone in the grass can
+/// reach, so a coin that goes never says someone is in there.
+const COIN_CLEAR: f32 = GRASS + 2.0 * RADIUS + 0.5;
 const SPEED: f32 = 9.0;
 /// Whoever is it runs a little faster.
 const IT_SPEED: f32 = 10.0;
@@ -91,6 +97,7 @@ struct Player {
     free: u32,
 }
 
+#[derive(Clone)]
 pub struct Tag {
     players: [Player; Tag::SEATS],
     coins: [(f32, f32); COINS],
@@ -100,8 +107,9 @@ pub struct Tag {
     rng: Pcg32,
 }
 
-fn in_grass(x: f32, y: f32) -> bool {
-    hypot(x.max(-x) - GRASS_AT, y.max(-y) - GRASS_AT) < GRASS
+/// How far from the middle of the nearest patch of grass.
+fn from_grass(x: f32, y: f32) -> f32 {
+    hypot(x.max(-x) - GRASS_AT, y.max(-y) - GRASS_AT)
 }
 
 impl Tag {
@@ -121,15 +129,26 @@ impl Tag {
         hypot(a.x - b.x, a.y - b.y)
     }
 
-    /// Whether `seat` can see `other`: not in tall grass, unless right beside them.
-    fn sees(&self, seat: usize, other: usize) -> bool {
+    /// Whether `seat` can see `other`: not in tall grass, unless right beside them. `keep` is
+    /// how much longer they are seen for having been ([`KEEP`], or 0).
+    fn sees(&self, seat: usize, other: usize, keep: f32) -> bool {
         let o = &self.players[other].me;
-        !in_grass(o.x, o.y) || self.apart(seat, other) < RUSTLE
+        from_grass(o.x, o.y) >= GRASS - keep || self.apart(seat, other) < RUSTLE + keep
     }
 
     fn anywhere(&mut self) -> (f32, f32) {
         let edge = FIELD - RADIUS;
         (self.rng.between(-edge, edge), self.rng.between(-edge, edge))
+    }
+
+    /// Somewhere for a coin: in the open.
+    fn coin_spot(&mut self) -> (f32, f32) {
+        loop {
+            let (x, y) = self.anywhere();
+            if from_grass(x, y) >= COIN_CLEAR {
+                return (x, y);
+            }
+        }
     }
 }
 
@@ -161,7 +180,7 @@ impl Game for Tag {
             rng: Pcg32::new(seed, 0),
         };
         for k in 0..COINS {
-            game.coins[k] = game.anywhere();
+            game.coins[k] = game.coin_spot();
         }
         game
     }
@@ -205,7 +224,7 @@ impl Game for Tag {
             let near = |p: &&mut Player| p.who.is_some() && hypot(p.me.x - x, p.me.y - y) < 2.0 * RADIUS;
             if let Some(p) = self.players.iter_mut().find(near) {
                 p.me.coins = (p.me.coins + 1).min(99);
-                self.coins[c] = self.anywhere();
+                self.coins[c] = self.coin_spot();
             }
         }
         if let Some(it) = self.it().filter(|_| self.tick >= self.safe_until) {
@@ -228,6 +247,13 @@ impl Game for Tag {
         }
     }
 
+    /// A catch names two players: it is heard by them, and by whoever can see both. Told to
+    /// everyone, it would say who is in the grass.
+    fn hears(&self, seat: usize, e: &Caught) -> Option<Caught> {
+        let known = |k: u32| k as usize == seat || self.sees(seat, k as usize, 0.0);
+        (known(e.by) && known(e.who)).then_some(*e)
+    }
+
     /// How a player moves. `step` calls this too, so there is one answer.
     fn predict(me: &mut Me, i: &Stick) {
         let long = hypot(i.x, i.y).max(1.0);
@@ -239,10 +265,12 @@ impl Game for Tag {
         me.y = (me.y + me.vy * DT).clamp(-edge, edge);
     }
 
-    /// Who is in the grass is left out, so no page has them to find.
+    /// Who is in the grass is left out, so no page has them to find. Someone shown last tick
+    /// is kept a little longer (`see.was`), or they flicker at the grass's edge.
     fn view(&self, seat: usize, see: &mut View<'_, Thing>) {
         for (k, p) in self.players.iter().enumerate() {
-            if let Some(who) = p.who.filter(|_| k != seat && self.sees(seat, k)) {
+            let keep = if see.was(k) { KEEP } else { 0.0 };
+            if let Some(who) = p.who.filter(|_| k != seat && self.sees(seat, k, keep)) {
                 let m = &p.me;
                 let (bot, shield) = (who == Who::Bot, m.shield > 0);
                 see.put(k, &Thing { kind: PLAYER, x: m.x, y: m.y, it: m.it, bot, shield });
@@ -260,8 +288,8 @@ impl Game for Tag {
     fn bot(&self, seat: usize) -> Stick {
         let me = &self.players[seat].me;
         // Only who a player here could see, or it cheats.
-        let others =
-            (0..Self::SEATS).filter(|&k| k != seat && self.players[k].who.is_some() && self.sees(seat, k));
+        let others = (0..Self::SEATS)
+            .filter(|&k| k != seat && self.players[k].who.is_some() && self.sees(seat, k, 0.0));
         let towards = |x: f32, y: f32| {
             let (dx, dy) = (x - me.x, y - me.y);
             let d = hypot(dx, dy).max(0.01);
@@ -289,7 +317,7 @@ impl Game for Tag {
     fn bot_act(&self, seat: usize) -> Option<Do> {
         let me = &self.players[seat].me;
         let it = self.it()?;
-        let worried = it != seat && self.sees(seat, it) && self.apart(seat, it) < 5.0;
+        let worried = it != seat && self.sees(seat, it, 0.0) && self.apart(seat, it) < 5.0;
         (worried && me.shield == 0 && me.coins >= SHIELD_COST).then_some(Do { what: BUY_SHIELD })
     }
 
@@ -319,7 +347,9 @@ netkit_web::export!(Mine);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netkit_room::leaks::{Rule, blind, gate};
     use netkit_room::{Room, seen};
+    use netkit_sim::{Shown, Slate};
 
     /// Two people and nobody else, put where a test wants them.
     fn two(a: (f32, f32), b: (f32, f32)) -> Tag {
@@ -387,5 +417,115 @@ mod tests {
         assert_eq!(room.game().it(), Some(b));
         room.leave(b);
         assert_eq!(room.game().it(), None);
+    }
+
+    /// What a seat may know, said from where everyone is and not from what `view` does. In the
+    /// grass and not beside you is hidden; `keep` is the little longer someone already shown
+    /// may be.
+    struct Fair;
+
+    fn hidden(g: &Tag, seat: usize, k: usize, keep: f32) -> bool {
+        let (me, o) = (&g.players[seat].me, &g.players[k].me);
+        let deep = hypot(o.x.abs() - GRASS_AT, o.y.abs() - GRASS_AT) < GRASS - keep;
+        k != seat && g.players[k].who.is_some() && deep && hypot(me.x - o.x, me.y - o.y) >= RUSTLE + keep
+    }
+
+    impl Rule<Tag> for Fair {
+        fn thing(&self, g: &Tag, seat: usize, id: usize, _: &Thing) -> bool {
+            match id.checked_sub(FIRST_COIN) {
+                None => !hidden(g, seat, id, KEEP),
+                // A coin within a step's reach of someone this seat can't see: when it went,
+                // it would say they are there.
+                Some(c) => !(0..Tag::SEATS).any(|k| {
+                    let ((x, y), p) = (g.coins[c], &g.players[k].me);
+                    hidden(g, seat, k, 0.0) && hypot(p.x - x, p.y - y) < 2.0 * RADIUS + IT_SPEED * DT
+                }),
+            }
+        }
+
+        fn event(&self, g: &Tag, seat: usize, e: &Caught) -> bool {
+            !hidden(g, seat, e.by as usize, 0.0) && !hidden(g, seat, e.who as usize, 0.0)
+        }
+    }
+
+    #[test]
+    fn nobody_is_sent_what_they_may_not_know() {
+        let kept = gate(&Fair, 1..9, 1_800);
+        println!("{kept:?}");
+        assert!(kept.things > 1_000 && kept.events > 10, "{kept:?}");
+    }
+
+    /// Whoever a seat can't see is put across their patch of grass, richer and shielded: the
+    /// seat's bot holds and does the same.
+    #[test]
+    fn a_bot_is_the_same_whatever_it_cannot_see() {
+        let mut room = Room::<Tag>::new(3, true);
+        let mut tried = 0;
+        for tick in 0..3_000 {
+            room.step();
+            if tick % 25 != 0 {
+                continue;
+            }
+            let a = room.game();
+            for (seat, k) in (0..Tag::SEATS).flat_map(|s| (0..Tag::SEATS).map(move |k| (s, k))) {
+                let mut b = a.clone();
+                let o = &mut b.players[k].me;
+                (o.x, o.y) = (2.0 * GRASS_AT.copysign(o.x) - o.x, 2.0 * GRASS_AT.copysign(o.y) - o.y);
+                (o.coins, o.shield, o.vx) = (o.coins + 7, SHIELD - o.shield, -o.vx);
+                if hidden(a, seat, k, 0.0) && hidden(&b, seat, k, 0.0) {
+                    blind(a, &b, seat);
+                    tried += 1;
+                }
+            }
+        }
+        println!("a bot asked {tried} times with someone it can't see changed");
+        assert!(tried > 1_000, "{tried}");
+    }
+
+    #[test]
+    fn someone_seen_is_kept_a_little_into_the_grass_and_a_little_further_off() {
+        let (mut slate, mut shown) = (Slate::new::<Tag>(), Shown::new::<Tag>());
+        let mut shows = |a, b| {
+            two(a, b).view(0, &mut View::new(&mut slate, &mut shown));
+            slate.get(1).is_some()
+        };
+        let edge = GRASS_AT - GRASS;
+        assert!(!shows((0.0, 0.0), (edge + 0.5, GRASS_AT)), "just inside, and never seen");
+        assert!(shows((0.0, 0.0), (edge - 0.5, GRASS_AT)), "outside");
+        assert!(shows((0.0, 0.0), (edge + 0.5, GRASS_AT)), "seen, and just inside");
+        assert!(!shows((0.0, 0.0), (edge + 1.5, GRASS_AT)), "well inside");
+        assert!(!shows((0.0, 0.0), (edge + 0.5, GRASS_AT)), "lost, and not found again there");
+        assert!(shows((GRASS_AT, GRASS_AT - 3.5), (GRASS_AT, GRASS_AT)), "beside them");
+        assert!(shows((GRASS_AT, GRASS_AT - 4.5), (GRASS_AT, GRASS_AT)), "seen, and a little further off");
+        assert!(!shows((GRASS_AT, GRASS_AT - 5.5), (GRASS_AT, GRASS_AT)), "further still");
+        assert!(!shows((GRASS_AT, GRASS_AT - 4.5), (GRASS_AT, GRASS_AT)));
+    }
+
+    /// A match of bots, every seat's view made each tick: the times someone came into it, as
+    /// it is shown and as it would be by the grass and the rustle alone.
+    #[test]
+    fn bots_at_the_grass_come_and_go_less_for_being_kept() {
+        let mut room = Room::<Tag>::new(5, true);
+        let (mut slate, mut shown) = (Slate::new::<Tag>(), Vec::new());
+        shown.resize_with(Tag::SEATS, Shown::new::<Tag>);
+        let mut was = [[(false, false); Tag::SEATS]; Tag::SEATS];
+        let (mut kept, mut plain) = (0, 0);
+        for _ in 0..3_000 {
+            room.step();
+            let g = room.game();
+            for (seat, k) in (0..Tag::SEATS).flat_map(|s| (0..Tag::SEATS).map(move |k| (s, k))) {
+                if k == 0 {
+                    g.view(seat, &mut View::new(&mut slate, &mut shown[seat]));
+                }
+                let now = (slate.get(k).is_some(), k != seat && g.sees(seat, k, 0.0));
+                kept += u32::from(now.0 && !was[seat][k].0);
+                plain += u32::from(now.1 && !was[seat][k].1);
+                was[seat][k] = now;
+            }
+        }
+        println!(
+            "100 s of 24 bots: someone came into a seat's view {kept} times, {plain} by the grass alone"
+        );
+        assert!(kept * 10 < plain * 9, "{kept} kept, {plain} plain");
     }
 }
