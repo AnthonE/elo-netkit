@@ -257,6 +257,8 @@ impl<'a, E: Record> View<'a, E> {
         s.weight[id] = weight.max(1e-6);
         // Shown before as the very same record, its words are made already: what most players
         // see of a thing is what the others do, and a thing at rest is what it was last tick.
+        // The same is `==`: a float that went from 0.0 to -0.0 keeps the sign it had until a
+        // field of the record is another number.
         if s.packed[id] && s.last[id] == *e {
             return;
         }
