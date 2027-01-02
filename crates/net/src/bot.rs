@@ -136,7 +136,12 @@ impl<G: Game> Bot<G> {
         mut hold: impl FnMut(&Self) -> G::Input,
     ) -> anyhow::Result<()> {
         let end = Instant::now() + time;
-        let mut frames = tokio::time::interval(Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ)));
+        // Each seat begins its frames an eighth of a tick after the one before it, as pages
+        // that know nothing of each other do: bots that all began together all sent just after
+        // the server's tick, the furthest there is from its next.
+        let period = Duration::from_secs_f64(1.0 / f64::from(G::TICK_HZ));
+        let first = tokio::time::Instant::now() + period * (self.seat as u32 % 8) / 8;
+        let mut frames = tokio::time::interval_at(first, period);
         let (mut buf, mut listening) = ([0u8; 256], true);
         while Instant::now() < end {
             while let Some(at) = self.heard.iter().position(|b| *b == b'\n') {
