@@ -1275,6 +1275,10 @@ mod tests {
         closed: Arc<AtomicBool>,
         /// The address at its other end, if the test gives it one.
         at: Option<IpAddr>,
+        /// The largest datagram it says it carries, if the test gives it one, and the largest
+        /// it was sent.
+        takes: Option<usize>,
+        largest: Arc<AtomicUsize>,
     }
 
     impl Wire {
@@ -1286,12 +1290,17 @@ mod tests {
     impl Line for Wire {
         type Datagram = Vec<u8>;
 
-        fn send(&self, _: &[u8]) -> Sent {
+        fn send(&self, datagram: &[u8]) -> Sent {
             self.sent.fetch_add(1, Ordering::Relaxed);
+            self.largest.fetch_max(datagram.len(), Ordering::Relaxed);
             if self.cut.load(Ordering::Relaxed) {
                 return Sent::Gone;
             }
             *self.says.lock().unwrap()
+        }
+
+        fn limit(&self) -> Option<usize> {
+            self.takes
         }
 
         fn close(&self) {
@@ -2024,6 +2033,47 @@ mod tests {
         desk.hear();
         assert_eq!((desk.people(), coming(&desk)), (0, 0), "the seat the room gave was kept by nobody");
         assert!(desk.table.lines.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_narrow_line_is_asked_what_it_takes_when_a_seat_is_taken_back_on_it() {
+        const TAKES: usize = 46;
+        let narrow = || Wire { takes: Some(TAKES), ..Wire::default() };
+        let mut desk = Desk::keeping(Duration::from_secs(20));
+        let first = narrow();
+        let who = desk.sit(&first).unwrap();
+        let others: Vec<Wire> = (1..Toy::SEATS).map(|_| Wire::default()).collect();
+        others.iter().for_each(|line| assert!(desk.sit(line).is_some()));
+        let mut at = 0.0;
+        let mut play = |desk: &mut Desk, ticks: u32| {
+            for _ in 0..ticks {
+                at += 1.0 / f64::from(Toy::TICK_HZ);
+                desk.step_at(at);
+            }
+        };
+        play(&mut desk, 60);
+        let largest = |line: &Wire| line.largest.load(Ordering::Relaxed);
+        let seated_narrow = |desk: &Desk| count(&desk.room.gauge.counts.seated_narrow);
+        assert!(largest(&others[0]) > TAKES, "a match with a datagram over {TAKES} bytes is what this needs");
+        assert!((1..=TAKES).contains(&largest(&first)), "{}", largest(&first));
+        assert_eq!(seated_narrow(&desk), 1);
+        // Their line goes, and they are back on another as narrow: everything is told again
+        // from the start, in datagrams that one takes.
+        first.cut.store(true, Ordering::Relaxed);
+        play(&mut desk, 2);
+        let second = narrow();
+        assert!(desk.back(&second, who.seat, desk.tokens[&who.seat]).is_some());
+        play(&mut desk, 60);
+        assert!((1..=TAKES).contains(&largest(&second)), "{}", largest(&second));
+        assert_eq!(seated_narrow(&desk), 2);
+        // And back once more on a line that says nothing of what it takes: the kit's own size.
+        second.cut.store(true, Ordering::Relaxed);
+        play(&mut desk, 2);
+        let third = Wire::default();
+        assert!(desk.back(&third, who.seat, desk.tokens[&who.seat]).is_some());
+        play(&mut desk, 60);
+        assert!(largest(&third) > TAKES, "{}", largest(&third));
+        assert_eq!(seated_narrow(&desk), 2);
     }
 
     #[test]
