@@ -10,3 +10,8 @@ Code from our own games:
 
 In the page:
   three.js 0.188.0 (web/vendor), MIT, (c) three.js authors: web/vendor/THREE-LICENSE
+
+In the server:
+  wtransport 0.7.2 at b16674e (vendor/wtransport; github.com/BiagioFesta/wtransport), MIT or
+    Apache-2.0, (c) 2023 Biagio Festa: vendor/wtransport/LICENSE-MIT and LICENSE-APACHE. One
+    change is ours: vendor/wtransport/VENDORED.md
