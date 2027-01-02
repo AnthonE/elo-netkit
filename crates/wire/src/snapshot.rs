@@ -111,6 +111,9 @@ pub struct Header {
 }
 
 impl Header {
+    /// The bits it is written in.
+    pub const BITS: usize = 112;
+
     pub fn write(&self, w: &mut BitWriter<'_>) {
         w.write_bits(KIND_SNAPSHOT, KIND_BITS);
         w.write_u32(self.tick);
@@ -166,7 +169,9 @@ mod tests {
             has_me: true,
         };
         let mut buf = [0u8; 32];
-        h.write(&mut BitWriter::new(&mut buf));
+        let mut w = BitWriter::new(&mut buf);
+        h.write(&mut w);
+        assert_eq!(w.bits_written(), Header::BITS);
         assert_eq!(Header::read(&mut BitReader::new(&buf)), Ok(h));
         assert_eq!((id_bits(2), id_bits(256), id_bits(257)), (1, 8, 9));
     }

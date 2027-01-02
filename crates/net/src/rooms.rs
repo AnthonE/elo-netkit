@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, BytesMut};
 use netkit_room::{Room, Stats, rules};
 use netkit_sim::Game;
+use netkit_sim::wire::MAX_DATAGRAM;
 use tokio::sync::{oneshot, watch};
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
@@ -78,6 +79,12 @@ pub trait Line: Send + 'static {
     /// its cause, and the next covers it.
     fn send(&self, datagram: &[u8]) -> Sent;
 
+    /// The largest datagram it carries, in bytes, if that is known: what its other end said it
+    /// takes, and the path. Asked once, as a player is seated on it.
+    fn limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Closes it: the player it was has taken their seat to another.
     fn close(&self) {}
 
@@ -100,6 +107,14 @@ const BLOCK: usize = 64 << 10;
 /// still holds some of every one it has: a room that sends more in a tick than its blocks hold
 /// comes to as many as its tick takes, and makes no more.
 const BLOCKS: usize = 8;
+
+/// An end built on quinn (a bot, an agent) that says it takes datagrams of some size counts
+/// each against that with 32 bytes of its own bookkeeping, where the size said allows a frame 9
+/// of overhead, and closes the line as a protocol error on one that is over: a datagram within
+/// 23 bytes of what such an end said it takes would cost it the match. So a line is taken to
+/// carry that much less than QUIC says. (It matters only to a line that takes less than the
+/// kit's largest: one that takes more is sent the kit's largest either way.)
+const QUINN_COUNTS: usize = 23;
 
 /// A room's thread's blocks, and which it is writing to.
 struct Out {
@@ -182,6 +197,16 @@ impl Line for Connection {
             Err(SendDatagramError::UnsupportedByPeer) => Sent::Refused,
             Err(SendDatagramError::NotConnected) => Sent::Gone,
         }
+    }
+
+    fn limit(&self) -> Option<usize> {
+        // What QUIC would take now, less what says whose session a datagram is: a byte for a
+        // connection's first, which is every page's, eight at most. (One lock, once a seating.
+        // What the other end said it takes is said once, at the handshake; the path's share is
+        // never under the kit's largest, since QUIC runs on no path that carries under 1,200
+        // bytes: so what is read here holds for the line's life.)
+        let id = if self.session_id().into_u64() == 0 { 1 } else { 8 };
+        self.quic_connection().max_datagram_size().map(|most| most.saturating_sub(id + QUINN_COUNTS))
     }
 
     fn close(&self) {
@@ -953,6 +978,17 @@ impl<G: Game, L: Line> Table<G, L> {
         self.sittings.get(who.seat) == Some(&who.sitting)
     }
 
+    /// `seat`'s datagrams are made no larger than `line` carries, which is asked once, here: a
+    /// line that takes less than the kit's largest was sent those and took none of them.
+    fn fit(&mut self, seat: usize, line: &L, gauge: &Gauge) {
+        if let Some(most) = line.limit()
+            && most < MAX_DATAGRAM
+        {
+            self.room.limit(seat, most);
+            gauge.add(|c| &c.seated_narrow, 1);
+        }
+    }
+
     /// Takes in what is waiting: who came and went first, then what those seated sent. False once
     /// nobody is left who could ever ask to come in.
     fn hear(&mut self, mail: &Mail<L>, gauge: &Gauge) -> bool {
@@ -962,6 +998,7 @@ impl<G: Game, L: Line> Table<G, L> {
                     let who = self.room.join().map(|seat| {
                         self.sittings[seat] = self.sittings[seat].wrapping_add(1);
                         self.from[seat] = self.kept_for.whose(line.address());
+                        self.fit(seat, &line, gauge);
                         self.lines[seat] = Some(line);
                         // With no token there is no taking a seat back, so none is kept: if the
                         // operating system gives no randomness, a lost line is a leave, as ever.
@@ -1072,6 +1109,7 @@ impl<G: Game, L: Line> Table<G, L> {
         // (Charged from here to wherever they are now: a player who changed network is at
         // another address.)
         self.from[seat] = self.kept_for.whose(line.address());
+        self.fit(seat, &line, gauge);
         if let Some(old) = self.lines[seat].replace(line) {
             old.close();
         }

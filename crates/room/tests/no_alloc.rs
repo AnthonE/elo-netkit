@@ -14,6 +14,8 @@ static A: CountingAlloc = CountingAlloc;
 fn a_step_and_its_datagrams_allocate_nothing() {
     let mut room = Room::<Toy>::new(3, true);
     let seats: Vec<usize> = (0..6).map(|_| room.join().unwrap()).collect();
+    // One of them is on a line of small datagrams, and sent the match in more of them.
+    assert!(room.limit(seats[4], 60));
     let mut clients: Vec<Client<Toy>> = seats.iter().map(|_| Client::new()).collect();
     let mut mail = [(0usize, [0u8; 1200], 0usize); 32];
     let mut now = 1.0;
@@ -31,6 +33,7 @@ fn a_step_and_its_datagrams_allocate_nothing() {
         assert_eq!(heap, 0, "tick {n}");
         now += 1.0 / 30.0;
         for (seat, b, len) in &mail[..k] {
+            assert!(*seat != seats[4] || *len <= 60);
             let c = &mut clients[seats.iter().position(|s| s == seat).unwrap()];
             c.receive(&b[..*len], now).unwrap();
         }

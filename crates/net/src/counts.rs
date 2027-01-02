@@ -98,6 +98,10 @@ counted! {
         send_refused,
         /// Players given a seat.
         seated,
+        /// Players seated, or back, on a line whose other end takes smaller datagrams than the
+        /// kit's largest: theirs are made that size. (One that takes less than the game can be
+        /// sent in is here too, and what it would not take is under `send_too_large`.)
+        seated_narrow,
         /// Players who asked for a seat when the room had none left.
         found_full,
         /// Players who left: their session ended, and said so.

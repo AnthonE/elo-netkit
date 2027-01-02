@@ -274,6 +274,14 @@ impl<G: Game> Room<G> {
         }
     }
 
+    /// The line of the player in `seat` carries datagrams of `bytes` at most: theirs are made no
+    /// larger (and never larger than the kit's own). Said after [`join`](Self::join) or
+    /// [`back`](Self::back), which forget it. False if that is less than the game can be sent
+    /// in ([`Replica::LEAST`]): they are then sent datagrams of that size.
+    pub fn limit(&mut self, seat: usize, bytes: usize) -> bool {
+        self.seats[seat].replica.limit(bytes)
+    }
+
     /// The player in `seat` has lost their line, and the seat is kept for them: they stay in
     /// the game (it is told nothing), stepped with what [`Game::stand_in`] makes of their last
     /// input, and nothing is made to send them. Then [`back`](Self::back), or

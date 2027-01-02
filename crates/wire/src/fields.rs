@@ -31,6 +31,17 @@ pub fn bits(cur: &[u32], base: &[u32], widths: &[u8]) -> usize {
     n
 }
 
+/// The most bits [`write`] takes for fields of these widths: every one changed, and every 32-bit
+/// one in all its bits.
+pub const fn most(widths: &[u8]) -> usize {
+    let (mut n, mut k) = (widths.len().div_ceil(GROUP), 0);
+    while k < widths.len() {
+        n += 1 + if widths[k] == 32 { (SIG_BITS + 32) as usize } else { widths[k] as usize };
+        k += 1;
+    }
+    n
+}
+
 /// Writes `cur` against `base` (all three of one length; a field's value fits its width).
 pub fn write(w: &mut BitWriter<'_>, cur: &[u32], base: &[u32], widths: &[u8]) {
     for g in (0..cur.len()).step_by(GROUP) {
@@ -108,6 +119,10 @@ mod tests {
             *v = if w == 32 { 5_000.25f32.to_bits().rotate_left(k as u32) } else { (1 << w) - 1 };
         }
         let whole = round_trip(&cur, &zero);
+        // Every field changed, and every 32-bit one in its top bit: the most there is.
+        let all: [u32; 19] = core::array::from_fn(|k| if WIDTHS[k] == 32 { u32::MAX } else { 1 });
+        assert_eq!(round_trip(&all, &zero), most(&WIDTHS));
+        assert!(whole <= most(&WIDTHS));
         assert_eq!(round_trip(&zero, &zero), 3, "nothing: a bit a group");
         assert_eq!(round_trip(&cur, &cur), 3);
         // A tick of walking: a position's two floats move a little.

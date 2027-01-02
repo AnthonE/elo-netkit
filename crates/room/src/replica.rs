@@ -26,7 +26,7 @@ use netkit_sim::wire::snapshot::{
     EVENT_BACK_BITS, EVENT_COUNT_BITS, EVENT_GAP_BITS, EVENT_WINDOW, Header, KEPT, MAX_EVENTS, ME_BACK_BITS,
     ME_KEPT, PLACE_BITS, Place, SLOT_BITS, id_bits, kept_number,
 };
-use netkit_sim::wire::{BitWriter, MAX_DATAGRAM, MAX_FIELDS, Words, ack, record};
+use netkit_sim::wire::{BitWriter, MAX_DATAGRAM, MAX_FIELDS, Words, ack, fields, record};
 use netkit_sim::{Game, Record, Slate};
 
 use crate::Stats;
@@ -129,6 +129,8 @@ pub struct Replica<G: Game> {
     held: Vec<u64>,
     /// One past the newest datagram confirmed.
     acked: u32,
+    /// The most bytes in a datagram of theirs ([`limit`](Self::limit)).
+    limit: usize,
     /// The least time from a datagram's sending to word that it arrived (µs): the line's round
     /// trip, with nothing waiting on it.
     trip: u64,
@@ -169,6 +171,23 @@ impl<G: Game> Replica<G> {
     const EVENT_LEN: usize = <G::Event as Record>::LEN;
     const HELD: usize = G::MAX_ENTITIES.div_ceil(64);
     const ID_BITS: u32 = id_bits(G::MAX_ENTITIES);
+    /// The smallest datagram a player of this game can be sent the match in, in bytes: room for
+    /// their own state whole and the largest event there can be, in half of what is left after
+    /// it as events are given; or for the largest entity there can be, alone. (The kit's own
+    /// toy: 44. A game of the largest records there can be: 483.)
+    pub const LEAST: usize = {
+        let event = fields::most(<G::Event as Record>::WIDTHS);
+        let event = if event > EVENT_GAP_BITS as usize { event } else { EVENT_GAP_BITS as usize };
+        let run = (2 * EVENT_COUNT_BITS + 16 + EVENT_BACK_BITS + 1) as usize + event;
+        let own = Header::BITS
+            + (1 + ME_BACK_BITS) as usize
+            + fields::most(<G::Me as Record>::WIDTHS)
+            + 2 * run
+            + 1;
+        let entity = (1 + Self::ID_BITS + PLACE_BITS + 1 + 1 + SLOT_BITS) as usize;
+        let thing = Header::BITS + entity + fields::most(<G::Entity as Record>::WIDTHS) + 1;
+        (if own > thing { own } else { thing }).div_ceil(8)
+    };
 
     pub fn new() -> Self {
         const { assert!(G::MAX_ENTITIES <= 65_536, "MAX_ENTITIES is 65,536 at most") };
@@ -178,6 +197,7 @@ impl<G: Game> Replica<G> {
             sent: [Sent::default(); SENT],
             held: vec![0; SENT * Self::HELD],
             acked: 0,
+            limit: MAX_DATAGRAM,
             trip: u64::MAX,
             up: None,
             late: false,
@@ -201,13 +221,22 @@ impl<G: Game> Replica<G> {
     /// For a new player: everything is told again, on a new stream.
     pub fn reset(&mut self) {
         self.stream = ack::next_stream(self.stream);
-        (self.seq, self.acked, self.me_base) = (0, 0, 0);
+        (self.seq, self.acked, self.me_base, self.limit) = (0, 0, 0, MAX_DATAGRAM);
         (self.trip, self.up, self.late, self.behind) = (u64::MAX, None, false, false);
         self.sent.fill(Sent::default());
         self.told.fill(Told::default());
         self.open.fill(0);
         self.me.fill((0, [0; MAX_FIELDS]));
         (self.event_first, self.event_next, self.missed, self.gap_room) = (0, 0, 0, GAP_ROOM);
+    }
+
+    /// The player's line carries datagrams of `bytes` at most: theirs are made no larger, if that
+    /// is smaller than the kit's own ([`MAX_DATAGRAM`]). Never smaller than the game can be sent
+    /// in ([`LEAST`](Self::LEAST)): false for a line that takes less, whose datagrams are then
+    /// that size, and are the line's to refuse. (Until the next [`reset`](Self::reset).)
+    pub fn limit(&mut self, bytes: usize) -> bool {
+        self.limit = bytes.clamp(Self::LEAST.min(MAX_DATAGRAM), MAX_DATAGRAM);
+        bytes >= Self::LEAST
     }
 
     /// What this player is not known to have heard, as their line is given up for a new one:
@@ -506,7 +535,7 @@ impl<G: Game> Replica<G> {
                 self.lose(k); // no word of it in all that time
             }
             let mut buf = [0u8; MAX_DATAGRAM];
-            let mut w = BitWriter::new(&mut buf);
+            let mut w = BitWriter::new(&mut buf[..self.limit]);
             head.seq = self.seq as u16;
             head.stream = self.stream;
             head.has_me = part == 0;
