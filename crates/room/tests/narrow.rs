@@ -124,7 +124,7 @@ fn a_seats_limit_goes_with_the_line_that_had_it() {
 record! { struct Wide { i0: bits(32), i1: bits(32), i2: bits(32), i3: bits(32), i4: bits(32), i5: bits(32), i6: bits(32), i7: bits(32), i8: bits(32), i9: bits(32), i10: bits(32), i11: bits(32), i12: bits(32), i13: bits(32), i14: bits(32), i15: bits(32), i16: bits(32), i17: bits(32), i18: bits(32), i19: bits(32), i20: bits(32), i21: bits(32), i22: bits(32), i23: bits(32), i24: bits(32), i25: bits(32), i26: bits(32), i27: bits(32), i28: bits(32), i29: bits(32), i30: bits(32), i31: bits(32) } }
 record! { struct Deed { a0: bits(32), a1: bits(32), a2: bits(32), a3: bits(32), a4: bits(32), a5: bits(32), a6: bits(32), a7: bits(32), a8: bits(32), a9: bits(32), a10: bits(32), a11: bits(32), a12: bits(32), a13: bits(32), a14: bits(32), a15: bits(32), a16: bits(32), a17: bits(32), a18: bits(32), a19: bits(32), a20: bits(32), a21: bits(32), a22: bits(32), a23: bits(32), a24: bits(32), a25: bits(32), a26: bits(32), a27: bits(32), a28: bits(32), a29: bits(32), a30: bits(32), a31: bits(32) } }
 
-/// A game whose players hold and do the most a record can say: 133 bytes a tick's input when
+/// A game whose players hold and do the most a record can say: 153 bytes a tick's input when
 /// all of it changes, and as much an act. It adds up what it was handed.
 #[derive(Default)]
 struct Heavy {
@@ -190,4 +190,39 @@ fn a_pages_packet_is_never_larger_than_a_datagram_however_large_the_games_inputs
     assert_eq!(game.done, acts * u64::from(u32::MAX), "every act was done, once");
     assert!(game.held >= 290, "{} ticks of 300 had their input", game.held);
     assert_eq!(room.stats().malformed, 0);
+}
+
+/// So has the packet of a page that makes no frames (a tab out of view), which says what it
+/// has and the acts it still holds, eight of them at most: more than a datagram of these.
+#[test]
+fn a_hidden_pages_packet_is_never_larger_than_a_datagram_either() {
+    let mut room = Room::<Heavy>::new(1, false);
+    let mut page = Client::<Heavy>::new();
+    assert_eq!(room.join(), Some(0));
+    let mut buf = [0; 4_096];
+    let (mut largest, mut acks, mut acts) = (0, 0, 0u64);
+    for tick in 0..240u32 {
+        let now = 1.0 + f64::from(tick) / f64::from(Heavy::TICK_HZ);
+        // A second of frames; then eight acts at once, and no frame after.
+        let sent = if tick < 60 {
+            page.update(now, Wide::default()).then(|| page.packet(now, &mut buf)).flatten()
+        } else {
+            while tick == 60 && acts < 8 && page.act(Deed::from_words(&[u32::MAX; 32])) {
+                acts += 1;
+            }
+            let n = page.ack(now, &mut buf);
+            (largest, acks) = (largest.max(n.unwrap_or(0)), acks + u32::from(n.is_some()));
+            n
+        };
+        if let Some(n) = sent {
+            assert!(n <= MAX_DATAGRAM, "{n} bytes at tick {tick}: the server takes none that large");
+            room.receive(0, &buf[..n], (now * 1e6) as u64).unwrap();
+        }
+        room.step();
+        room.send((now * 1e6) as u64, &mut |_, b| page.receive(b, now).unwrap());
+    }
+    println!("the largest of {acks} packets with no frame: {largest} bytes; {acts} acts made");
+    assert!(acts == 8 && largest > MAX_DATAGRAM * 3 / 4, "{acts} acts, {largest} bytes");
+    assert_eq!(room.game().done, acts * u64::from(u32::MAX), "every act was done, once");
+    assert_eq!((page.acts_waiting(), room.stats().malformed), (0, 0));
 }
