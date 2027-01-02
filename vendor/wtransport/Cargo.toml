@@ -3,9 +3,10 @@ members = ["wtransport", "wtransport-proto"]
 resolver = "2"
 
 [workspace.lints.rust]
-unfulfilled_lint_expectations = "deny"
-unit_bindings = "deny"
-unsafe_op_in_unsafe_fn = "deny"
+deprecated = "allow"
+unfulfilled_lint_expectations = "warn"
+unit_bindings = "warn"
+unsafe_op_in_unsafe_fn = "warn"
 unused_qualifications = "warn"
 
 [workspace.lints.clippy]

@@ -26,11 +26,11 @@ an application that drops it and goes on holding streams now has those streams c
 upstream leaves them open until they are done. The kit never does that: a session owns its
 `Connection` to the end and closes it itself, and a bot keeps its line beside its streams.
 
-It warns when built, once: `rustls::crypto::ring::default_provider` is deprecated
-(`wtransport/src/tls.rs`). Cargo shows a dependency's warnings when it is kept by path, which it
-did not while this was fetched, and shows them again on every build, `cargo play` included. It
-is upstream's line and is left as it is. The lints upstream denies (`Cargo.toml` here) are no
-longer capped either, so a later toolchain could fail the build on one of them.
+The lints in `Cargo.toml` here are ours too: `deprecated` is allowed and what upstream denies
+only warns. Cargo shows a dependency's warnings and holds it to its own lints when it is kept by
+path, which it did not while this was fetched, so upstream's one deprecated call
+(`rustls::crypto::ring::default_provider`, `wtransport/src/tls.rs`) was printed on every build,
+`cargo play` included, and a later toolchain could have failed the build on a lint of theirs.
 
 `rustfmt.toml` here is ours too, and says nothing: `cargo fmt --all` comes to a dependency kept by
 path, and the source is formatted by the defaults, as upstream has it.
