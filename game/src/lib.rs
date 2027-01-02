@@ -16,7 +16,8 @@ pub const GRASS: f32 = 5.0;
 /// How near you must be to see someone in it.
 const RUSTLE: f32 = 4.0;
 /// Someone you were shown is kept this much longer: from further off, and this far into the
-/// grass. So nobody at the edge of either comes and goes with every step.
+/// grass. So nobody at the edge of either comes and goes with every step, and nobody is hidden
+/// from all until they are this deep: the page tells them so only there.
 const KEEP: f32 = 1.0;
 /// No coin lies nearer the middle of a patch than this: further than anyone in the grass can
 /// reach, so a coin that goes never says someone is in there.
@@ -129,11 +130,11 @@ impl Tag {
         hypot(a.x - b.x, a.y - b.y)
     }
 
-    /// Whether `seat` can see `other`: not in tall grass, unless right beside them. `keep` is
-    /// how much longer they are seen for having been ([`KEEP`], or 0).
-    fn sees(&self, seat: usize, other: usize, keep: f32) -> bool {
+    /// Whether `seat` can see `other`: not in tall grass, unless right beside them. Someone
+    /// seen already is seen `into` the grass, and from `reach` further off ([`KEEP`], or 0).
+    fn sees(&self, seat: usize, other: usize, into: f32, reach: f32) -> bool {
         let o = &self.players[other].me;
-        from_grass(o.x, o.y) >= GRASS - keep || self.apart(seat, other) < RUSTLE + keep
+        from_grass(o.x, o.y) >= GRASS - into || self.apart(seat, other) < RUSTLE + reach
     }
 
     fn anywhere(&mut self) -> (f32, f32) {
@@ -161,6 +162,7 @@ impl Game for Tag {
         ("radius", RADIUS),
         ("grass", GRASS),
         ("grass_at", GRASS_AT),
+        ("hidden", GRASS - KEEP),
         ("shield_cost", SHIELD_COST as f32),
         ("COIN", COIN as f32),
         ("BUY_SHIELD", BUY_SHIELD as f32),
@@ -248,9 +250,15 @@ impl Game for Tag {
     }
 
     /// A catch names two players: it is heard by them, and by whoever can see both. Told to
-    /// everyone, it would say who is in the grass.
+    /// everyone, it would say who is in the grass. `hears` can't ask what a seat was shown, so
+    /// it is whoever could have been shown both at the grass's edge ([`KEEP`] into it), and
+    /// someone deeper, on a page only for having been beside it a moment ago, is not seen.
+    ///
+    /// The name is kept back, not the catch: whoever sees one of the two sees them turn it,
+    /// or shielded, and knows someone is beside them in the grass. That is left so here; a
+    /// game that minds would keep `it` back too.
     fn hears(&self, seat: usize, e: &Caught) -> Option<Caught> {
-        let known = |k: u32| k as usize == seat || self.sees(seat, k as usize, 0.0);
+        let known = |k: u32| k as usize == seat || self.sees(seat, k as usize, KEEP, 0.0);
         (known(e.by) && known(e.who)).then_some(*e)
     }
 
@@ -270,7 +278,7 @@ impl Game for Tag {
     fn view(&self, seat: usize, see: &mut View<'_, Thing>) {
         for (k, p) in self.players.iter().enumerate() {
             let keep = if see.was(k) { KEEP } else { 0.0 };
-            if let Some(who) = p.who.filter(|_| k != seat && self.sees(seat, k, keep)) {
+            if let Some(who) = p.who.filter(|_| k != seat && self.sees(seat, k, keep, keep)) {
                 let m = &p.me;
                 let (bot, shield) = (who == Who::Bot, m.shield > 0);
                 see.put(k, &Thing { kind: PLAYER, x: m.x, y: m.y, it: m.it, bot, shield });
@@ -289,7 +297,7 @@ impl Game for Tag {
         let me = &self.players[seat].me;
         // Only who a player here could see, or it cheats.
         let others = (0..Self::SEATS)
-            .filter(|&k| k != seat && self.players[k].who.is_some() && self.sees(seat, k, 0.0));
+            .filter(|&k| k != seat && self.players[k].who.is_some() && self.sees(seat, k, 0.0, 0.0));
         let towards = |x: f32, y: f32| {
             let (dx, dy) = (x - me.x, y - me.y);
             let d = hypot(dx, dy).max(0.01);
@@ -317,7 +325,7 @@ impl Game for Tag {
     fn bot_act(&self, seat: usize) -> Option<Do> {
         let me = &self.players[seat].me;
         let it = self.it()?;
-        let worried = it != seat && self.sees(seat, it, 0.0) && self.apart(seat, it) < 5.0;
+        let worried = it != seat && self.sees(seat, it, 0.0, 0.0) && self.apart(seat, it) < 5.0;
         (worried && me.shield == 0 && me.coins >= SHIELD_COST).then_some(Do { what: BUY_SHIELD })
     }
 
@@ -420,31 +428,35 @@ mod tests {
     }
 
     /// What a seat may know, said from where everyone is and not from what `view` does. In the
-    /// grass and not beside you is hidden; `keep` is the little longer someone already shown
-    /// may be.
+    /// grass and not beside you is hidden: `into` the grass by more than someone may be and
+    /// still be shown, and beside you is nearer than `RUSTLE + reach`.
     struct Fair;
 
-    fn hidden(g: &Tag, seat: usize, k: usize, keep: f32) -> bool {
+    fn hidden(g: &Tag, seat: usize, k: usize, into: f32, reach: f32) -> bool {
         let (me, o) = (&g.players[seat].me, &g.players[k].me);
-        let deep = hypot(o.x.abs() - GRASS_AT, o.y.abs() - GRASS_AT) < GRASS - keep;
-        k != seat && g.players[k].who.is_some() && deep && hypot(me.x - o.x, me.y - o.y) >= RUSTLE + keep
+        let deep = hypot(o.x.abs() - GRASS_AT, o.y.abs() - GRASS_AT) < GRASS - into;
+        k != seat && g.players[k].who.is_some() && deep && hypot(me.x - o.x, me.y - o.y) >= RUSTLE + reach
     }
 
     impl Rule<Tag> for Fair {
         fn thing(&self, g: &Tag, seat: usize, id: usize, _: &Thing) -> bool {
             match id.checked_sub(FIRST_COIN) {
-                None => !hidden(g, seat, id, KEEP),
-                // A coin within a step's reach of someone this seat can't see: when it went,
-                // it would say they are there.
+                // Someone a seat was shown may be kept: a little into the grass, a little
+                // further off.
+                None => !hidden(g, seat, id, KEEP, KEEP),
+                // A coin within a step's reach of anyone in the grass this seat isn't beside:
+                // when it went, it would say they are there.
                 Some(c) => !(0..Tag::SEATS).any(|k| {
                     let ((x, y), p) = (g.coins[c], &g.players[k].me);
-                    hidden(g, seat, k, 0.0) && hypot(p.x - x, p.y - y) < 2.0 * RADIUS + IT_SPEED * DT
+                    hidden(g, seat, k, 0.0, 0.0) && hypot(p.x - x, p.y - y) < 2.0 * RADIUS + IT_SPEED * DT
                 }),
             }
         }
 
+        /// The page tells nobody they are hidden at the grass's edge, so a name there is no
+        /// secret; deeper, only to whoever is beside them.
         fn event(&self, g: &Tag, seat: usize, e: &Caught) -> bool {
-            !hidden(g, seat, e.by as usize, 0.0) && !hidden(g, seat, e.who as usize, 0.0)
+            !hidden(g, seat, e.by as usize, KEEP, 0.0) && !hidden(g, seat, e.who as usize, KEEP, 0.0)
         }
     }
 
@@ -472,7 +484,7 @@ mod tests {
                 let o = &mut b.players[k].me;
                 (o.x, o.y) = (2.0 * GRASS_AT.copysign(o.x) - o.x, 2.0 * GRASS_AT.copysign(o.y) - o.y);
                 (o.coins, o.shield, o.vx) = (o.coins + 7, SHIELD - o.shield, -o.vx);
-                if hidden(a, seat, k, 0.0) && hidden(&b, seat, k, 0.0) {
+                if hidden(a, seat, k, 0.0, 0.0) && hidden(&b, seat, k, 0.0, 0.0) {
                     blind(a, &b, seat);
                     tried += 1;
                 }
@@ -494,7 +506,7 @@ mod tests {
             g
         };
         let (a, b) = (staged((GRASS_AT, GRASS_AT - 2.0)), staged((GRASS_AT, GRASS_AT + 2.0)));
-        assert!(a.apart(0, 1) < 5.0 && hidden(&a, 0, 1, 0.0) && hidden(&b, 0, 1, 0.0));
+        assert!(a.apart(0, 1) < 5.0 && hidden(&a, 0, 1, 0.0, 0.0) && hidden(&b, 0, 1, 0.0, 0.0));
         blind(&a, &b, 0);
         assert_eq!(a.bot_act(0), None);
         let seen = staged((GRASS_AT, GRASS_AT - 3.0));
@@ -536,7 +548,7 @@ mod tests {
                 if k == 0 {
                     g.view(seat, &mut View::new(&mut slate, &mut shown[seat]));
                 }
-                let now = (slate.get(k).is_some(), k != seat && g.sees(seat, k, 0.0));
+                let now = (slate.get(k).is_some(), k != seat && g.sees(seat, k, 0.0, 0.0));
                 kept += u32::from(now.0 && !was[seat][k].0);
                 plain += u32::from(now.1 && !was[seat][k].1);
                 was[seat][k] = now;

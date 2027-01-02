@@ -49,7 +49,7 @@ error names the field.
 | something that happened: a goal, a hit | `Event`, told to all or to one seat |
 | who may hear of it, and how much | `hears(seat, event)`: the event, one with less in it, or `None`. Asked for each player an event is for |
 | what a player who missed events must still know | `retell(seat, events)`: the score, whose turn. Better: keep what lasts in `Me` or an `Entity` |
-| a thing at the edge of sight not to come and go | `see.was(id)` in `view`: whether this seat was shown it last. Once it was, show it from a little further |
+| a thing at the edge of sight not to come and go | `see.was(id)` in `view`: whether this seat was shown it last. Once it was, show it from a little further, and no further: what is kept for good is a leak. A thing that moves is sent for those ticks too (Tag: 3% more bytes), and whoever the page calls hidden must be past the band |
 | a number the page needs too | `PAGE`, then `kit.facts.name` |
 
 `MAX_ENTITIES` counts everything `view` may put. Raise it when you add a kind.
@@ -62,9 +62,11 @@ player in that seat could see.
 somewhere for events to go (its `lost()` counts any there was no room for).
 `netkit_room::leaks::gate(&rule, 1..9, 1_800)` plays whole matches and fails on
 anything a seat was sent that your `Rule` says it may not know: write the rule
-from the game's state, not from `view`. It fails too if the rule kept nothing
-from anyone. `leaks::blind(&a, &b, seat)` holds a bot to its seat's view: two
-games that seat can't tell apart, and its bot must do the same in both.
+from the game's state, not from `view`. Each tick it judges all a page holds,
+so a thing shown too long fails as one shown too soon. It fails too if the
+rule kept nothing from anyone. `leaks::blind(&a, &b, seat)` holds a bot to
+its seat's view: two games that seat can't tell apart, and its bot must do
+the same in both.
 
 ## The rules that matter
 
@@ -84,7 +86,8 @@ games that seat can't tell apart, and its bot must do the same in both.
    send it and hide it on the page. Remember what else gives it away: a
    scoreboard made from who you can see will be missing whoever is hidden,
    and a coin that goes says someone took it (so here no coin lies where
-   the grass hides).
+   the grass hides). Here a catch in the grass still shows on whichever of
+   the two is seen (`it`, the shield): left so, and said in `hears`.
    An event is a way out too: one that names or places a hidden player is
    kept from those who can't see them in `hears`, which without a rule of
    yours lets everyone it was told to hear all of it. `Me` goes to its own

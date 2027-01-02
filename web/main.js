@@ -6,7 +6,7 @@ import { connect, load, local } from "./netkit.js";
 const game = (globalThis.game = { match: null, play: null });
 const kit = await load("pkg/game.wasm");
 // The game's own numbers (`PAGE` in game/src/lib.rs), so they are written once.
-const { field: FIELD, radius: RADIUS, grass: GRASS, grass_at: GRASS_AT, shield_cost: COST, COIN, BUY_SHIELD } =
+const { field: FIELD, radius: RADIUS, grass: GRASS, grass_at: GRASS_AT, hidden: HIDDEN, shield_cost: COST, COIN, BUY_SHIELD } =
   kit.facts;
 const $ = (id) => document.getElementById(id);
 const ask = new URLSearchParams(location.search);
@@ -211,7 +211,8 @@ function frame() {
   camera.lookAt(watching);
   renderer.render(scene, camera);
 
-  const hidden = Math.hypot(Math.abs(me.x) - GRASS_AT, Math.abs(me.y) - GRASS_AT) < GRASS;
+  // Deep enough that nobody who watched them go in still sees them: only someone beside them.
+  const hidden = Math.hypot(Math.abs(me.x) - GRASS_AT, Math.abs(me.y) - GRASS_AT) < HIDDEN;
   $("you").textContent = me.it ? "You're it. Catch someone!" : hidden ? "You're hidden" : "Don't get caught";
   $("buy").textContent = me.shield ? "Shielded" : `Shield: ${me.coins} of ${COST} coins`;
   $("buy").disabled = me.shield > 0 || me.coins < COST;
