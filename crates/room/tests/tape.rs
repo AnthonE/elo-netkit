@@ -9,7 +9,7 @@ use netkit_client::Client;
 use netkit_room::tape::{End, Played, Refused, replay};
 use netkit_room::toy::{Me, Pick, Picked, Push, Thing, Toy, wander};
 use netkit_room::{Room, rules};
-use netkit_sim::{Events, Game, View, Who};
+use netkit_sim::{Events, Game, Salt, View, Who};
 use rig::{Rig, Shape};
 
 #[global_allocator]
@@ -18,7 +18,8 @@ static A: CountingAlloc = CountingAlloc;
 /// The toy with what a tape must get right that the toy has none of: bots that act, and a
 /// stand-in that is no input a page could send. `RULE` is one rule of it, which 150 ticks of
 /// bots never come to: two builds of one game that [`rules`] takes for the same. Its hash takes
-/// in every input and act it was ever handed, so no bit of either can be wrong and not show.
+/// in every input and act it was ever handed, and a roll by the salt it was handed, so no bit
+/// of any of them can be wrong and not show.
 struct Odd<const RULE: u32>(Toy, u32, u64);
 
 fn fold(h: &mut u64, bits: u32) {
@@ -41,6 +42,11 @@ impl<const RULE: u32> Game for Odd<RULE> {
 
     fn new(seed: u64) -> Self {
         Odd(Toy::new(seed), 0, 0)
+    }
+    fn salted(&mut self, salt: Salt) {
+        let roll = salt.draw(1, 2, 3);
+        fold(&mut self.2, roll as u32);
+        fold(&mut self.2, (roll >> 32) as u32);
     }
     fn join(&mut self, seat: usize, who: Who) {
         self.0.join(seat, who);
@@ -112,7 +118,8 @@ struct Match {
 /// Forty seconds of six people, and ten bots if there are `bots`, over lines that lose: a line cut and its seat kept
 /// and taken back, another given up, one who leaves and one who comes, and acts all the while.
 fn played<const RULE: u32>(taped: bool, bots: bool) -> Match {
-    let room = if taped { Room::<Odd<RULE>>::taped(7, bots) } else { Room::new(7, bots) };
+    // (With a salt of its own, as a server's room has: it is on the tape, and the game rolls by it.)
+    let room = Room::<Odd<RULE>>::salted(7, Salt::new(*b"a salt, 16 bytes"), bots, taped);
     let mut rig = Rig::new(room, 99);
     let shape = Shape { shuffle: 0.1, shuffle_ms: 80.0, twice: 0.05, ..Shape::lossy(50.0, 20.0, 0.1) };
     (0..6).for_each(|_| _ = rig.join(shape));
@@ -244,13 +251,13 @@ fn a_build_whose_rule_differs_is_named_at_the_first_second_it_shows() {
 fn a_tape_cut_anywhere_is_cut_short_and_the_same_up_to_there() {
     let m = played::<0>(true, true);
     let mut last = 0;
-    for cut in (0..m.tape.len()).rev().step_by(7).chain(0..40) {
+    for cut in (0..m.tape.len()).rev().step_by(7).chain(0..56) {
         match replay::<Odd<0>>(&m.tape[..cut]) {
             Ok(Played { ticks, checked, end: End::CutShort }) => {
                 assert!(checked <= ticks && ticks <= m.ticks && ticks - checked < Toy::TICK_HZ);
                 last = last.max(ticks);
             }
-            Err(Refused::NotOne) if cut < 30 => {}
+            Err(Refused::NotOne) if cut < 46 => {}
             other => panic!("cut at {cut} of {}: {other:?}", m.tape.len()),
         }
     }
@@ -284,8 +291,9 @@ fn a_wrong_bit_is_told_or_changes_nothing_the_game_was_handed() {
     let m = played::<0>(true, true);
     let whole = Ok(Played { ticks: m.ticks, checked: m.ticks, end: End::Finished });
     let marks = m.marks.map(|(at, _)| at);
-    // (Every bit of one byte in eight, and of the first and last few.)
-    let tried = (0..m.tape.len()).filter(|at| at % 8 == 0 || *at < 40 || at + 40 > m.tape.len());
+    // (Every bit of one byte in eight, and of the first and last few: the seed and the salt
+    // are among the first.)
+    let tried = (0..m.tape.len()).filter(|at| at % 8 == 0 || *at < 56 || at + 40 > m.tape.len());
     let (mut wrong, mut told) = (0, 0);
     for bit in tried.flat_map(|at| (0..8).map(move |b| at * 8 + b)).filter(|b| !marks.contains(&(b / 8))) {
         let mut bad = m.tape.clone();

@@ -5,7 +5,7 @@ use netkit_alloc::{CountingAlloc, count};
 use netkit_client::Client;
 use netkit_room::Room;
 use netkit_room::toy::{Pick, Picked, Push, Toy, wander};
-use netkit_sim::{Events, Game, View};
+use netkit_sim::{Events, Game, Salt, View};
 
 #[global_allocator]
 static A: CountingAlloc = CountingAlloc;
@@ -67,8 +67,9 @@ fn a_step_and_its_datagrams_allocate_nothing() {
     assert!((150..=225).contains(&room.stats().ticks_held), "{}", room.stats().ticks_held);
 }
 
-/// The toy, telling everyone forty things a tick, and a player who missed some one thing again.
-struct Chatty(Toy);
+/// The toy, telling everyone forty things a tick, each rolled by the room's salt, and a player
+/// who missed some one thing again.
+struct Chatty(Toy, Salt, u32);
 
 impl Game for Chatty {
     const NAME: &'static str = "chatty";
@@ -81,11 +82,22 @@ impl Game for Chatty {
     type Event = Picked;
 
     fn new(seed: u64) -> Self {
-        Chatty(Toy::new(seed))
+        Chatty(Toy::new(seed), Salt::default(), 0)
+    }
+    fn salted(&mut self, salt: Salt) {
+        self.1 = salt;
     }
     fn step(&mut self, inputs: &[Push], events: &mut Events<Picked>) {
         self.0.step(inputs, events);
-        (0..40).for_each(|k| events.all(Picked { seat: 0, what: k }));
+        self.2 += 1;
+        for k in 0..40 {
+            let what = if k % 2 == 0 {
+                self.1.draw(self.2, 1, k) as u32
+            } else {
+                self.1.dice(self.2, 2, k).next_u32()
+            };
+            events.all(Picked { seat: 0, what: what >> 16 });
+        }
     }
     fn retell(&self, seat: usize, events: &mut Events<Picked>) {
         events.to(seat, Picked { seat: 1, what: self.0.picks });
@@ -110,7 +122,7 @@ impl Game for Chatty {
 
 #[test]
 fn a_full_outbox_its_gap_and_what_is_told_again_allocate_nothing() {
-    let mut room = Room::<Chatty>::new(3, false);
+    let mut room = Room::<Chatty>::salted(3, Salt::new([0x5a; 16]), false, false);
     let seats: Vec<usize> = (0..2).map(|_| room.join().unwrap()).collect();
     let mut clients: Vec<Client<Chatty>> = seats.iter().map(|_| Client::new()).collect();
     let mut mail = [(0usize, [0u8; 1200], 0usize); 8];
@@ -148,7 +160,7 @@ fn a_full_outbox_its_gap_and_what_is_told_again_allocate_nothing() {
 
 #[test]
 fn a_page_out_of_view_and_back_allocates_nothing() {
-    let mut room = Room::<Chatty>::new(3, false);
+    let mut room = Room::<Chatty>::salted(3, Salt::new([0x5a; 16]), false, false);
     let seat = room.join().unwrap();
     let mut c = Client::<Chatty>::new();
     let mut mail = [([0u8; 1200], 0usize); 4];

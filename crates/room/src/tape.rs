@@ -10,7 +10,7 @@
 //! to the game as its words come back ([`Record::from_words`]), and those words are what is
 //! written.
 //!
-//! The bytes: a header ([`VERSION`], [`rules`], the seed, the game's name), then frames, each
+//! The bytes: a header ([`VERSION`], [`rules`], the seed, the salt, the game's name), then frames, each
 //! begun on a byte with three bits of what it is, and the bits left of its last byte 0. A tape
 //! that stops with neither an end nor a break was cut short: its server was killed, or its game
 //! panicked. Nothing is written after either, and nothing in it is a length or a tick's number,
@@ -18,22 +18,25 @@
 //! (a frame nothing writes, a bit set where none is, bytes after the end) or as another match
 //! at the next hash, and one that changes nothing the game is handed does not show.
 //!
-//! The seed is in it, and whoever has a match's seed knows its dice: a tape is not for a
-//! player's eyes while its match is played.
+//! The seed and the salt are in it from its first bytes, and whoever has them knows every roll of
+//! the match: a tape is not for a player's eyes while its match is played. (They are not kept
+//! for its end, or a tape cut short could not be played again.) Once the match is over its
+//! tape is where the salt is told: with it, anyone can play the match again and see that every
+//! roll was the salt's.
 
 use netkit_sim::wire::{BitReader, BitWriter, MAX_FIELDS, Words, fields, record};
-use netkit_sim::{Events, Game, Record, Who};
+use netkit_sim::{Events, Game, Record, Salt, Who};
 
 use crate::{EVENTS_A_STEP, rules};
 
 /// Raised with any change to what is written here, or to what a room does that is not written:
 /// how many events a step may tell, when they are cleared.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 
 const MAGIC: [u8; 4] = *b"NKTP";
-/// The header before the game's name: the magic, the version, the rules, the seed, the name's
-/// length.
-const HEAD: usize = 4 + 2 + 8 + 8 + 1;
+/// The header before the game's name: the magic, the version, the rules, the seed, the salt,
+/// the name's length.
+const HEAD: usize = 4 + 2 + 8 + 8 + 16 + 1;
 
 const KIND_BITS: u32 = 3;
 // (Nothing writes 0: a run of zeros is not a tape.)
@@ -78,7 +81,7 @@ pub(crate) struct Tape {
 }
 
 impl Tape {
-    pub fn new<G: Game>(seed: u64) -> Self {
+    pub fn new<G: Game>(seed: u64, salt: Salt) -> Self {
         let name = &G::NAME.as_bytes()[..G::NAME.len().min(255)];
         let head = HEAD + name.len();
         // Every seat's first frame and two of the largest steps, or a few seconds of ordinary
@@ -88,7 +91,8 @@ impl Tape {
         buf[4..6].copy_from_slice(&VERSION.to_le_bytes());
         buf[6..14].copy_from_slice(&rules::<G>().to_le_bytes());
         buf[14..22].copy_from_slice(&seed.to_le_bytes());
-        buf[22] = name.len() as u8;
+        buf[22..38].copy_from_slice(&salt.bytes());
+        buf[HEAD - 1] = name.len() as u8;
         buf[HEAD..head].copy_from_slice(name);
         let words = G::SEATS * <G::Input as Record>::LEN;
         Self {
@@ -267,17 +271,21 @@ pub enum Refused {
 /// a second, and at its end.
 pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
     let le = |at: usize, n: usize| bytes[at..at + n].iter().rev().fold(0u64, |v, b| v << 8 | u64::from(*b));
-    if bytes.len() < HEAD || bytes[..4] != MAGIC {
+    if bytes.len() < 6 || bytes[..4] != MAGIC {
         return Err(Refused::NotOne);
     }
     if le(4, 2) != u64::from(VERSION) {
         return Err(Refused::Version(le(4, 2) as u16));
     }
-    let name = bytes.get(HEAD..HEAD + usize::from(bytes[22])).ok_or(Refused::NotOne)?;
+    if bytes.len() < HEAD {
+        return Err(Refused::NotOne);
+    }
+    let name = bytes.get(HEAD..HEAD + usize::from(bytes[HEAD - 1])).ok_or(Refused::NotOne)?;
     if le(6, 8) != rules::<G>() || name != &G::NAME.as_bytes()[..G::NAME.len().min(255)] {
         return Err(Refused::OtherBuild { game: String::from_utf8_lossy(name).into_owned() });
     }
     let mut game = G::new(le(14, 8));
+    game.salted(Salt::new(std::array::from_fn(|k| bytes[22 + k])));
     let mut held = vec![G::Input::default(); G::SEATS];
     let mut sat = vec![false; G::SEATS];
     let mut was = vec![[0u32; MAX_FIELDS]; G::SEATS];

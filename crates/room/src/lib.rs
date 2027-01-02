@@ -22,7 +22,7 @@ use netkit_sim::wire::input::InputPacket;
 use netkit_sim::wire::pack;
 use netkit_sim::wire::snapshot::Header;
 use netkit_sim::wire::{DecodeError, MAX_FIELDS};
-use netkit_sim::{Events, Game, Hasher, Record, Shown, Slate, View, Who, shape};
+use netkit_sim::{Events, Game, Hasher, Record, Salt, Shown, Slate, View, Who, shape};
 use tape::Tape;
 
 /// Events one step may have.
@@ -219,7 +219,7 @@ impl<G: Game> Room<G> {
     /// let _ = Room::<Drift>::new(1, false);
     /// ```
     pub fn new(seed: u64, bots: bool) -> Self {
-        Self::make(seed, bots, false)
+        Self::salted(seed, Salt::default(), bots, false)
     }
 
     /// The same match, written down as it is played ([`tape`]): its seed, who sits and leaves,
@@ -227,14 +227,20 @@ impl<G: Game> Room<G> {
     /// for the caller to take away now and then ([`took`](Self::took)); a room touches no file.
     /// It plays as one that is not taped does, to the bit.
     pub fn taped(seed: u64, bots: bool) -> Self {
-        Self::make(seed, bots, true)
+        Self::salted(seed, Salt::default(), bots, true)
     }
 
-    fn make(seed: u64, bots: bool, taped: bool) -> Self {
+    /// A match with a secret of its own, as a server makes one: `salt` is handed to the game
+    /// before anyone sits ([`Game::salted`]), and written on the tape if the match is `taped`,
+    /// and the room keeps it nowhere else. Nothing a room sends or counts is made from it; what
+    /// the game makes of it is the game's to keep in.
+    pub fn salted(seed: u64, salt: Salt, bots: bool, taped: bool) -> Self {
         // What players send comes inside its bounds, or there is no room to send it to.
         let () = InputPacket::<G::Input, G::Act>::BOUNDED;
+        let mut game = G::new(seed);
+        game.salted(salt);
         let mut room = Self {
-            game: G::new(seed),
+            game,
             tick: 0,
             bots,
             seats: (0..G::SEATS)
@@ -252,7 +258,7 @@ impl<G: Game> Room<G> {
             again: Events::with_room_for(RETOLD),
             slate: Slate::new::<G>(),
             stats: Stats::default(),
-            tape: taped.then(|| Tape::new::<G>(seed)),
+            tape: taped.then(|| Tape::new::<G>(seed, salt)),
         };
         if bots {
             (0..G::SEATS).for_each(|s| room.sit(s, Who::Bot));
@@ -579,9 +585,10 @@ pub fn seen<G: Game>(game: &G, seat: usize) -> Vec<(usize, G::Entity)> {
 }
 
 /// A match of bots, as a number: `ticks` steps of the game, everything they do in it, and all of
-/// it that [`Game::hash`] covers.
+/// it that [`Game::hash`] covers. Its salt is fixed and not nothing, so what the game rolls
+/// by one is held to be the same on every machine too.
 pub fn played<G: Game>(ticks: u32) -> u64 {
-    let mut room = Room::<G>::new(7, true);
+    let mut room = Room::<G>::salted(7, Salt::new(*b"the same on each"), true, false);
     (0..ticks).for_each(|_| room.step());
     room.game.hash()
 }
