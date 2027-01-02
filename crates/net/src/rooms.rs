@@ -799,13 +799,13 @@ impl<G: Game> Rooms<G> {
                         return Err(Full::Pace((((wait * 1e3).round() / 1e3).ceil() as u32).max(1)));
                     }
                 }
-                // Every die of the match follows from its seed, and its name is told to anyone:
-                // so each is drawn from the operating system, and neither from the other. Nothing
-                // a player can learn (when the server started, how many rooms it has made, what
-                // they are called) says how a match will roll.
+                // Every die of the match follows from its seed and its salt (the salt for what the
+                // game rolls hidden), and its name is told to anyone: so each is drawn from the
+                // operating system, and none from another. Nothing a player can learn (when the
+                // server started, how many rooms it has made, what they are called) says how a
+                // match will roll.
                 let random = self.random;
                 let name = |_| if code.is_empty() { name(random, rooms) } else { Some(code.to_string()) };
-                // And its salt, which the game rolls its hidden things by, apart from both.
                 let drawn = seed(random).and_then(|s| Some((s, name(s)?, salt(random)?)));
                 let Some((seed, name, salt)) = drawn else {
                     // Never the clock instead: better no room than one whose dice can be worked out.

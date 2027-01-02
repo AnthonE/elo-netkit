@@ -121,7 +121,11 @@ of its own; any other has the one of all zeros.
    `salt.draw(tick, what, who)` shows nothing of the salt or of any other
    draw. It is the same whenever asked: ask once for each thing rolled, with
    a `what` of your own for each kind, and never with a number a player
-   picks freely. Keep the salt out of every record, event, log and `hash`,
+   picks freely. `salt.dice(tick, what, who)` is that draw as a `Pcg32`, for
+   a thing that takes several rolls: all of one `dice` must show together,
+   since a few of its rolls give away the rest. What stays hidden after part
+   is seen (what a chest holds, once it is seen where it lies) has a `what`
+   of its own. Keep the salt out of every record, event, log and `hash`,
    and a bot off any roll not yet shown. The server says SHA-256 of it as
    the room opens (`match.saltCommit` on the page, `salt_commit` by each
    room in `/status.json`) and the salt once the room has closed (`revealed`

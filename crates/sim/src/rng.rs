@@ -102,6 +102,9 @@ impl Salt {
     }
 
     /// The same roll as dice of its own, for a thing that takes several: `between`, `unit`.
+    /// They are a [`Pcg32`], so a few of their rolls shown give the rest of them away: roll
+    /// from one only what shows together (a place's x and y), and what stays hidden after
+    /// (what the chest there holds) by a `what` of its own.
     #[inline]
     pub fn dice(&self, tick: u32, what: u32, who: u32) -> Pcg32 {
         Pcg32::new(self.draw(tick, what, who), 0)
