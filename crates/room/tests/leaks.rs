@@ -135,10 +135,11 @@ fn a_seats_own_state_is_judged_too() {
     gate(&NoPlace, 1..2, 600);
 }
 
-/// A bot that steers by a rock it can't see: the toy's own looks at nothing.
-struct Peeks(Toy);
+/// A bot that steers by a rock it can't see, or with `ACTS` holds nothing and picks by it: the
+/// toy's own looks at nothing.
+struct Peeks<const ACTS: bool>(Toy);
 
-impl Game for Peeks {
+impl<const ACTS: bool> Game for Peeks<ACTS> {
     const NAME: &'static str = "peeks";
     const SEATS: usize = SEATS;
     const MAX_ENTITIES: usize = Toy::MAX_ENTITIES;
@@ -161,7 +162,10 @@ impl Game for Peeks {
         self.0.me(seat)
     }
     fn bot(&self, _: usize) -> Push {
-        Push { x: self.0.rocks[59].x.signum(), y: 0.0 }
+        Push { x: if ACTS { 0.0 } else { self.0.rocks[59].x.signum() }, y: 0.0 }
+    }
+    fn bot_act(&self, _: usize) -> Option<Pick> {
+        (ACTS && self.0.rocks[59].x > 0.0).then_some(Pick { what: 1 })
     }
     fn hash(&self) -> u64 {
         self.0.hash()
@@ -188,6 +192,13 @@ fn a_bot_that_looks_at_nothing_hidden_is_the_same_whatever_is() {
 #[test]
 #[should_panic(expected = "holds something else for what it can't see")]
 fn a_bot_that_looks_at_what_its_seat_cannot_see_is_found() {
-    let (a, b) = rock_moved::<Peeks>(1, |g| &mut g.0);
+    let (a, b) = rock_moved::<Peeks<false>>(1, |g| &mut g.0);
+    blind(&a, &b, 0);
+}
+
+#[test]
+#[should_panic(expected = "does something else for what it can't see")]
+fn a_bot_that_acts_on_what_its_seat_cannot_see_is_found() {
+    let (a, b) = rock_moved::<Peeks<true>>(1, |g| &mut g.0);
     blind(&a, &b, 0);
 }
