@@ -21,7 +21,7 @@ cargo play pack [target]      a folder in dist/ to upload or hand someone: the p
                               x86_64-pc-windows-gnu
 cargo play swarm N [url]      N players with no page, for ten seconds, and how the server did
 cargo play verify DIR         every match written down in DIR (--tapes) played again on this
-                              build: the first tick one differs at, if any does
+                              build: the second in which one first differs, if any does
 
 options
   --http ADDR:PORT   where the page is served (127.0.0.1:8080)
@@ -215,14 +215,24 @@ fn verify(dir: &Path) -> anyhow::Result<()> {
     let mut tapes: Vec<PathBuf> = all.filter_map(|e| Some(e.ok()?.path())).filter(tape).collect();
     tapes.sort();
     ensure!(!tapes.is_empty(), "no tapes in {}: cargo play --tapes DIR writes them", dir.display());
-    let (mut same, mut wrong, mut unplayed) = (0, 0, 0);
+    let (mut whole, mut part, mut wrong, mut unplayed) = (0, 0, 0, 0);
     for at in &tapes {
-        let bytes = std::fs::read(at)?;
+        let name = at.file_name().unwrap_or_default().to_string_lossy();
+        // (One that ended since the folder was listed has another name now: the rest are
+        // still played.)
+        let bytes = match std::fs::read(at) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                unplayed += 1;
+                println!("{name}: not played: not read ({e})");
+                continue;
+            }
+        };
         // (A game changed since may panic on what it was handed then: that is said, and the
         // rest are still played.)
         let said = match std::panic::catch_unwind(|| replay::<Mine>(&bytes)) {
             Ok(Ok(Played { ticks, checked, end })) => {
-                same += 1;
+                *(if end == End::Finished { &mut whole } else { &mut part }) += 1;
                 match end {
                     End::Finished => format!("{ticks} ticks, the same to its end"),
                     End::CutShort => {
@@ -260,9 +270,13 @@ fn verify(dir: &Path) -> anyhow::Result<()> {
                 }
             }
         };
-        println!("{}: {said}", at.file_name().unwrap_or_default().to_string_lossy());
+        println!("{name}: {said}");
     }
-    println!("{} tapes: {same} the same, {wrong} not, {unplayed} not played", tapes.len());
+    println!(
+        "{} tapes: {whole} the same to the end, {part} the same as far as they go, {wrong} not, \
+         {unplayed} not played",
+        tapes.len()
+    );
     ensure!(
         wrong == 0,
         "a match went another way played again. Something in the game is not a function of its \

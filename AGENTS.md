@@ -20,9 +20,14 @@ beside it.
 seed, who sat and left, and each act and each step's inputs as the game was
 handed them. `cargo play verify DIR` plays each again on this build and
 compares `hash` at every second and at the end: it names the tick by which
-one differs and the last at which it was the same, and a match of another
-build is refused, not played. A tape holds its match's seed: DIR is not a
-folder to serve.
+one differs and the last at which it was the same (a second apart: no tick
+between is told), and says which played to their end and which only as far
+as they go. A tape of a build whose name, records, seats or tick rate
+differ, or whose bots go another way in their first five seconds, is
+refused, not played; any other build's is played, and named where it differs
+if its match comes to what changed. A wrong bit in a file shows as damage or
+as a match that differs, unless it changes nothing the game was handed. A
+tape holds its match's seed: DIR is not a folder to serve.
 
 To see what you made, open the page in a browser you can drive. `game.match`
 in its console is the match: `game.match.me`, `game.match.things`,
@@ -196,10 +201,11 @@ needs changing.
   match (more at 60 ticks a second) is still seconds behind: send less
   (fewer entities in `view`, fewer bits in `Entity`).
 - A tape that `verify` calls cut short is of a server that was killed, a game
-  that panicked (it stops before that step), or a match still being played.
-  One broken off was written faster than the disk took it (`tapes_broken` in
-  `/status.json`; `tapes_failed` is a file that could not be written): the
-  match itself was not held up.
+  that panicked (it stops before that step), a match still being played, or
+  one that ended while nothing took its tape to the disk for a second
+  (`tapes_failed` in `/status.json`, which also counts a file that could not
+  be written). One broken off was written faster than the disk took it
+  (`tapes_broken`): the match itself was not held up.
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0
