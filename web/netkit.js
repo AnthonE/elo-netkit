@@ -333,9 +333,10 @@ export async function connect(kit, url = "/", { room = "", timeout = DIAL } = {}
   // A page that is going (closed, reloaded, gone elsewhere) says so, as `close()` does: the
   // server cannot tell a closed page from a lost line, and would keep the seat for it. (Not a
   // page only put aside to come back to, nor a tab in the background: those are still here.)
-  globalThis.addEventListener?.("pagehide", (e) => {
-    if (!e.persisted && match.open) match.close();
-  });
+  // Listened for while the match is on, and no longer: it would keep the match and its game.
+  match.over = new AbortController();
+  const going = (e) => void (!e.persisted && match.open && match.close());
+  globalThis.addEventListener?.("pagehide", going, { signal: match.over.signal });
 
   take(first);
   return match;
@@ -449,6 +450,7 @@ class Match {
   /** Leaves the match, for good. */
   close() {
     this.open = false;
+    this.over?.abort();
     this.line?.close();
   }
 
@@ -474,6 +476,7 @@ class Match {
   ended(why, code) {
     if (!this.open) return;
     this.open = false;
+    this.over?.abort();
     this.onend?.(why, code);
   }
 
