@@ -482,6 +482,25 @@ mod tests {
         assert!(tried > 1_000, "{tried}");
     }
 
+    /// The one thing a bot does: with the coins for a shield and none on, whoever is it is in
+    /// the grass 4.5 off, or across their patch. A bot that bought for the nearer would be one
+    /// that knew.
+    #[test]
+    fn a_bot_buys_no_shield_for_someone_it_cannot_see() {
+        let staged = |it: (f32, f32)| {
+            let mut g = two((GRASS_AT, GRASS_AT - 6.5), it);
+            g.make_it(1);
+            g.players[0].me.coins = SHIELD_COST;
+            g
+        };
+        let (a, b) = (staged((GRASS_AT, GRASS_AT - 2.0)), staged((GRASS_AT, GRASS_AT + 2.0)));
+        assert!(a.apart(0, 1) < 5.0 && hidden(&a, 0, 1, 0.0) && hidden(&b, 0, 1, 0.0));
+        blind(&a, &b, 0);
+        assert_eq!(a.bot_act(0), None);
+        let seen = staged((GRASS_AT, GRASS_AT - 3.0));
+        assert_eq!(seen.bot_act(0), Some(Do { what: BUY_SHIELD }), "and does for one it can");
+    }
+
     #[test]
     fn someone_seen_is_kept_a_little_into_the_grass_and_a_little_further_off() {
         let (mut slate, mut shown) = (Slate::new::<Tag>(), Shown::new::<Tag>());
