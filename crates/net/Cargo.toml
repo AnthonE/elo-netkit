@@ -10,6 +10,8 @@ netkit-sim.workspace = true
 netkit-room.workspace = true
 netkit-client.workspace = true
 anyhow = "1"
+# A datagram is handed to QUIC as a slice of a block kept, not a box made for it. (Already here, under QUIC.)
+bytes = "1"
 # The operating system's randomness, for rooms' seeds and names. (Already here, under QUIC.)
 getrandom = "0.4"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }

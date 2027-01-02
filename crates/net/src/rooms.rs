@@ -1,5 +1,6 @@
 //! Rooms, each a match on a thread of its own, and which one a player is put in.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -8,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::{BufMut, BytesMut};
 use netkit_room::{Room, Stats, rules};
 use netkit_sim::Game;
 use tokio::sync::{oneshot, watch};
 use wtransport::Connection;
 use wtransport::datagram::Datagram;
 use wtransport::error::SendDatagramError;
+use wtransport::quinn;
 
 use crate::admit::{Limits, whose};
 use crate::counts::{Counts, RoomCounts, now_us, up};
@@ -84,6 +87,21 @@ pub trait Line: Send + 'static {
     }
 }
 
+/// What a room's thread hands QUIC its datagrams from: two blocks of this size, each used again
+/// from its start once the other is at its end, when nothing of it is still waiting to go.
+const BLOCK: usize = 64 << 10;
+
+thread_local! {
+    static OUT: RefCell<[BytesMut; 2]> = RefCell::new([block(), block()]);
+}
+
+fn block() -> BytesMut {
+    let mut block = BytesMut::with_capacity(BLOCK);
+    // (Split once now: a block's count of who holds it is made at its first split.)
+    drop(block.split());
+    block
+}
+
 impl Line for Connection {
     type Datagram = Datagram;
 
@@ -92,7 +110,37 @@ impl Line for Connection {
         // a word: so it is asked first whether this one fits. (Eight bytes at most are put
         // before it to say whose session it is. The same lock the send itself takes.)
         let crowded = self.quic_connection().datagram_send_buffer_space() < datagram.len() + 8;
-        match self.send_datagram(datagram) {
+        // A connection's first session, which is every page's: its datagrams begin with one
+        // byte, 0. Written here into a block this thread keeps and handed to QUIC as a slice of
+        // it, where the transport library makes a box for each. (Any other session: its way.)
+        let sent = if self.session_id().into_u64() == 0 {
+            let whole = OUT.with_borrow_mut(|[out, last]| {
+                // A block at its end is used again from its start if QUIC has let go of all it
+                // was handed from it, and if not is changed for the one before it, which QUIC
+                // was last handed a slice of a whole block ago. Only while a line that carries
+                // nothing still holds some of both is another made, a block for 64 KB sent.
+                if out.capacity() <= datagram.len() && !out.try_reclaim(BLOCK) {
+                    std::mem::swap(out, last);
+                    if !out.try_reclaim(BLOCK) {
+                        *out = block();
+                    }
+                }
+                out.put_u8(0);
+                out.put_slice(datagram);
+                out.split().freeze()
+            });
+            self.quic_connection().send_datagram(whole).map_err(|e| match e {
+                quinn::SendDatagramError::TooLarge => SendDatagramError::TooLarge,
+                quinn::SendDatagramError::ConnectionLost(_) => SendDatagramError::NotConnected,
+                // (Datagrams are never turned off here: the endpoint is the transport library's.)
+                quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
+                    SendDatagramError::UnsupportedByPeer
+                }
+            })
+        } else {
+            self.send_datagram(datagram)
+        };
+        match sent {
             Ok(()) if crowded => Sent::Crowded,
             Ok(()) => Sent::Went,
             Err(SendDatagramError::TooLarge) => Sent::TooLarge,
@@ -2123,5 +2171,49 @@ mod tests {
         let names: BTreeSet<String> =
             (0..64).map(|_| name(os, &BTreeMap::<String, ()>::new()).unwrap()).collect();
         assert!(names.len() > 60, "{} of 64 differ", names.len());
+    }
+
+    /// What a line hands QUIC arrives as what the transport library hands it does: the same
+    /// session's and the same bytes, over a real connection, for more than its blocks hold so
+    /// that each is used again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_datagram_handed_to_quic_arrives_as_the_transport_librarys_own() {
+        use wtransport::tls::Sha256Digest;
+        use wtransport::{ClientConfig, Endpoint, ServerConfig};
+        crate::install_crypto();
+        let (identity, hash) = crate::endpoint::self_signed_identity().unwrap();
+        let config = ServerConfig::builder()
+            .with_bind_address("127.0.0.1:0".parse().unwrap())
+            .with_custom_transport(identity, crate::endpoint::transport())
+            .build();
+        let server = Endpoint::server(config).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let theirs = tokio::spawn(async move {
+            let config = ClientConfig::builder()
+                .with_bind_config(wtransport::config::IpBindConfig::InAddrAnyV4)
+                .with_server_certificate_hashes([Sha256Digest::new(hash)])
+                .build();
+            Endpoint::client(config).unwrap().connect(format!("https://127.0.0.1:{port}/")).await.unwrap()
+        });
+        let ours = server.accept().await.await.unwrap().accept().await.unwrap();
+        let theirs = theirs.await.unwrap();
+        assert_eq!(ours.session_id().into_u64(), 0, "a connection's first session");
+        let mut sent = 0;
+        for k in 0..400usize {
+            let datagram: Vec<u8> = (0..k * 37 % 1_150).map(|b| (b * 31 + k) as u8).collect();
+            ours.send_datagram(&datagram).unwrap();
+            assert_eq!(Line::send(&ours, &datagram), Sent::Went);
+            // The transport library reads whose each is off its front, and hands on the rest.
+            let library = theirs.receive_datagram().await.unwrap();
+            let line = theirs.receive_datagram().await.unwrap();
+            assert_eq!(line.session_id(), library.session_id());
+            assert_eq!((&*line, &*library), (&datagram[..], &datagram[..]), "datagram {k}");
+            sent += 1 + line.len();
+        }
+        assert!(sent > 3 * BLOCK, "{sent} bytes: each block is to be used again");
+        // And a line that has gone is one that has gone.
+        theirs.close(0u32.into(), b"");
+        ours.closed().await;
+        assert_eq!(Line::send(&ours, b"late"), Sent::Gone);
     }
 }
