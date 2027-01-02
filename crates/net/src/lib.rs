@@ -69,7 +69,22 @@ pub struct Config {
     /// How long a seat is kept for a player whose line has gone, if not the game's own
     /// [`Game::HOLD_SECS`]. Nothing: a lost line is a leave.
     pub hold: Option<Duration>,
+    /// The threads [`run`] gives the network: QUIC, every session, and the page's server. (Each
+    /// room has a thread of its own besides.) [`serve`] makes none: it runs on the runtime it
+    /// is called from.
+    pub net_threads: usize,
 }
+
+/// [`Config::net_threads`], unless said. Measured with Tag on two cores of a four-core machine,
+/// its players' programs on the other two: one thread does the same work in a fifth to a
+/// quarter less processor time than two (35.8% of a core against 44.3% at 384 players, 45.7%
+/// against 58.3% at 512), and nothing is late with either, until people arrive in numbers:
+/// with a hundred joining every second beside 384 playing, a handshake's arithmetic is in the
+/// way of everyone's datagrams on one thread (26 and 88 packets of input too late to use in 20
+/// s, 493 with the whole server on one core) and not on two (0 and 0; 3). Four did what two
+/// did for 8% more time (48.2% at 384), and as many as the machine has cores, which is
+/// what the runtime takes if it is not told, was never measured past four.
+pub const NET_THREADS: usize = 2;
 
 impl Default for Config {
     fn default() -> Self {
@@ -86,6 +101,7 @@ impl Default for Config {
             journal: Duration::from_secs(10),
             grace: Duration::from_secs(5),
             hold: None,
+            net_threads: NET_THREADS,
         }
     }
 }
@@ -464,7 +480,10 @@ async fn status_json<G: Game>(State(s): State<Arc<Site<G>>>) -> Json<Value> {
 /// the server stopped, and not a line that was lost. Asked a second time, it stops there and
 /// then; and once more, without waiting for anyone to be told.
 pub fn run<G: Game>(config: Config, up: impl FnOnce(&Server)) -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // (Named, so that they can be told from the rooms' threads in `top -H`.)
+    runtime.worker_threads(config.net_threads.max(1)).thread_name("net").enable_all();
+    runtime.build()?.block_on(async {
         let grace = config.grace;
         let server = serve::<G>(config).await?;
         // Listened for before anyone is told it is up: whoever hears that may ask it to stop.

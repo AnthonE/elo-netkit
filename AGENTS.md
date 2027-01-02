@@ -192,6 +192,10 @@ needs changing.
   them moved. A room whose `step` does not come back for 3 seconds is
   `stalled` there (`new` has 10): nobody new is put in it, and nobody in it
   is removed.
+- The server's network (QUIC, every player's line, the page) has two
+  threads, and each room one of its own. Two carried 512 players of Tag in
+  0.6 of a core with nothing late: `--net-threads N` (`Config::net_threads`)
+  is for a machine with more players than that and cores to spare.
 
 ## Limits
 

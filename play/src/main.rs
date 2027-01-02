@@ -32,6 +32,7 @@ options
                      on, told and with nobody new seated (5; 0 closes every line at once)
   --hold SECS        how long a seat is kept for a player whose line has gone, if not the
                      game's own HOLD_SECS (0: a lost line is a leave)
+  --net-threads N    the threads the network is given, beside a thread a room (2)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -88,6 +89,10 @@ fn play(args: &[String]) -> anyhow::Result<()> {
                 let secs: f64 = value()?.parse().context("--hold is a number of seconds")?;
                 ensure!(secs.is_finite() && (0.0..=3_600.0).contains(&secs), "--hold is 0 to 3600");
                 c.hold = Some(Duration::from_secs_f64(secs));
+            }
+            "--net-threads" => {
+                c.net_threads = value()?.parse().context("--net-threads is a number")?;
+                ensure!((1..=256).contains(&c.net_threads), "--net-threads is 1 to 256");
             }
             "--no-bots" => c.bots = false,
             "--no-build" => build = false,
