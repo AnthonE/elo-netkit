@@ -2,7 +2,7 @@
 //! and uses every part of the kit once, to be read and then replaced by yours.
 
 use netkit_sim::math::hypot;
-use netkit_sim::{Events, Game, Hasher, Pcg32, View, Who, record};
+use netkit_sim::{Events, Game, Hasher, Pcg32, Salt, View, Who, record};
 
 /// The one name the server, the tools and the page's build know the game by. Point it at yours.
 pub use Tag as Mine;
@@ -34,6 +34,12 @@ const COINS: usize = 24;
 /// What a shield costs, and the ticks it lasts.
 pub const SHIELD_COST: u32 = 5;
 const SHIELD: u32 = 90;
+
+/// What is rolled by the room's salt, a number each: where someone who joins stands, and where
+/// a coin that was taken lies next. Nobody can work either out from where the others fell,
+/// as they could the rolls of dice kept in the game.
+const JOINS: u32 = 1;
+const NEXT_COIN: u32 = 2;
 
 /// Entity numbers: players have their seat's, and coins come after.
 const FIRST_COIN: usize = Tag::SEATS;
@@ -105,7 +111,8 @@ pub struct Tag {
     /// No tags until this tick.
     safe_until: u32,
     tick: u32,
-    rng: Pcg32,
+    /// The room's secret: see [`JOINS`].
+    salt: Salt,
 }
 
 /// How far from the middle of the nearest patch of grass.
@@ -136,19 +143,19 @@ impl Tag {
         let o = &self.players[other].me;
         from_grass(o.x, o.y) >= GRASS - into || self.apart(seat, other) < RUSTLE + reach
     }
+}
 
-    fn anywhere(&mut self) -> (f32, f32) {
-        let edge = FIELD - RADIUS;
-        (self.rng.between(-edge, edge), self.rng.between(-edge, edge))
-    }
+fn anywhere(dice: &mut Pcg32) -> (f32, f32) {
+    let edge = FIELD - RADIUS;
+    (dice.between(-edge, edge), dice.between(-edge, edge))
+}
 
-    /// Somewhere for a coin: in the open.
-    fn coin_spot(&mut self) -> (f32, f32) {
-        loop {
-            let (x, y) = self.anywhere();
-            if from_grass(x, y) >= COIN_CLEAR {
-                return (x, y);
-            }
+/// Somewhere for a coin: in the open.
+fn coin_spot(dice: &mut Pcg32) -> (f32, f32) {
+    loop {
+        let (x, y) = anywhere(dice);
+        if from_grass(x, y) >= COIN_CLEAR {
+            return (x, y);
         }
     }
 }
@@ -173,22 +180,24 @@ impl Game for Tag {
     type Entity = Thing;
     type Event = Caught;
 
+    /// The coins everyone sees as the match begins are laid out from the seed.
     fn new(seed: u64) -> Self {
-        let mut game = Tag {
+        let mut dice = Pcg32::new(seed, 0);
+        Tag {
             players: [Player::default(); Self::SEATS],
-            coins: [(0.0, 0.0); COINS],
+            coins: std::array::from_fn(|_| coin_spot(&mut dice)),
             safe_until: 0,
             tick: 0,
-            rng: Pcg32::new(seed, 0),
-        };
-        for k in 0..COINS {
-            game.coins[k] = game.coin_spot();
+            salt: Salt::default(),
         }
-        game
+    }
+
+    fn salted(&mut self, salt: Salt) {
+        self.salt = salt;
     }
 
     fn join(&mut self, seat: usize, who: Who) {
-        let (x, y) = self.anywhere();
+        let (x, y) = anywhere(&mut self.salt.dice(self.tick, JOINS, seat as u32));
         self.players[seat] =
             Player { me: Me { x, y, seat: seat as u32, ..Me::default() }, who: Some(who), free: 0 };
         if self.it().is_none() {
@@ -226,7 +235,7 @@ impl Game for Tag {
             let near = |p: &&mut Player| p.who.is_some() && hypot(p.me.x - x, p.me.y - y) < 2.0 * RADIUS;
             if let Some(p) = self.players.iter_mut().find(near) {
                 p.me.coins = (p.me.coins + 1).min(99);
-                self.coins[c] = self.coin_spot();
+                self.coins[c] = coin_spot(&mut self.salt.dice(self.tick, NEXT_COIN, c as u32));
             }
         }
         if let Some(it) = self.it().filter(|_| self.tick >= self.safe_until) {
@@ -346,7 +355,7 @@ impl Game for Tag {
         for (x, y) in &self.coins {
             h.f32(*x).f32(*y);
         }
-        h.u64(u64::from(self.tick)).u64(u64::from(self.safe_until)).dice(&self.rng).finish()
+        h.u64(u64::from(self.tick)).u64(u64::from(self.safe_until)).finish()
     }
 }
 
@@ -391,7 +400,7 @@ mod tests {
     /// lose their lines and go, among bots. (What it can't tell is state `hash` leaves out.)
     #[test]
     fn a_match_written_down_plays_again_the_same() {
-        let mut room = Room::<Tag>::taped(5, true);
+        let mut room = Room::<Tag>::salted(5, Salt::new([7; 16]), true, true);
         let mut tape = vec![];
         for n in 0..3_000 {
             match n % 700 {
@@ -409,6 +418,34 @@ mod tests {
         tape.extend_from_slice(room.tape());
         let again = netkit_room::tape::replay::<Tag>(&tape).expect("the same match");
         assert_eq!((again.ticks, again.end), (3_000, netkit_room::tape::End::Finished));
+    }
+
+    /// Two rooms of one seed: the coins lie the same as they open, whatever their salts. Where
+    /// the bots stand, and where each coin lies once it has been taken, is another roll in each.
+    #[test]
+    fn the_seed_lays_the_coins_out_and_the_salt_says_where_the_next_lies() {
+        let room = |salt: u8| Room::<Tag>::salted(5, Salt::new([salt; 16]), true, false);
+        let (mut a, mut b, mut same) = (room(1), room(2), room(1));
+        assert_eq!(a.game().coins, b.game().coins);
+        assert_eq!(a.game().coins, Tag::new(5).coins);
+        assert!(
+            (0..Tag::SEATS)
+                .all(|k| (a.game().me(k).x, a.game().me(k).y) != (b.game().me(k).x, b.game().me(k).y))
+        );
+        for _ in 0..3_000 {
+            [&mut a, &mut b, &mut same].into_iter().for_each(Room::step);
+        }
+        let moved = |g: &Tag| (0..COINS).filter(|&c| g.coins[c] != Tag::new(5).coins[c]).count();
+        let apart = (0..COINS).filter(|&c| a.game().coins[c] == b.game().coins[c]).count();
+        println!(
+            "{} and {} of {COINS} coins were taken, and {apart} lie where the other room's do",
+            moved(a.game()),
+            moved(b.game())
+        );
+        assert!(moved(a.game()) > COINS / 2 && moved(b.game()) > COINS / 2 && apart < COINS / 4);
+        assert_eq!(a.game().hash(), same.game().hash(), "and one salt is one match");
+        // No coin the salt placed lies where the grass hides, any more than the first did.
+        assert!(a.game().coins.iter().all(|&(x, y)| from_grass(x, y) >= COIN_CLEAR));
     }
 
     #[test]
