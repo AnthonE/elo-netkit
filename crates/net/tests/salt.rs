@@ -87,12 +87,19 @@ async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_i
         bot.kept = Some(Vec::new());
     }
     let mut said = vec![get(&server, "netkit.json").await];
-    for _ in 0..5 {
+    // Played until each seat has been sent a fair amount, not for a set time: a loaded machine
+    // gives these three less of a second than an idle one.
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut rounds = 0;
+    let mut enough = false;
+    while rounds < 5 || (!enough && Instant::now() < until) {
         for bot in [&mut a, &mut b, &mut c] {
             let seat = bot.seat;
             bot.play(Duration::from_millis(100), |b| wander(b.client.ticks().1, seat)).await.unwrap();
         }
         said.push(get(&server, "status.json").await);
+        rounds += 1;
+        enough = [&a, &b, &c].iter().all(|bot| bot.kept.as_ref().is_some_and(|k| k.len() > 1_000));
     }
     // Anyone who asks is told the same: the room that is named by its name, and the one
     // asked for by its code, unnamed. And nothing is told yet.
