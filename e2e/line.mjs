@@ -329,17 +329,30 @@ const kept = (hold) => ({ seat: 2, room: "abcd", token, hold });
 // A page that is closed or reloaded says it is leaving as it goes; one only put aside does not.
 {
   const hides = [];
-  globalThis.addEventListener = (what, f) => what === "pagehide" && hides.push(f);
+  const listening = () => hides.filter((h) => !h.signal?.aborted).length;
+  globalThis.addEventListener = (what, f, { signal } = {}) => what === "pagehide" && hides.push({ f, signal });
   const made = server(() => kept(5));
   const { match } = await playing();
-  hides.forEach((f) => f({ persisted: true }));
+  hides.forEach((h) => h.f({ persisted: true }));
   await wait(20);
   assert.ok(match.open && made[0].heard.length === 1, "a page put aside left its seat");
-  hides.forEach((f) => f({ persisted: false }));
+  assert.equal(listening(), 1, "a match that is on listens for the page's going");
+  hides.forEach((h) => h.f({ persisted: false }));
   await wait(20);
   assert.deepEqual(made[0].heard[1], { leave: true });
   await wait(600);
   assert.equal(made.length, 1, "a page that left dialled for its seat");
+  // A match that is over listens no longer, or the window would keep it and its game for good:
+  // one the page left, one it closed, one the server ended.
+  assert.equal(listening(), 0, "a match the page left still listens for its going");
+  const closed = server(() => ({ seat: 0, room: "abcd" }));
+  (await playing()).match.close();
+  assert.deepEqual([hides.length, listening()], [2, 0], "a match closed still listens for the page's going");
+  await playing();
+  assert.deepEqual([hides.length, listening()], [3, 1]);
+  closed[1].tell({ bye: "the match closed", code: "closed" });
+  await wait(20);
+  assert.equal(listening(), 0, "a match the server ended still listens for the page's going");
   delete globalThis.addEventListener;
 }
 console.log("the page's line: ok");
