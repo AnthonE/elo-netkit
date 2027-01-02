@@ -23,9 +23,22 @@ const chrome = spawn(
   [...flags, `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore" },
 );
-const over = (code) => {
+// The page online, to leave by before the browser is killed: a killed browser says nothing, and
+// the server goes on sending to its seat until the line is given up for lost (10 s), every record
+// whole since none is acked. The next run, begun meanwhile, would count those as its own.
+let online = null;
+const over = async (code) => {
+  await Promise.race([online?.run("game.match.close(); 0").catch(() => 0), wait(1000)]);
+  await wait(200);
+  // Removed once the browser has gone: it writes into its folder as it goes.
+  const gone = new Promise((ok) => chrome.once("exit", ok));
   chrome.kill();
-  rmSync(profile, { recursive: true, force: true });
+  await Promise.race([gone, wait(3000)]);
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch {
+    // A folder left in the temporary directory is not the test's failing.
+  }
   process.exit(code);
 };
 setTimeout(() => (console.error("a hidden tab: the test never finished"), over(1)), 120_000);
@@ -80,6 +93,12 @@ try {
       );
     // Another tab in front of it: the page is out of view, and the browser tells it so.
     const other = await tab("about:blank");
+    if (query) {
+      online = p;
+      // What the server counts is everyone's: someone else's line just lost (another test's
+      // browser, killed) is waited out, as long as a lost line is kept.
+      for (let tries = 0; tries < 60 && (await status()).players > 1; tries++) await wait(200);
+    }
     await wait(500);
     const [a, before] = [await look(), await status()];
     assert(a.hidden, `${what}: the page is told it is hidden`);
@@ -108,7 +127,7 @@ try {
   }
 } catch (e) {
   console.error(e);
-  over(1);
+  await over(1);
 }
 console.log("a hidden tab: ok");
-over(0);
+await over(0);
