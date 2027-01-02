@@ -2,6 +2,8 @@
 //! the same match in datagrams of that size: more of them, none larger, and a page reads them as
 //! any. Nobody else's are changed by it, and no datagram of anyone's when no seat has a limit.
 
+mod rig;
+
 use netkit_client::Client;
 use netkit_room::toy::{Thing, Toy, wander};
 use netkit_room::{Replica, Room, seen};
@@ -225,4 +227,88 @@ fn a_hidden_pages_packet_is_never_larger_than_a_datagram_either() {
     assert!(acts == 8 && largest > MAX_DATAGRAM * 3 / 4, "{acts} acts, {largest} bytes");
     assert_eq!(room.game().done, acts * u64::from(u32::MAX), "every act was done, once");
     assert_eq!((page.acts_waiting(), room.stats().malformed), (0, 0));
+}
+
+record! { struct Stick { held: bits(16) } }
+record! { struct Long { a0: bits(32), a1: bits(32), a2: bits(32), a3: bits(32), a4: bits(32), a5: bits(32), a6: bits(32), a7: bits(32), a8: bits(32), a9: bits(32), a10: bits(32), a11: bits(32), a12: bits(32), a13: bits(32), a14: bits(32), a15: bits(32), a16: bits(32), a17: bits(32), a18: bits(32), a19: bits(32), a20: bits(32), a21: bits(32), a22: bits(32), a23: bits(32), a24: bits(32), a25: bits(32), a26: bits(32), a27: bits(32), a28: bits(32), a29: bits(32) } }
+
+/// A game of a small input and a large act: two bytes held, and 143 to do something.
+#[derive(Default)]
+struct Busy(u64);
+
+impl Game for Busy {
+    const NAME: &'static str = "busy";
+    const SEATS: usize = 1;
+    type Input = Stick;
+    type Act = Long;
+    type Me = ();
+    type Entity = ();
+    type Event = ();
+
+    fn new(_: u64) -> Self {
+        Self::default()
+    }
+    fn act(&mut self, _: usize, _: &Long, _: &mut Events<()>) {
+        self.0 += 1;
+    }
+    fn step(&mut self, _: &[Stick], _: &mut Events<()>) {}
+    fn view(&self, _: usize, _: &mut View<'_, ()>) {}
+    fn me(&self, _: usize) {}
+    fn hash(&self) -> u64 {
+        self.0
+    }
+}
+
+/// A match of one player over a quarter of a second each way with a tenth of the way up lost,
+/// who holds `held` and does `act` every third tick, if any: the ticks the server had no input
+/// of theirs for, the acts they made, the game, and their largest packet.
+fn lossy<G: Game>(held: fn(u32) -> G::Input, act: Option<G::Act>) -> (usize, u64, Room<G>, usize) {
+    use rig::{Rig, Shape};
+    let mut rig = Rig::new(Room::<G>::new(3, false), 3);
+    rig.held = Box::new(move |_, tick| held(tick));
+    let k = rig.join(Shape::clean(250.0));
+    rig.pages[k].up.shape.loss = 0.1;
+    let mut made = 0;
+    for tick in 0..1_200u32 {
+        if let Some(act) = act
+            && tick.is_multiple_of(3)
+            && rig.pages[k].client.act(act)
+        {
+            made += 1;
+        }
+        rig.tick();
+    }
+    let page = &rig.pages[k];
+    (page.stood_in(), made, rig.room, page.up.biggest)
+}
+
+/// What is lost with a packet is the input only it said, so a packet with acts to leave out
+/// still says its newest ticks again: acts wait for the next and are done all the same. A small
+/// input beside large acts had every tick but the newest cut from a packet before one act was,
+/// and not put back when one was.
+#[test]
+fn a_packet_too_full_of_acts_still_says_its_input_again() {
+    println!("over 250 ms each way, 10% of the way up lost, 1,200 ticks:");
+    println!("input, acts                 ticks with no input  acts made  done  largest packet");
+    let stick = |tick| Stick { held: tick & 0xFFFF };
+    let (quiet, ..) = lossy::<Busy>(stick, None);
+    let (stood_in, made, room, largest) = lossy::<Busy>(stick, Some(Long::from_words(&[u32::MAX; 30])));
+    let done = room.game().0;
+    println!("2 bytes, none {quiet:>32}");
+    println!("2 bytes, 143 every third tick {stood_in:>16} {made:>10} {done:>5} {largest:>15}");
+    assert!(largest > MAX_DATAGRAM * 3 / 4 && largest <= MAX_DATAGRAM, "{largest}");
+    assert!(stood_in <= quiet + 2, "{stood_in} ticks had no input, {quiet} when they do nothing");
+    assert!(made > 390 && done + 8 >= made, "{done} of {made}");
+
+    // The largest of both: fewer acts a packet, so that two ticks of input are in each.
+    let wide =
+        |tick: u32| Wide::from_words(&[if tick.is_multiple_of(2) { 0xAAAA_AAAA } else { 0x5555_5555 }; 32]);
+    let (quiet, ..) = lossy::<Heavy>(wide, None);
+    let (stood_in, made, room, largest) = lossy::<Heavy>(wide, Some(Deed::from_words(&[u32::MAX; 32])));
+    let done = room.game().done / u64::from(u32::MAX);
+    println!("153 bytes, none {quiet:>30}");
+    println!("153 bytes, 153 every third tick {stood_in:>14} {made:>10} {done:>5} {largest:>15}");
+    assert!(largest <= MAX_DATAGRAM, "{largest}");
+    assert!(stood_in < 30, "{stood_in} ticks had no input");
+    assert!(made > 390 && done * 10 >= made * 9, "{done} of {made}");
 }

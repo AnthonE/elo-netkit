@@ -208,24 +208,42 @@ impl<G: Game> Default for Client<G> {
     }
 }
 
+/// The ticks of input a packet keeps while acts are left out of it to make room: an act left
+/// out waits for the next packet and is done all the same, and a tick of input said in one
+/// packet only is the server's guess when that packet is lost.
+const SAID_AGAIN: usize = 2;
+
 /// `p` into `buf`, in no more than a datagram carries ([`MAX_DATAGRAM`]: the server takes none
 /// larger, and a browser sends none past its line's own limit, without a word to the page
-/// either way). A game whose inputs or acts are that large has fewer of them in a packet: the
-/// oldest ticks said again go first, then the newest acts, which wait for the next as they
-/// would behind eight. `None` only if one tick's input and one act are too much for `buf`.
+/// either way). When the ticks of input said again and the acts still waiting come to more,
+/// there are fewer of them in it: the newest acts go first, which wait for the next as they
+/// would behind eight, while [`SAID_AGAIN`] ticks of input don't fit beside them, and then as
+/// many older ticks as there is room left for. `None` only if one tick's input and one act are
+/// too much for `buf`. (A packet that fits, which is most games' every one, is written once.)
 fn fitted<I: Record, A: Record>(mut p: InputPacket<I, A>, buf: &mut [u8]) -> Option<usize> {
     let most = buf.len().min(MAX_DATAGRAM);
+    if let Some(n) = p.encode(&mut buf[..most]) {
+        return Some(n);
+    }
+    let all = p.n_inputs;
+    p.n_inputs = all.min(SAID_AGAIN);
+    while p.encode(&mut buf[..most]).is_none() {
+        if p.n_acts > 1 {
+            p.n_acts -= 1;
+        } else if p.n_inputs > 1 {
+            p.n_inputs -= 1;
+        } else {
+            return None;
+        }
+    }
+    // (It ends: with the ticks it has now, it fits.)
+    let fits = p.n_inputs;
+    p.n_inputs = all;
     loop {
         if let Some(n) = p.encode(&mut buf[..most]) {
             return Some(n);
         }
-        if p.n_inputs > 1 {
-            p.n_inputs -= 1;
-        } else if p.n_acts > 1 {
-            p.n_acts -= 1;
-        } else {
-            return None;
-        }
+        p.n_inputs = (p.n_inputs - 1).max(fits);
     }
 }
 
