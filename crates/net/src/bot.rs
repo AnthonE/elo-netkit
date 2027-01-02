@@ -22,6 +22,11 @@ pub struct Bot<G: Game> {
     /// seconds the server keeps it: `None` and 0 where seats are not kept.
     pub token: Option<String>,
     pub hold: f64,
+    /// The answer to the hello as it came, every byte, with whatever came with it.
+    pub answer: String,
+    /// Set to keep every byte the server sends from here on, datagrams and words: for a test
+    /// of what a seat is sent. Nothing is kept otherwise.
+    pub kept: Option<Vec<u8>>,
     /// Set once the server has said it is stopping: in how many seconds.
     pub stopping: Option<u32>,
     /// The server's last word, once it has said it: its code and its reason.
@@ -97,6 +102,8 @@ impl<G: Game> Bot<G> {
             room,
             commit: answer["salt_commit"].as_str().unwrap_or("").to_string(),
             token: answer["token"].as_str().map(str::to_string),
+            answer: String::from_utf8_lossy(&said).into_owned(),
+            kept: None,
             hold: answer["hold"].as_f64().unwrap_or(0.0),
             stopping: None,
             bye: None,
@@ -163,13 +170,21 @@ impl<G: Game> Bot<G> {
             tokio::select! {
                 // What the server says, as a page hears it: on the stream, a line at a time.
                 said = self.said.1.read(&mut buf), if listening => match said {
-                    Ok(Some(n)) => self.heard.extend_from_slice(&buf[..n]),
+                    Ok(Some(n)) => {
+                        self.heard.extend_from_slice(&buf[..n]);
+                        if let Some(kept) = &mut self.kept {
+                            kept.extend_from_slice(&buf[..n]);
+                        }
+                    }
                     _ => listening = false,
                 },
                 d = self.line.receive_datagram() => {
-                    let now = self.now();
+                    let (d, now) = (d?, self.now());
+                    if let Some(kept) = &mut self.kept {
+                        kept.extend_from_slice(&d);
+                    }
                     // Not one of ours, or too late to use: the next will do.
-                    let _ = self.client.receive(&d?, now);
+                    let _ = self.client.receive(&d, now);
                 }
                 _ = frames.tick() => {
                     let (now, held) = (self.now(), hold(self));

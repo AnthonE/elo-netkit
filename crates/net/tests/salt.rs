@@ -1,8 +1,11 @@
 //! A room's salt over real sockets: each player is told what the room says of it as they sit,
 //! and so is anyone who asks how the server is doing; the salt itself is in nothing the server
-//! says while the match is played, and is on the match's tape, where it is what was said of it.
+//! says while the match is played (a file anyone may fetch, the answer to a hello, a datagram,
+//! a word on a player's stream, a line of the log), and is on the match's tape, where it is
+//! what was said of it.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use netkit_net::bot::Bot;
@@ -11,22 +14,54 @@ use netkit_room::tape::{End, replay};
 use netkit_room::toy::{Toy, wander};
 use netkit_sim::Salt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tracing::field::{Field, Visit};
+use tracing::span;
+
+static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// A log that keeps every line the kit writes, each field of it.
+struct Kept;
+
+struct Line<'a>(&'a mut Vec<u8>);
+
+impl Visit for Line<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.extend_from_slice(format!("{}={value:?} ", field.name()).as_bytes());
+    }
+}
+
+impl tracing::Subscriber for Kept {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        m.target().starts_with("netkit")
+    }
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut Line(&mut LOG.lock().unwrap()));
+    }
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
+}
 
 /// A file of the server's, as anyone may fetch it: every byte of the answer.
-async fn get(server: &Server, file: &str) -> String {
+async fn get(server: &Server, file: &str) -> Vec<u8> {
     let mut s = tokio::net::TcpStream::connect(server.http).await.unwrap();
     s.write_all(format!("GET /{file} HTTP/1.0\r\nHost: here\r\n\r\n").as_bytes()).await.unwrap();
     let mut bytes = Vec::new();
     s.read_to_end(&mut bytes).await.unwrap();
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
-fn json(answer: &str) -> serde_json::Value {
-    serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap()
+fn json(answer: &[u8]) -> serde_json::Value {
+    serde_json::from_str(String::from_utf8_lossy(answer).split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_it_is_played() {
+    tracing::subscriber::set_global_default(Kept).unwrap();
     let dir: PathBuf = std::env::temp_dir().join(format!("netkit-salt-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let config = Config {
@@ -45,6 +80,12 @@ async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_i
     assert_eq!(a.commit, b.commit);
     assert_ne!(a.commit, c.commit);
     assert!(a.commit.len() == 64 && c.commit.len() == 64);
+    // All a seat is sent is kept: the answer to its hello as it came, and from here every
+    // datagram and every word on its stream.
+    for bot in [&mut a, &mut b, &mut c] {
+        assert!(bot.answer.contains(&bot.commit));
+        bot.kept = Some(Vec::new());
+    }
     let mut said = vec![get(&server, "netkit.json").await];
     for _ in 0..5 {
         for bot in [&mut a, &mut b, &mut c] {
@@ -60,8 +101,12 @@ async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_i
         status["rooms"].as_array().unwrap().iter().map(|r| r["salt_commit"].as_str().unwrap()).collect();
     assert!(commits.len() == 2 && commits.contains(&&*a.commit) && commits.contains(&&*c.commit));
     assert_eq!(status["revealed"].as_array().map(Vec::len), Some(0));
-    // (What each was told as they sat, and the token that is theirs alone, which is as long.)
-    said.extend([a.commit.clone(), c.commit.clone(), a.token.clone().unwrap(), c.token.clone().unwrap()]);
+    let files = said.len();
+    for bot in [&mut a, &mut b, &mut c] {
+        let sent = bot.kept.take().unwrap();
+        assert!(sent.len() > 1_000, "{} bytes of datagrams", sent.len());
+        said.extend([bot.answer.clone().into_bytes(), sent]);
+    }
 
     // The server goes, and each match is a file with its salt in it.
     drop((a, b, c, server));
@@ -82,10 +127,12 @@ async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_i
         theirs.push(commitment(&Salt::new(salt)));
         // Nothing said while it was played has it, in hex or as it is: not four bytes of it.
         assert_ne!(salt, [0; 16]);
-        for (n, word) in said.iter().enumerate() {
-            let found = (0..=24).find(|k| word.contains(&hex[*k..*k + 8]));
-            assert_eq!(found, None, "said {n}");
-            assert!(!salt.windows(4).any(|w| word.as_bytes().windows(4).any(|s| s == w)), "said {n}");
+        let log = LOG.lock().unwrap().clone();
+        assert!(!log.is_empty());
+        for (n, word) in said.iter().chain([&log]).enumerate() {
+            let has = |part: &[u8]| word.windows(part.len()).any(|w| w == part);
+            assert!(!hex.as_bytes().windows(8).any(has), "said {n} (the log is last)");
+            assert!(!salt.windows(4).any(has), "said {n} (the log is last)");
         }
     }
     // And each salt is the one its room committed to before a roll was made by it.
@@ -93,10 +140,13 @@ async fn a_salt_is_committed_to_as_its_room_opens_and_is_in_nothing_said_while_i
     let mut told = [commits[0].to_string(), commits[1].to_string()];
     told.sort();
     assert_eq!(theirs, told);
+    let bytes = |of: &[Vec<u8>]| of.iter().map(Vec::len).sum::<usize>();
     println!(
-        "{} answers, {} bytes, and neither salt in them",
-        said.len(),
-        said.iter().map(String::len).sum::<usize>()
+        "{files} files fetched ({} bytes), 3 answers to a hello and all 3 seats were sent after \
+         ({} bytes), {} bytes of log, and neither salt in them",
+        bytes(&said[..files]),
+        bytes(&said[files..]),
+        LOG.lock().unwrap().len()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
