@@ -11,7 +11,7 @@ pub mod rng;
 
 pub use netkit_wire as wire;
 pub use netkit_wire::{Record, record};
-pub use rng::Pcg32;
+pub use rng::{Pcg32, Salt};
 
 use wire::record::pack;
 
@@ -73,6 +73,14 @@ pub trait Game: Sized + 'static {
     type Event: Record;
 
     fn new(seed: u64) -> Self;
+
+    /// The room's secret, handed over once, before anyone sits: keep it if the game rolls
+    /// anything that must stay hidden until it shows, and roll those with [`Salt::draw`]. It is
+    /// the game's alone: put nothing of it in a record, an event or a log, and leave it out of
+    /// [`hash`](Self::hash) (a match is its seed, its salt and its inputs; the hash is what
+    /// they came to). A match in one tab, and a test's `Room::new`, hands over the one
+    /// `Salt::default()` is: nothing there is hidden from whoever runs it.
+    fn salted(&mut self, _salt: Salt) {}
 
     /// Someone takes a seat, or gives it up.
     fn join(&mut self, _seat: usize, _who: Who) {}

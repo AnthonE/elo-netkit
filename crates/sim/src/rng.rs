@@ -1,5 +1,5 @@
-//! Randomness that is the same everywhere: splitmix64 for hashes of a place, and PCG32 for a
-//! stream of rolls.
+//! Randomness that is the same everywhere: splitmix64 for hashes of a place, PCG32 for a
+//! stream of rolls, and a [`Salt`] for rolls nobody watching can work out ahead.
 //! Integer-only; deterministic on every target by construction.
 
 /// splitmix64 finalizer — the spatial hash primitive of record.
@@ -62,6 +62,57 @@ pub fn sip24(k0: u64, k1: u64, m0: u64, m1: u64) -> u64 {
     round(&mut v);
     round(&mut v);
     v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+/// A room's secret, for the rolls that must stay hidden until they show: where the next coin
+/// appears, what a chest holds.
+///
+/// A [`Pcg32`] is a stream: whoever has watched enough of its rolls (where coins have appeared)
+/// can work its state out and knows every roll to come. A draw here is keyed instead
+/// ([`sip24`]): what one shows says nothing of the salt, nor of any other draw. A server draws a
+/// salt for each room from the operating system, hands it to the game ([`Game::salted`]) and
+/// to nobody else while the match is played; it says a commitment to it when the room opens
+/// and the salt itself once it has closed, so that the draws can be checked afterwards.
+///
+/// [`Game::salted`]: crate::Game::salted
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Salt(u64, u64);
+
+impl Salt {
+    pub const fn new(bytes: [u8; 16]) -> Self {
+        let [a, b, c, d, e, f, g, h, rest @ ..] = bytes;
+        Self(u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes(rest))
+    }
+
+    /// The bytes it was made of: for a match's record and for the server that reveals it, and
+    /// for nothing a player is sent.
+    pub fn bytes(&self) -> [u8; 16] {
+        let mut b = [0; 16];
+        b[..8].copy_from_slice(&self.0.to_le_bytes());
+        b[8..].copy_from_slice(&self.1.to_le_bytes());
+        b
+    }
+
+    /// The roll for `what` (a number of the game's own for each kind of roll) and `who` (which
+    /// coin, which seat) at `tick`: the same whenever it is asked, so ask once for each thing
+    /// rolled, and never with numbers a player picks freely (they would be trying rolls).
+    #[inline]
+    pub fn draw(&self, tick: u32, what: u32, who: u32) -> u64 {
+        sip24(self.0, self.1, u64::from(tick) << 32 | u64::from(what), u64::from(who))
+    }
+
+    /// The same roll as dice of its own, for a thing that takes several: `between`, `unit`.
+    #[inline]
+    pub fn dice(&self, tick: u32, what: u32, who: u32) -> Pcg32 {
+        Pcg32::new(self.draw(tick, what, who), 0)
+    }
+}
+
+/// (Never what it is: a game's state printed in a log would say it.)
+impl core::fmt::Debug for Salt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Salt(..)")
+    }
 }
 
 /// PCG32 (XSH-RR): the per-system runtime stream. World seed -> stream id
@@ -136,5 +187,55 @@ mod tests {
             assert_eq!(sip24(a, b, c, d), reference(a, b, c, d));
             x = splitmix64(x);
         }
+    }
+
+    #[test]
+    fn a_salts_draw_is_siphash_of_what_was_asked_under_its_bytes() {
+        let bytes: [u8; 16] = std::array::from_fn(|k| k as u8 * 13 + 3);
+        let salt = Salt::new(bytes);
+        assert_eq!(salt.bytes(), bytes);
+        let (k0, k1) = (
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+        );
+        assert_eq!(salt.draw(9, 2, 5), reference(k0, k1, 9 << 32 | 2, 5));
+        // Asked again it is the same, and anything else asked is another roll.
+        let all = [salt.draw(9, 2, 5), salt.draw(10, 2, 5), salt.draw(9, 3, 5), salt.draw(9, 2, 6)];
+        assert_eq!(all[0], salt.draw(9, 2, 5));
+        assert!((0..4).all(|a| (0..a).all(|b| all[a] != all[b])), "{all:x?}");
+        assert_eq!(salt.dice(9, 2, 5).next_u32(), salt.dice(9, 2, 5).next_u32());
+        assert_ne!(salt.dice(9, 2, 5).next_u32(), Salt::default().dice(9, 2, 5).next_u32());
+    }
+
+    /// What one roll shows of the salt, or of the next roll: each bit of a draw turns over for
+    /// about half of the salt's single bits, and for about half of the ticks that follow.
+    #[test]
+    fn a_draw_is_no_nearer_for_a_salt_one_bit_apart_or_for_the_tick_before() {
+        let bytes: [u8; 16] = std::array::from_fn(|k| k as u8 * 13 + 3);
+        let at = Salt::new(bytes).draw(1_000, 1, 0);
+        let (mut by_salt, mut by_tick) = ([0u32; 64], [0u32; 64]);
+        for n in 0..128 {
+            let mut other = bytes;
+            other[n / 8] ^= 1 << (n % 8);
+            let (a, b) =
+                (Salt::new(other).draw(1_000, 1, 0) ^ at, Salt::new(bytes).draw(1_001 + n as u32, 1, 0) ^ at);
+            (0..64).for_each(|k| by_salt[k] += (a >> k & 1) as u32);
+            (0..64).for_each(|k| by_tick[k] += (b >> k & 1) as u32);
+        }
+        let ends = |n: &[u32; 64]| (*n.iter().min().unwrap(), *n.iter().max().unwrap());
+        println!(
+            "of 128, a bit of a draw turned over {:?} times by the salt, {:?} by the tick",
+            ends(&by_salt),
+            ends(&by_tick)
+        );
+        for n in by_salt.iter().chain(&by_tick) {
+            assert!((36..=92).contains(n), "{n} of 128");
+        }
+    }
+
+    #[test]
+    fn a_salt_printed_says_nothing_of_itself() {
+        assert_eq!(format!("{:?}", Salt::new([0xAB; 16])), "Salt(..)");
+        assert_eq!(format!("{:?}", Salt::default()), "Salt(..)");
     }
 }
