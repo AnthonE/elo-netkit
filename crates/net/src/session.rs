@@ -223,9 +223,15 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
     // Whether the server is stopping, looked at before the first wait as after every change: one
     // seated as it began to is told like everyone else.
     let mut tide = rooms.tide.subscribe();
+    // (Marked as changed: one who subscribes has seen what there is, and the first look would
+    // be none, for someone seated while the server was already stopping.)
+    tide.mark_changed();
     let mut known = Tide::Up;
     let ended = loop {
-        let now = *tide.borrow_and_update();
+        // Asked whether it changed, which is a number read: looking takes the lock every
+        // session shares, once for every datagram heard. (A sender gone is a change, found
+        // below.)
+        let now = if tide.has_changed().unwrap_or(true) { *tide.borrow_and_update() } else { known };
         if now != known {
             known = now;
             match now {
@@ -267,6 +273,8 @@ async fn play<G: Game>(line: &Connection, rooms: &Rooms<G>) -> anyhow::Result<()
                     bye(&mut tx, line, "stopping", STOPPING).await;
                     break &counts.ended_by_server;
                 }
+                // (Waiting for a change takes it as seen: it is looked at above, as one.)
+                tide.mark_changed();
                 continue;
             }
         };
