@@ -11,9 +11,12 @@
 //! written.
 //!
 //! The bytes: a header ([`VERSION`], [`rules`], the seed, the game's name), then frames, each
-//! begun on a byte with three bits of what it is. A tape that stops with neither an end nor a
-//! break was cut short: its server was killed, or its game panicked. Nothing in it is a length
-//! or a tick's number, so it is read from its start.
+//! begun on a byte with three bits of what it is, and the bits left of its last byte 0. A tape
+//! that stops with neither an end nor a break was cut short: its server was killed, or its game
+//! panicked. Nothing is written after either, and nothing in it is a length or a tick's number,
+//! so it is read from its start. Nor is there a sum over its bytes: a wrong bit shows as damage
+//! (a frame nothing writes, a bit set where none is, bytes after the end) or as another match
+//! at the next hash, and one that changes nothing the game is handed does not show.
 //!
 //! The seed is in it, and whoever has a match's seed knows its dice: a tape is not for a
 //! player's eyes while its match is played.
@@ -287,10 +290,15 @@ pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
         let mut r = BitReader::new(&bytes[at..]);
         let kind = r.read_bits(KIND_BITS);
         // A frame that runs past the end is where the tape was cut: nothing of it counts.
+        // And one is whole to its last byte, whose bits past it are written 0: anything else
+        // there is damage.
         macro_rules! whole {
             () => {
                 if r.overflowed() {
                     return stops(tick, checked, End::CutShort);
+                }
+                if r.read_bits((r.bits_read().wrapping_neg() % 8) as u32) != 0 {
+                    return Err(Refused::Malformed { tick });
                 }
             };
         }
@@ -346,7 +354,7 @@ pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
             END => {
                 let (theirs, ended) = (r.read_u32(), hash(&mut r));
                 whole!();
-                if theirs != tick || at + r.bits_read().div_ceil(8) != bytes.len() {
+                if theirs != tick || at + r.bits_read() / 8 != bytes.len() {
                     return Err(Refused::Malformed { tick });
                 }
                 if ended != game.hash() {
@@ -354,10 +362,11 @@ pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
                 }
                 return stops(tick, tick, End::Finished);
             }
-            BROKEN => return stops(tick, checked, End::Broken),
+            // The last byte there is, as an end is: a tape says nothing after either.
+            BROKEN if bytes[at..] == [BROKEN as u8] => return stops(tick, checked, End::Broken),
             _ => return Err(Refused::Malformed { tick }),
         }
-        at += r.bits_read().div_ceil(8);
+        at += r.bits_read() / 8;
     }
     stops(tick, checked, End::CutShort)
 }
