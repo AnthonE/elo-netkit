@@ -92,5 +92,26 @@ assert.equal((await look(d)).where, "local");
 await d.evaluate(() => game.play(true));
 await wait(300);
 assert.equal((await look(d)).where, "local", "and when there's no server to go to");
+
+// The match in the tab fails (a game that panics does this to its worker; here, a packet the
+// worker has no room for): the page is told why, and what it says of it stays up, with the same
+// match and no other begun. And a worker that fails before there is a match: `local` says why.
+const match = await d.evaluateHandle(() => game.match);
+await d.evaluate(() => void game.match.line.send(new Uint8Array(70_000)));
+const said = () => d.evaluate(() => document.getElementById("said").textContent);
+await until(async () => /^The match stopped: .*RangeError/.test(await said()), "the page says the match stopped");
+await wait(4500);
+assert.match(await said(), /^The match stopped: /, "and leaves it said");
+assert.ok(await d.evaluate((m) => game.match === m && !m.open, match), "with nothing begun again");
+const never = (module) =>
+  d.evaluate(async (bytes) => {
+    const { local } = await import("./netkit.js");
+    const module = bytes && new WebAssembly.Module(new Uint8Array(bytes));
+    return local({ module, hz: 30 }).then(() => "a match", (e) => e.message);
+  }, module);
+// (Its script can't be had with the network cut; then a module that is no game.)
+assert.equal(await never(), "the match stopped: its worker did not load");
+await context.setOffline(false);
+assert.match(await never([0, 97, 115, 109, 1, 0, 0, 0]), /^the match stopped: .*TypeError/);
 await browser.close();
 console.log("all good");
