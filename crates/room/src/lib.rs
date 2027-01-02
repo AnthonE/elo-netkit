@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod inputs;
+pub mod leaks;
 mod replica;
 #[doc(hidden)]
 pub mod toy;

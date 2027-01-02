@@ -662,6 +662,11 @@ impl<G: Game> Client<G> {
         if at == newest && at != 0 { Some(me) } else { self.told.map(|t| t.1) }
     }
 
+    /// The server's last word on the player and the tick it was for, as it came: not for drawing.
+    pub fn told(&self) -> Option<(u32, G::Me)> {
+        self.told
+    }
+
     /// Everything else, as it is drawn at `now`.
     pub fn things(&self, now: f64) -> impl Iterator<Item = (usize, G::Entity)> {
         let at = self.clock.view_tick(now);

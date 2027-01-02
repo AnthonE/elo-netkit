@@ -7,10 +7,11 @@ license.workspace = true
 
 [dependencies]
 netkit-sim.workspace = true
+# The leak gate reads what a seat was sent as a page does (`leaks.rs`): a game's tests call it.
+netkit-client.workspace = true
 
 [dev-dependencies]
 netkit-alloc.workspace = true
-netkit-client.workspace = true
 
 [lints]
 workspace = true

@@ -60,6 +60,11 @@ player in that seat could see.
 **Tests** of a game: `netkit_room::seen(&game, seat)` is what a player sees,
 `Room::new(seed, true)` a match of bots, and `Events::with_room_for(8)`
 somewhere for events to go (its `lost()` counts any there was no room for).
+`netkit_room::leaks::gate(&rule, 1..9, 1_800)` plays whole matches and fails on
+anything a seat was sent that your `Rule` says it may not know: write the rule
+from the game's state, not from `view`. It fails too if the rule kept nothing
+from anyone. `leaks::blind(&a, &b, seat)` holds a bot to its seat's view: two
+games that seat can't tell apart, and its bot must do the same in both.
 
 ## The rules that matter
 
