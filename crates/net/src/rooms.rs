@@ -113,7 +113,12 @@ const BLOCKS: usize = 8;
 /// of overhead, and closes the line as a protocol error on one that is over: a datagram within
 /// 23 bytes of what such an end said it takes would cost it the match. So a line is taken to
 /// carry that much less than QUIC says. (It matters only to a line that takes less than the
-/// kit's largest: one that takes more is sent the kit's largest either way.)
+/// kit's largest: one that takes more is sent the kit's largest either way. And it is no help
+/// to an end that takes a little less than the game can be sent in: the least the game can be
+/// is what it is sent, QUIC takes that where the end would not, and the end closes its line
+/// on it, out of a match it could not have been sent. Measured in `tests/narrow.rs`: of a
+/// game whose least is 39 bytes, an end that says 42 to 70; none such is known. One that says
+/// less still is refused here, datagram by datagram, and hears nothing.)
 const QUINN_COUNTS: usize = 23;
 
 /// A room's thread's blocks, and which it is writing to.

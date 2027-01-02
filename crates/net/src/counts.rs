@@ -100,7 +100,9 @@ counted! {
         seated,
         /// Players seated, or back, on a line whose other end takes smaller datagrams than the
         /// kit's largest: theirs are made that size. (One that takes less than the game can be
-        /// sent in is here too, and what it would not take is under `send_too_large`.)
+        /// sent in is here too, and is sent the least the game can be: what QUIC would not
+        /// take of that is under `send_too_large`; what it took and the other end would not
+        /// is that end's to answer, and an end built on quinn closes the line for it.)
         seated_narrow,
         /// Players who asked for a seat when the room had none left.
         found_full,

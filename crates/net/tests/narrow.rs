@@ -2,8 +2,12 @@
 //! is over what the peer said it takes, so a seat was never sent what filled a datagram: the
 //! world as it is told to someone new. Over real sockets, 120 things of which 8 move: a peer
 //! that takes 800 bytes, or 300, is sent them all in parts of that size, nothing refused, where
-//! it had the 8 and never the rest; and one that takes less than the game can be sent in is
-//! counted.
+//! it had the 8 and never the rest; and one that takes far less than the game can be sent in
+//! is refused every datagram, and counted. (One that takes only a little less is not held
+//! here: QUIC takes what the room makes for it, and the peer closes its own line on that as a
+//! protocol error, `oversized datagram`. Tried one at a time for this game, whose least is 39
+//! bytes: a peer that says 42 to 70 closes, one that says 41 is refused them all, and one that
+//! says 71 is sent to.)
 //!
 //! (The peer is the transport library's own, which says it takes what it keeps room for: one
 //! datagram of that size at a time. Of a tick's three parts come at once it keeps one, so the
@@ -16,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use netkit_client::Client;
 use netkit_net::{Config, Server, serve};
-use netkit_room::rules;
+use netkit_room::{Replica, rules};
 use netkit_sim::math::{cos, sin};
 use netkit_sim::wire::MAX_DATAGRAM;
 use netkit_sim::{Events, Game, View, record};
@@ -160,7 +164,9 @@ async fn a_peer_that_takes_smaller_datagrams_is_sent_the_match_in_parts_that_siz
         assert!(largest > takes * 3 / 4 && largest < takes, "{takes}: {largest}");
         assert_eq!((narrow, refused), (nth, 0));
     }
-    // One that takes less than its own state and an event: nothing fits, and that is counted.
+    assert_eq!(Replica::<Herd>::LEAST, 39);
+    // One that takes far less than its own state and an event: nothing fits, and that is
+    // counted. (Forty: from 42 it is another story, at the top.)
     let (things, own, _, narrow, refused) = row("40", heard(&server, Some(40), 3.0).await);
     assert_eq!((things, own, narrow), (0, false, 3));
     assert!(refused >= 60, "{refused}");

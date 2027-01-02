@@ -233,7 +233,8 @@ impl<G: Game> Replica<G> {
     /// The player's line carries datagrams of `bytes` at most: theirs are made no larger, if that
     /// is smaller than the kit's own ([`MAX_DATAGRAM`]). Never smaller than the game can be sent
     /// in ([`LEAST`](Self::LEAST)): false for a line that takes less, whose datagrams are then
-    /// that size, and are the line's to refuse. (Until the next [`reset`](Self::reset).)
+    /// that size, and are the line's to refuse, or its other end's to take badly: nothing here
+    /// keeps them from it. (Until the next [`reset`](Self::reset).)
     pub fn limit(&mut self, bytes: usize) -> bool {
         self.limit = bytes.clamp(Self::LEAST.min(MAX_DATAGRAM), MAX_DATAGRAM);
         bytes >= Self::LEAST
