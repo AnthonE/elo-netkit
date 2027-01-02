@@ -80,6 +80,10 @@ impl Game for Chatty {
     }
     fn view(&self, seat: usize, see: &mut View<'_, Self::Entity>) {
         self.0.view(seat, see);
+        // A rock once shown is shown from then on: what a seat was shown is asked here too.
+        if see.was(Toy::SEATS) {
+            see.put(Toy::SEATS, &self.0.rocks[0]);
+        }
     }
     fn me(&self, seat: usize) -> Self::Me {
         self.0.me(seat)

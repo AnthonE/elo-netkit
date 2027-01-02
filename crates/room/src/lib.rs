@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use netkit_sim::wire::input::InputPacket;
 use netkit_sim::wire::snapshot::Header;
 use netkit_sim::wire::{DecodeError, MAX_FIELDS};
-use netkit_sim::{Events, Game, Hasher, Record, Slate, View, Who, shape};
+use netkit_sim::{Events, Game, Hasher, Record, Shown, Slate, View, Who, shape};
 
 /// Events one step may have.
 const EVENTS_A_STEP: usize = 1024;
@@ -93,6 +93,8 @@ struct Seat<G: Game> {
     unheard: u32,
     inputs: Inputs<G>,
     replica: Replica<G>,
+    /// What they were last shown ([`View::was`]).
+    shown: Shown,
 }
 
 pub struct Room<G: Game> {
@@ -221,6 +223,7 @@ impl<G: Game> Room<G> {
                     unheard: 0,
                     inputs: Inputs::default(),
                     replica: Replica::new(),
+                    shown: Shown::new::<G>(),
                 })
                 .collect(),
             held: vec![G::Input::default(); G::SEATS],
@@ -250,6 +253,7 @@ impl<G: Game> Room<G> {
         }
         self.seats[seat].inputs = Inputs::default();
         self.seats[seat].replica.reset();
+        self.seats[seat].shown.forget();
         self.sit(seat, Who::Person);
         Some(seat)
     }
@@ -299,6 +303,7 @@ impl<G: Game> Room<G> {
         s.inputs.new_line();
         let (waiting, counted) = s.replica.unheard();
         s.replica.reset();
+        s.shown.forget();
         s.replica.owe(counted);
         let unheard = s.unheard.saturating_add(waiting);
         if unheard > 0 {
@@ -423,7 +428,7 @@ impl<G: Game> Room<G> {
                 self.stats.ticks_held += 1;
                 continue;
             }
-            self.game.view(k, &mut View::new(&mut self.slate));
+            self.game.view(k, &mut View::new(&mut self.slate, &mut s.shown));
             // With no packet of theirs to time by yet, the hold says so: as long as can be said.
             let (time_echo, held_us) =
                 s.inputs.echo.map_or((0, u64::MAX), |(t, at)| (t, now_us.saturating_sub(at)));
@@ -464,9 +469,10 @@ impl<G: Game> Room<G> {
 }
 
 /// What `seat` can see, for a game's own tests: each entity's number, and it as it would arrive.
+/// (As a seat shown nothing before sees it: [`View::was`] is false of everything.)
 pub fn seen<G: Game>(game: &G, seat: usize) -> Vec<(usize, G::Entity)> {
     let mut slate = Slate::new::<G>();
-    game.view(seat, &mut View::new(&mut slate));
+    game.view(seat, &mut View::new(&mut slate, &mut Shown::new::<G>()));
     let whole = |w: &[u32]| {
         let mut all = [0; MAX_FIELDS];
         all[..w.len()].copy_from_slice(w);

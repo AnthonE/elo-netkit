@@ -49,6 +49,7 @@ error names the field.
 | something that happened: a goal, a hit | `Event`, told to all or to one seat |
 | who may hear of it, and how much | `hears(seat, event)`: the event, one with less in it, or `None`. Asked for each player an event is for |
 | what a player who missed events must still know | `retell(seat, events)`: the score, whose turn. Better: keep what lasts in `Me` or an `Entity` |
+| a thing at the edge of sight not to come and go | `see.was(id)` in `view`: whether this seat was shown it last. Once it was, show it from a little further |
 | a number the page needs too | `PAGE`, then `kit.facts.name` |
 
 `MAX_ENTITIES` counts everything `view` may put. Raise it when you add a kind.

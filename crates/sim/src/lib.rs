@@ -231,13 +231,26 @@ impl<E: Record> Events<E> {
 /// What one player sees: filled by [`Game::view`].
 pub struct View<'a, E: Record> {
     slate: &'a mut Slate<E>,
+    shown: &'a mut Shown,
 }
 
 impl<'a, E: Record> View<'a, E> {
-    /// Over a wiped `slate`.
-    pub fn new(slate: &'a mut Slate<E>) -> Self {
+    /// Over a wiped `slate`, for the seat that was last shown what `shown` holds.
+    pub fn new(slate: &'a mut Slate<E>, shown: &'a mut Shown) -> Self {
         slate.wipe();
-        Self { slate }
+        core::mem::swap(&mut shown.was, &mut shown.now);
+        shown.now.fill(0);
+        Self { slate, shown }
+    }
+
+    /// Whether entity `id` was put for this seat the last time it was shown anything: so a
+    /// thing at the edge of sight can be kept until it is well past it, and not come and go
+    /// with every step across (`near(a) || see.was(id) && a_little_further(a)`). False for a
+    /// seat just taken, or taken back on a new line. It says what [`Game::view`] put, whether
+    /// or not any of it arrived, and the game is never changed by it. (A seat whose line holds
+    /// more than it carries is shown one tick in four: this is the last it was shown.)
+    pub fn was(&self, id: usize) -> bool {
+        self.shown.was.get(id / 64).is_some_and(|w| w & 1 << (id % 64) != 0)
     }
 
     /// Shows entity `id`. The same thing keeps the same number.
@@ -253,6 +266,7 @@ impl<'a, E: Record> View<'a, E> {
         assert!(id < s.weight.len(), "entity {id} is past MAX_ENTITIES ({}): raise it", s.weight.len());
         if s.weight[id] == 0.0 {
             s.put.push(id as u32);
+            self.shown.now[id / 64] |= 1 << (id % 64);
         }
         s.weight[id] = weight.max(1e-6);
         // Shown before as the very same record, its words are made already: what most players
@@ -265,6 +279,25 @@ impl<'a, E: Record> View<'a, E> {
         let w = pack(e);
         s.words[id * s.stride..][..s.stride].copy_from_slice(&w[..s.stride]);
         (s.last[id], s.packed[id]) = (*e, true);
+    }
+}
+
+/// What one seat was shown the last time [`Game::view`] was asked for it, a bit an entity:
+/// what [`View::was`] answers from. A room keeps one for each seat.
+pub struct Shown {
+    was: Vec<u64>,
+    now: Vec<u64>,
+}
+
+impl Shown {
+    pub fn new<G: Game>() -> Self {
+        let words = G::MAX_ENTITIES.div_ceil(64);
+        Self { was: vec![0; words], now: vec![0; words] }
+    }
+
+    /// Someone else has the seat, or the same player a page that knows nothing.
+    pub fn forget(&mut self) {
+        self.now.fill(0);
     }
 }
 

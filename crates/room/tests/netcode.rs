@@ -6,7 +6,7 @@ mod rig;
 
 use netkit_room::Room;
 use netkit_room::toy::{Me, Pick, Push, SEATS, Toy, wander};
-use netkit_sim::{Game, Record, Slate, View};
+use netkit_sim::{Game, Record, Shown, Slate, View};
 use rig::{Rig, Shape};
 
 struct World {
@@ -18,7 +18,7 @@ struct World {
 
 fn see(room: &Room<Toy>, seat: usize) -> Vec<Option<Vec<u32>>> {
     let mut s = Slate::new::<Toy>();
-    room.game().view(seat, &mut View::new(&mut s));
+    room.game().view(seat, &mut View::new(&mut s, &mut Shown::new::<Toy>()));
     (0..Toy::MAX_ENTITIES).map(|k| s.get(k).map(|w| w.0.to_vec())).collect()
 }
 
