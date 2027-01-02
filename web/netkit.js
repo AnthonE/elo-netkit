@@ -100,16 +100,19 @@ export async function local(kit, { seed = Date.now(), bots = true, ping = 0, los
     if (ping) setTimeout(came, ms);
     else came();
   };
+  // A worker that failed is stopped a moment after, not here: stopped as its error is heard, the
+  // browser never reports it, and the stack in the console is all that says where a game failed.
+  const stop = () => setTimeout(() => worker.terminate());
   const seat = await new Promise((ok, no) => {
     worker.onmessage = (e) => ok(e.data.seat);
-    worker.onerror = (e) => (worker.terminate(), no(new Error(`the match stopped: ${e.message}`)));
+    worker.onerror = (e) => (stop(), no(new Error(`the match stopped: ${e.message}`)));
   });
   const match = await Match.on(kit, line, { seat, where: "local" });
   // The worker says when each datagram left it, on its own clock: the same one as this page's
   // but for where it starts.
   const left = (at) => (at - performance.timeOrigin) / 1000;
   worker.onmessage = (e) => over((came) => match.receive(e.data.b, came), left(e.data.at));
-  worker.onerror = (e) => (worker.terminate(), match.ended(`the match stopped: ${e.message}`));
+  worker.onerror = (e) => (stop(), match.ended(`the match stopped: ${e.message}`));
   return match;
 }
 
