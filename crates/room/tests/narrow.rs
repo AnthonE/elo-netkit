@@ -68,6 +68,59 @@ fn a_seat_on_a_line_of_smaller_datagrams_is_sent_the_match_in_datagrams_that_siz
     assert_eq!(played(Some(9_000), 300), played(None, 300));
 }
 
+/// The limit is the line's, not the seat's: whoever has the seat next, or has it still on
+/// another line, is sent the kit's own datagrams until their line says otherwise. (Kept, the
+/// next player would have the last one's small datagrams for the whole match, and a narrow
+/// line's own are asked again by whoever seats them.)
+#[test]
+fn a_seats_limit_goes_with_the_line_that_had_it() {
+    /// `ticks` of the match, and the largest datagram seat 0 was sent in them.
+    fn run(room: &mut Room<Toy>, pages: &mut [Client<Toy>], from: u32, ticks: u32) -> usize {
+        let (mut largest, mut buf) = (0, [0; MAX_DATAGRAM]);
+        for tick in from..from + ticks {
+            let now = 1.0 + f64::from(tick) / f64::from(Toy::TICK_HZ);
+            for (seat, page) in pages.iter_mut().enumerate() {
+                if page.update(now, wander(tick, seat))
+                    && let Some(n) = page.packet(now, &mut buf)
+                {
+                    room.receive(seat, &buf[..n], (now * 1e6) as u64).unwrap();
+                }
+            }
+            room.step();
+            room.send((now * 1e6) as u64, &mut |seat, b| {
+                largest = largest.max(if seat == 0 { b.len() } else { 0 });
+                pages[seat].receive(b, now).expect("a page reads every datagram the room sent it");
+            });
+        }
+        largest
+    }
+    let (whole, ..) = played(None, 300);
+    for back in [false, true] {
+        let mut room = Room::<Toy>::new(7, false);
+        let mut pages: Vec<Client<Toy>> = (0..Toy::SEATS).map(|_| Client::new()).collect();
+        (0..Toy::SEATS).for_each(|k| assert_eq!(room.join(), Some(k)));
+        assert!(room.limit(0, 60));
+        let narrow = run(&mut room, &mut pages, 0, 100);
+        assert!(narrow <= 60, "{narrow}");
+        if back {
+            // Their line went, and they are back on another.
+            room.hold(0);
+            assert!(room.back(0));
+            pages[0].resume();
+        } else {
+            // They left, and someone else has the seat.
+            room.leave(0);
+            assert_eq!(room.join(), Some(0));
+            pages[0] = Client::new();
+        }
+        let after = run(&mut room, &mut pages, 100, 200);
+        println!(
+            "back on a new line: {back}; largest {narrow} on the line of 60, {after} after ({whole} with no limit)"
+        );
+        assert!(after > 60, "{after}: still the size of the line that went");
+    }
+}
+
 record! { struct Wide { i0: bits(32), i1: bits(32), i2: bits(32), i3: bits(32), i4: bits(32), i5: bits(32), i6: bits(32), i7: bits(32), i8: bits(32), i9: bits(32), i10: bits(32), i11: bits(32), i12: bits(32), i13: bits(32), i14: bits(32), i15: bits(32), i16: bits(32), i17: bits(32), i18: bits(32), i19: bits(32), i20: bits(32), i21: bits(32), i22: bits(32), i23: bits(32), i24: bits(32), i25: bits(32), i26: bits(32), i27: bits(32), i28: bits(32), i29: bits(32), i30: bits(32), i31: bits(32) } }
 record! { struct Deed { a0: bits(32), a1: bits(32), a2: bits(32), a3: bits(32), a4: bits(32), a5: bits(32), a6: bits(32), a7: bits(32), a8: bits(32), a9: bits(32), a10: bits(32), a11: bits(32), a12: bits(32), a13: bits(32), a14: bits(32), a15: bits(32), a16: bits(32), a17: bits(32), a18: bits(32), a19: bits(32), a20: bits(32), a21: bits(32), a22: bits(32), a23: bits(32), a24: bits(32), a25: bits(32), a26: bits(32), a27: bits(32), a28: bits(32), a29: bits(32), a30: bits(32), a31: bits(32) } }
 
