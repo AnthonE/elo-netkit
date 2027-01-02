@@ -956,15 +956,20 @@ impl<G: Game, L: Line> Table<G, L> {
                 Err(TryRecvError::Disconnected) => return false,
             }
         }
+        // (Counted here and added once: each count is the room's and the server's, and the
+        // server's is one every room's thread writes.)
+        let (mut heard, mut late) = (0, 0);
         while let Ok(Heard { from, datagram, at }) = mail.inbox.try_recv() {
             // (A packet that isn't one is counted by the room, and is nothing worse.)
             if self.sits(from) {
                 let _ = self.room.receive(from.seat, &datagram, self.us(at));
-                gauge.add(|c| &c.datagrams_in, 1);
+                heard += 1;
             } else {
-                gauge.add(|c| &c.after_leaving, 1);
+                late += 1;
             }
         }
+        gauge.add(|c| &c.datagrams_in, heard);
+        gauge.add(|c| &c.after_leaving, late);
         gauge.people.store(self.room.people(), Ordering::Release);
         true
     }
