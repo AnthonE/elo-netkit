@@ -219,6 +219,10 @@ counted! {
         rooms_recovered,
         /// Rooms not opened because the operating system gave no randomness for their seed.
         no_randomness,
+        /// Matches' tapes kept whole as files ([`Config::tapes`](crate::Config::tapes)), and
+        /// those that were not: a file that could not be made, written or given its name.
+        tapes_kept,
+        tapes_failed,
     }
 }
 

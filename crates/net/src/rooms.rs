@@ -21,6 +21,7 @@ use wtransport::quinn;
 
 use crate::admit::{Limits, whose};
 use crate::counts::{Counts, RoomCounts, now_us, up};
+use crate::tapes::{Reel, Tapes};
 
 /// Datagrams a room may have waiting. Past it one is dropped, as any may be, and counted
 /// (`inbox_full`).
@@ -656,6 +657,8 @@ pub struct Rooms<G: Game> {
     pub tide: Arc<watch::Sender<Tide>>,
     /// Sessions seated and playing now.
     pub playing: Arc<AtomicUsize>,
+    /// Where every room's match is written down, if they are ([`crate::Config::tapes`]).
+    pub tapes: Option<Tapes>,
     _of: std::marker::PhantomData<fn() -> G>,
 }
 
@@ -686,6 +689,7 @@ impl<G: Game> Rooms<G> {
             counts: Arc::default(),
             tide: Arc::new(watch::channel(Tide::Up).0),
             playing: Arc::default(),
+            tapes: None,
             _of: std::marker::PhantomData,
         }
     }
@@ -803,6 +807,7 @@ impl<G: Game> Rooms<G> {
         let (handle, mail) = Handle::lanes(code, private, by, self.counts.clone());
         let (g, bots, hold, random) = (handle.gauge.clone(), self.bots, self.hold, self.random);
         let kept = self.kept.clone();
+        let reel = self.tapes.as_ref().map(Tapes::reel);
         up(&self.counts.server.rooms_opened);
         let run = move || {
             // Whatever ends it, a room that is over is seen to be, and counted by how it ended: a
@@ -817,7 +822,8 @@ impl<G: Game> Rooms<G> {
                 }
             }
             let _over = Over(g.clone());
-            let table = Table::<G, Connection>::keeping(Room::new(seed, bots), hold, random).charging(kept);
+            let room = if reel.is_some() { Room::taped(seed, bots) } else { Room::new(seed, bots) };
+            let table = Table::<G, Connection>::keeping(room, hold, random).charging(kept).taping(reel);
             g.made();
             run(table, &mail, &g, EMPTY);
         };
@@ -933,6 +939,8 @@ struct Table<G: Game, L: Line> {
     /// What the room had counted when its counts were last brought up to date outside it.
     told: Stats,
     began: Instant,
+    /// Where the room's tape goes, if its match is written down.
+    reel: Option<Reel>,
 }
 
 impl<G: Game, L: Line> Table<G, L> {
@@ -957,7 +965,14 @@ impl<G: Game, L: Line> Table<G, L> {
             kept_for: Arc::default(),
             told: Stats::default(),
             began: Instant::now(),
+            reel: None,
         }
+    }
+
+    /// What the room writes of its match ([`Room::taped`]) is handed to `reel` as it goes.
+    fn taping(mut self, reel: Option<Reel>) -> Self {
+        self.reel = reel;
+        self
     }
 
     /// The seats this table keeps are counted in `kept_for`, by address.
@@ -1161,6 +1176,10 @@ impl<G: Game, L: Line> Table<G, L> {
                 }
             }
         }
+        // What the room wrote of this step is on its way to a file, or waits for the next.
+        if let Some(reel) = &self.reel {
+            reel.turn(&mut self.room);
+        }
         let room = &self.room;
         gauge.people.store(room.people(), Ordering::Release);
         gauge.add(|c| &c.ticks, 1);
@@ -1172,8 +1191,12 @@ impl<G: Game, L: Line> Table<G, L> {
 
 impl<G: Game, L: Line> Drop for Table<G, L> {
     /// A room that ends (closed, or its game panicked) keeps no seat, and is charged for none.
+    /// Its tape ends with it.
     fn drop(&mut self) {
         (0..self.kept.len()).for_each(|seat| self.unkeep(seat));
+        if let Some(reel) = self.reel.take() {
+            reel.close(&mut self.room, thread::panicking());
+        }
     }
 }
 
@@ -1837,6 +1860,61 @@ mod tests {
                 ("own_whole", 15),
             ];
             assert_eq!(got, want);
+        }
+    }
+
+    /// Steps `table` `ticks` times, taking what it hands the queue when `written`.
+    fn taped(
+        table: &mut Table<Toy, Wire>,
+        from: &Receiver<crate::tapes::Block>,
+        ticks: u32,
+        written: bool,
+    ) -> Vec<u8> {
+        let (gauge, mut tape) = (Gauge::default(), vec![]);
+        for _ in 0..ticks {
+            table.step(&gauge);
+            while written && let Ok(block) = from.try_recv() {
+                tape.extend_from_slice(block.bytes());
+            }
+        }
+        tape
+    }
+
+    #[test]
+    fn a_rooms_tape_goes_to_the_queue_as_it_is_played_and_ends_with_the_room() {
+        use netkit_room::tape::{End, Played, replay};
+        let (reel, from) = Reel::alone(4);
+        let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
+        let mut tape = taped(&mut table, &from, 3_000, true);
+        assert_eq!(table.room.stats().tape_broken, 0);
+        // Once a second, so nothing of it is ever long in the room.
+        assert!(table.room.tape().len() < 64, "{} bytes wait", table.room.tape().len());
+        drop(table);
+        let last: Vec<_> = from.try_iter().collect();
+        assert!(last.last().is_some_and(|b| b.last) && last.iter().filter(|b| b.last).count() == 1);
+        last.iter().for_each(|b| tape.extend_from_slice(b.bytes()));
+        assert_eq!(replay::<Toy>(&tape), Ok(Played { ticks: 3_000, checked: 3_000, end: End::Finished }));
+    }
+
+    #[test]
+    fn a_tape_nobody_writes_is_broken_off_and_counted_and_the_room_goes_on() {
+        use netkit_room::tape::{End, Played, replay};
+        // A queue of one block, and nobody at its other end for a hundred seconds.
+        let (reel, from) = Reel::alone(1);
+        let mut table = Table::<Toy, Wire>::new(Room::taped(7, true)).taping(Some(reel));
+        let gauge = Gauge::default();
+        (0..3_000).for_each(|_| table.step(&gauge));
+        assert_eq!((count(&gauge.counts.tapes_broken), count(&gauge.counts.ticks)), (1, 3_000));
+        assert_eq!(table.room.tick(), 3_000);
+        // Read again, what there was of it comes, says where it was broken off, and is the
+        // same match up to there.
+        let mut tape = taped(&mut table, &from, 60, true);
+        assert!(table.room.tape().is_empty());
+        drop(table);
+        from.try_iter().for_each(|b| tape.extend_from_slice(b.bytes()));
+        match replay::<Toy>(&tape) {
+            Ok(Played { ticks, end: End::Broken, .. }) if ticks > 60 && ticks < 3_000 => {}
+            other => panic!("{other:?}"),
         }
     }
 

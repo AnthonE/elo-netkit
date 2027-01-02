@@ -19,6 +19,7 @@ pub mod counts;
 pub mod endpoint;
 mod rooms;
 mod session;
+mod tapes;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -73,6 +74,11 @@ pub struct Config {
     /// room has a thread of its own besides.) [`serve`] makes none: it runs on the runtime it
     /// is called from.
     pub net_threads: usize,
+    /// A folder every match is written down in as it is played: a tape a room, its seed and
+    /// all its game was handed, to play again (`netkit_room::tape::replay`). A thread of its
+    /// own writes them; no room's tick waits on it. Each holds its match's seed: not a folder to
+    /// serve. Nothing: none is kept.
+    pub tapes: Option<PathBuf>,
 }
 
 /// [`Config::net_threads`], unless said. Measured with Tag on two cores of a four-core machine,
@@ -102,6 +108,7 @@ impl Default for Config {
             grace: Duration::from_secs(5),
             hold: None,
             net_threads: NET_THREADS,
+            tapes: None,
         }
     }
 }
@@ -119,6 +126,8 @@ pub struct Server {
     /// Sessions seated and playing now.
     playing: Arc<std::sync::atomic::AtomicUsize>,
     players: Box<dyn Fn() -> usize + Send + Sync>,
+    /// The thread that writes matches down, if they are: done once every room has ended.
+    tapes: Option<std::thread::JoinHandle<()>>,
 }
 
 type Door = Arc<wtransport::Endpoint<wtransport::endpoint::endpoint_side::Server>>;
@@ -240,6 +249,11 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
     if let Some(hold) = config.hold {
         rooms.hold = hold;
     }
+    let mut writer = None;
+    if let Some(dir) = &config.tapes {
+        let (tapes, thread) = tapes::Tapes::start(dir, rooms.counts.clone())?;
+        (rooms.tapes, writer) = (Some(tapes), Some(thread));
+    }
     let rooms = Arc::new(rooms);
     tokio::spawn(take_players(door.clone(), rooms.clone(), Admission::new(config.limits), stopped.clone()));
     tokio::spawn(keep_watch(door.clone(), rooms.clone(), config.journal, stopped.clone()));
@@ -277,7 +291,7 @@ pub async fn serve<G: Game>(config: Config) -> anyhow::Result<Server> {
             tracing::error!("the page's server stopped: {e}");
         }
     });
-    Ok(Server { http, udp, cert: pinned, door, counts, stop, tide, playing, players })
+    Ok(Server { http, udp, cert: pinned, door, counts, stop, tide, playing, players, tapes: writer })
 }
 
 /// Takes connections as `admission` allows, each to its session, until the server stops.
@@ -483,9 +497,10 @@ pub fn run<G: Game>(config: Config, up: impl FnOnce(&Server)) -> anyhow::Result<
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // (Named, so that they can be told from the rooms' threads in `top -H`.)
     runtime.worker_threads(config.net_threads.max(1)).thread_name("net").enable_all();
-    runtime.build()?.block_on(async {
+    let runtime = runtime.build()?;
+    let tapes = runtime.block_on(async {
         let grace = config.grace;
-        let server = serve::<G>(config).await?;
+        let mut server = serve::<G>(config).await?;
         // Listened for before anyone is told it is up: whoever hears that may ask it to stop.
         let mut asked = Asked::listen()?;
         up(&server);
@@ -514,9 +529,22 @@ pub fn run<G: Game>(config: Config, up: impl FnOnce(&Server)) -> anyhow::Result<
             _ = server.stopped() => {}
             _ = asked.again() => {}
         }
-        Ok(())
-    })
+        anyhow::Ok(server.tapes.take())
+    })?;
+    // With the server gone every room ends, and says so on its tape: the writer is given a
+    // moment to put the last of them in their files.
+    drop(runtime);
+    if let Some(writer) = tapes {
+        let end = std::time::Instant::now() + TAPES_END;
+        while !writer.is_finished() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
 }
+
+/// How long [`run`] waits, stopping, for the matches written down to be whole in their files.
+const TAPES_END: Duration = Duration::from_secs(3);
 
 /// The signals that ask the process to stop, taken from when this is made, not from when it is
 /// waited on.

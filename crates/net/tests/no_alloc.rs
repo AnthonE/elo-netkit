@@ -95,8 +95,17 @@ impl Game for Watched {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rooms_thread_on_a_real_server_allocates_nothing() {
-    let config =
-        Config { http: "127.0.0.1:0".parse().unwrap(), udp: 0, bots: true, rooms: 1, ..Config::default() };
+    // (Its match is written down as it goes: the room's thread hands the tape on, and another
+    // writes the file.)
+    let tapes = std::env::temp_dir().join(format!("netkit-tapes-{}-heap", std::process::id()));
+    let config = Config {
+        http: "127.0.0.1:0".parse().unwrap(),
+        udp: 0,
+        bots: true,
+        rooms: 1,
+        tapes: Some(tapes.clone()),
+        ..Config::default()
+    };
     let server = serve::<Watched>(config).await.unwrap();
     let mut players = vec![];
     for seat in 0..PEOPLE {
@@ -113,12 +122,16 @@ async fn a_rooms_thread_on_a_real_server_allocates_nothing() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let (out, heard, bytes) = (count("datagrams_out"), count("datagrams_in"), count("bytes_out"));
+    assert_eq!((count("tapes_broken"), count("tapes_failed")), (0, 0));
+    let taped: u64 = std::fs::read_dir(&tapes).unwrap().map(|f| f.unwrap().metadata().unwrap().len()).sum();
+    let _ = std::fs::remove_dir_all(&tapes);
     players.iter().for_each(|p| p.abort());
     let [began, ended] = *MARKS.lock().unwrap();
     let did = ended.since(began);
     println!(
-        "{COUNTED} ticks, {PEOPLE} people: {did:?}; {out} datagrams out ({bytes} bytes), {heard} in, since the start"
+        "{COUNTED} ticks, {PEOPLE} people: {did:?}; {out} datagrams out ({bytes} bytes), {heard} in, {taped} bytes of tape in its file, since the start"
     );
+    assert!(taped > u64::from(COUNTED), "{taped} bytes of tape were written");
     // It was a match: everyone was sent every tick, and heard from on most.
     let ticks = u64::from(COUNTED);
     assert!(out >= PEOPLE as u64 * ticks && heard >= PEOPLE as u64 * ticks / 2, "{out} out, {heard} in");
