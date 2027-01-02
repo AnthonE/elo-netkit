@@ -17,8 +17,8 @@ changing Rust. For a change to `web/` alone, reload the page. `check` can run
 beside it.
 
 `cargo play --tapes DIR` writes every match down in DIR as it is played: its
-seed, who sat and left, and each act and each step's inputs as the game was
-handed them. `cargo play verify DIR` plays each again on this build and
+seed and its salt, who sat and left, and each act and each step's inputs as
+the game was handed them. `cargo play verify DIR` plays each again on this build and
 compares `hash` at every second and at the end: it names the tick by which
 one differs and the last at which it was the same (a second apart: no tick
 between is told), and says which played to their end and which only as far
@@ -27,7 +27,8 @@ differ, or whose bots go another way in their first five seconds, is
 refused, not played; any other build's is played, and named where it differs
 if its match comes to what changed. A wrong bit in a file shows as damage or
 as a match that differs, unless it changes nothing the game was handed. A
-tape holds its match's seed: DIR is not a folder to serve.
+tape holds its match's seed and salt from its first byte: DIR is not a
+folder to serve, and a tape is nobody's to see until its match is over.
 
 To see what you made, open the page in a browser you can drive. `game.match`
 in its console is the match: `game.match.me`, `game.match.things`,
@@ -64,6 +65,7 @@ error names the field.
 | what a player who missed events must still know | `retell(seat, events)`: the score, whose turn. Better: keep what lasts in `Me` or an `Entity` |
 | a thing at the edge of sight not to come and go | `see.was(id)` in `view`: whether this seat was shown it last. Once it was, show it from a little further, and no further: what is kept for good is a leak. A thing that moves is sent for those ticks too (Tag: 3% more bytes), and whoever the page calls hidden must be past the band |
 | a number the page needs too | `PAGE`, then `kit.facts.name` |
+| a roll nobody should know ahead: where the next coin lies, what a chest holds | `salted(salt)`: keep the `Salt`, and roll with `salt.dice(tick, what, who)` |
 
 `MAX_ENTITIES` counts everything `view` may put. Raise it when you add a kind.
 
@@ -82,15 +84,18 @@ its seat's view: two games that seat can't tell apart, and its bot must do
 the same in both.
 `Room::taped(seed, true)` is a room that writes its match down (`tape()`,
 `took(n)`, `end()`), and `tape::replay::<Mine>(&bytes)` plays it again.
+`Room::salted(seed, Salt::new([7; 16]), true, false)` is a room with a salt
+of its own; any other has the one of all zeros.
 
 ## The rules that matter
 
 1. **The game is a function of its inputs.** In `game/`, no clock (count
    ticks), no threads, no `HashMap` or `HashSet` (their order differs), no
    files or network, and `netkit_sim::math::sin`, never `f32::sin`. Dice come
-   from a `Pcg32` kept in the game. Clippy names most of these, and `cargo
-   play check` plays a match of bots here and in the browser's build and
-   compares them. It sees only what bots do and what `hash` covers, so put
+   from the seed (a `Pcg32`, kept in the game if it rolls on) or from the
+   room's salt (rule 4): a match is its seed, its salt and its inputs. Clippy
+   names most of these, and `cargo play check` plays a match of bots here
+   and in the browser's build, with a salt that is fixed, and compares them. It sees only what bots do and what `hash` covers, so put
    every new piece of state in `hash`: a match played again from its tape is
    held to the same number. What `stand_in` answers reaches `step` as it
    would cross, as a bot's input does.
@@ -109,6 +114,22 @@ the same in both.
    kept from those who can't see them in `hears`, which without a rule of
    yours lets everyone it was told to hear all of it. `Me` goes to its own
    seat as `me` returns it.
+   A roll is a way out as well. Whoever has watched enough rolls of a
+   `Pcg32` (where coins appeared) can work out the rest, so what must stay
+   unknown until it shows is rolled by the room's salt: sixteen bytes a
+   server draws for each room and hands to `salted` before anyone sits.
+   `salt.draw(tick, what, who)` shows nothing of the salt or of any other
+   draw. It is the same whenever asked: ask once for each thing rolled, with
+   a `what` of your own for each kind, and never with a number a player
+   picks freely. Keep the salt out of every record, event, log and `hash`,
+   and a bot off any roll not yet shown. The server says SHA-256 of it as
+   the room opens (`match.saltCommit` on the page, `salt_commit` by each
+   room in `/status.json`) and the salt once the room has closed (`revealed`
+   in `/status.json`, the last 256 rooms, while the server is up), so
+   whoever was told the one can hold the other to it. The match's tape has
+   the salt too: `verify` plays every roll again by it, and says its
+   `salt_commit`. A match in one tab has the salt of all zeros: nothing
+   there is hidden from its player.
 5. **`Input` is what is held, not what was pressed.** Send `fire` while the
    button is down, and in `step` act on the tick it wasn't down before.
 6. **An entity keeps its number for life.** If a number is used again, or a
