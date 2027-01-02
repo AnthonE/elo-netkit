@@ -267,6 +267,13 @@ pub enum Refused {
     Differs { tick: u32, same: u32 },
 }
 
+/// The salt a tape says its match was played with, if these bytes are a tape of this version:
+/// what its room committed to as it opened is made of this.
+pub fn salt(bytes: &[u8]) -> Option<Salt> {
+    let this = bytes.len() >= HEAD && bytes[..4] == MAGIC && bytes[4..6] == VERSION.to_le_bytes();
+    this.then(|| Salt::new(std::array::from_fn(|k| bytes[22 + k])))
+}
+
 /// Plays a tape again on a new game and compares [`Game::hash`] wherever the tape has it: once
 /// a second, and at its end.
 pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
@@ -285,7 +292,7 @@ pub fn replay<G: Game>(bytes: &[u8]) -> Result<Played, Refused> {
         return Err(Refused::OtherBuild { game: String::from_utf8_lossy(name).into_owned() });
     }
     let mut game = G::new(le(14, 8));
-    game.salted(Salt::new(std::array::from_fn(|k| bytes[22 + k])));
+    game.salted(salt(bytes).ok_or(Refused::NotOne)?);
     let mut held = vec![G::Input::default(); G::SEATS];
     let mut sat = vec![false; G::SEATS];
     let mut was = vec![[0u32; MAX_FIELDS]; G::SEATS];

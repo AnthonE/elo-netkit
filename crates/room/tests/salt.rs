@@ -179,6 +179,7 @@ fn the_same_seed_salt_and_inputs_are_the_same_match_and_its_tape_plays_again() {
     assert_eq!((again.ticks, again.end), (900, End::Finished));
     // The tape is where the salt is, whole, and a tape with any other is another match by the
     // first second a roll shows in.
+    assert!(netkit_room::tape::salt(&a.tape) == Some(SALT) && netkit_room::tape::salt(b"NKTP").is_none());
     let at = a.tape.windows(16).position(|w| w == SALT.bytes()).expect("the salt is on its tape");
     for bit in 0..128 {
         let mut other = a.tape.clone();
