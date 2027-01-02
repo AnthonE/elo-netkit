@@ -8,6 +8,7 @@
 mod inputs;
 pub mod leaks;
 mod replica;
+pub mod tape;
 #[doc(hidden)]
 pub mod toy;
 
@@ -18,9 +19,11 @@ use std::any::TypeId;
 use std::sync::Mutex;
 
 use netkit_sim::wire::input::InputPacket;
+use netkit_sim::wire::pack;
 use netkit_sim::wire::snapshot::Header;
 use netkit_sim::wire::{DecodeError, MAX_FIELDS};
 use netkit_sim::{Events, Game, Hasher, Record, Shown, Slate, View, Who, shape};
+use tape::Tape;
 
 /// Events one step may have.
 const EVENTS_A_STEP: usize = 1024;
@@ -84,6 +87,9 @@ pub struct Stats {
     /// way down that grew half a second longer at once counts here too: sending less mends a
     /// line that is slow, not one that is long.)
     pub ticks_held: u64,
+    /// 1 once the room's tape is broken ([`Room::taped`]): it was written faster than anyone
+    /// took it away, so it stops there and says so. The match goes on as it would have.
+    pub tape_broken: u64,
 }
 
 struct Seat<G: Game> {
@@ -109,6 +115,8 @@ pub struct Room<G: Game> {
     again: Events<G::Event>,
     slate: Slate<G::Entity>,
     stats: Stats,
+    /// The match as it is written down, if it is ([`Room::taped`]).
+    tape: Option<Tape>,
 }
 
 impl<G: Game> Room<G> {
@@ -211,6 +219,18 @@ impl<G: Game> Room<G> {
     /// let _ = Room::<Drift>::new(1, false);
     /// ```
     pub fn new(seed: u64, bots: bool) -> Self {
+        Self::make(seed, bots, false)
+    }
+
+    /// The same match, written down as it is played ([`tape`]): its seed, who sits and leaves,
+    /// and all the game is handed at every step. [`tape`](Self::tape) is what has been written,
+    /// for the caller to take away now and then ([`took`](Self::took)); a room touches no file.
+    /// It plays as one that is not taped does, to the bit.
+    pub fn taped(seed: u64, bots: bool) -> Self {
+        Self::make(seed, bots, true)
+    }
+
+    fn make(seed: u64, bots: bool, taped: bool) -> Self {
         // What players send comes inside its bounds, or there is no room to send it to.
         let () = InputPacket::<G::Input, G::Act>::BOUNDED;
         let mut room = Self {
@@ -232,6 +252,7 @@ impl<G: Game> Room<G> {
             again: Events::with_room_for(RETOLD),
             slate: Slate::new::<G>(),
             stats: Stats::default(),
+            tape: taped.then(|| Tape::new::<G>(seed)),
         };
         if bots {
             (0..G::SEATS).for_each(|s| room.sit(s, Who::Bot));
@@ -243,6 +264,41 @@ impl<G: Game> Room<G> {
         self.seats[seat].who = Some(who);
         (self.seats[seat].away, self.seats[seat].unheard) = (false, 0);
         self.game.join(seat, who);
+        if let Some(t) = &mut self.tape {
+            t.join::<G>(seat, who);
+        }
+    }
+
+    fn unsit(&mut self, seat: usize) {
+        self.game.leave(seat);
+        if let Some(t) = &mut self.tape {
+            t.leave::<G>(seat);
+        }
+    }
+
+    /// What has been written of the match and not yet taken: bytes to put after those taken
+    /// before, in order. Nothing, for a room that is not [`taped`](Self::taped). What is left
+    /// here has room for a few seconds of an ordinary match and for two of the largest steps
+    /// there can be: a tape with no room for a step is broken off there
+    /// ([`Stats::tape_broken`]), and the step is taken all the same.
+    pub fn tape(&self) -> &[u8] {
+        self.tape.as_ref().map_or(&[], Tape::bytes)
+    }
+
+    /// The first `n` bytes of [`tape`](Self::tape) are taken.
+    pub fn took(&mut self, n: usize) {
+        if let Some(t) = &mut self.tape {
+            t.took(n);
+        }
+    }
+
+    /// The match is over: the tape says so, with the tick and [`Game::hash`] it ended at. One
+    /// that stops without this was cut short.
+    pub fn end(&mut self) {
+        if let Some(t) = &mut self.tape {
+            t.end(self.tick, self.game.hash());
+            self.stats.tape_broken = u64::from(t.broken);
+        }
     }
 
     /// Seats a player: in an empty seat, or a bot's. `None` when people hold them all.
@@ -250,7 +306,7 @@ impl<G: Game> Room<G> {
         let free = |w: Option<Who>| self.seats.iter().position(|s| s.who == w);
         let seat = free(None).or_else(|| free(Some(Who::Bot)))?;
         if self.seats[seat].who.is_some() {
-            self.game.leave(seat);
+            self.unsit(seat);
         }
         self.seats[seat].inputs = Inputs::default();
         self.seats[seat].replica.reset();
@@ -264,7 +320,7 @@ impl<G: Game> Room<G> {
         if self.seats[seat].who != Some(Who::Person) {
             return;
         }
-        self.game.leave(seat);
+        self.unsit(seat);
         self.seats[seat].who = None;
         (self.seats[seat].away, self.seats[seat].unheard) = (false, 0);
         // What they did a few ticks ahead goes with them, or whoever sits here next does it.
@@ -291,6 +347,9 @@ impl<G: Game> Room<G> {
         let s = &mut self.seats[seat];
         if s.who == Some(Who::Person) {
             s.away = true;
+            if let Some(t) = &mut self.tape {
+                t.hold::<G>(seat);
+            }
         }
     }
 
@@ -319,6 +378,9 @@ impl<G: Game> Room<G> {
             s.replica.miss(unheard, &mut self.stats);
         }
         (s.away, s.unheard) = (false, 0);
+        if let Some(t) = &mut self.tape {
+            t.back::<G>(seat);
+        }
         true
     }
 
@@ -346,27 +408,53 @@ impl<G: Game> Room<G> {
     pub fn step(&mut self) {
         let next = self.tick + 1;
         for (k, s) in self.seats.iter_mut().enumerate() {
-            self.held[k] = match s.who {
+            let held = match s.who {
                 Some(Who::Person) => s.inputs.input(next),
-                Some(Who::Bot) => self.game.bot(k).crossed(),
-                None => G::Input::default(),
+                Some(Who::Bot) => self.game.bot(k),
+                None => {
+                    self.held[k] = G::Input::default();
+                    continue;
+                }
             };
+            // Whoever holds it, the game is handed it as it crosses: a player's, a bot's, and
+            // what stands in for one that never came. So its words are all of it, and a tape
+            // of them plays the same match.
+            let words = pack(&held);
+            self.held[k] = G::Input::from_words(&words);
+            if let Some(t) = &mut self.tape {
+                t.input::<G>(k, &words);
+            }
         }
         self.events.clear();
+        // (An act likewise.)
+        let (tape, events) = (&mut self.tape, &mut self.events);
+        let mut act = |game: &mut G, k: usize, a: &G::Act| {
+            let words = pack(a);
+            game.act(k, &G::Act::from_words(&words), events);
+            if let Some(t) = tape {
+                t.act::<G>(k, &words);
+            }
+        };
         for (k, s) in self.seats.iter_mut().enumerate() {
             // As many as the seat's pace allows; the rest wait their turn, and are counted.
             while let Some(a) = s.inputs.act(next) {
-                self.game.act(k, &a, &mut self.events);
+                act(&mut self.game, k, &a);
             }
             self.stats.acts_deferred += u64::from(s.inputs.deferred());
             if s.who == Some(Who::Bot)
                 && let Some(a) = self.game.bot_act(k)
             {
-                self.game.act(k, &a.crossed(), &mut self.events);
+                act(&mut self.game, k, &a);
             }
         }
         self.game.step(&self.held, &mut self.events);
         self.tick = next;
+        if let Some(t) = &mut self.tape {
+            // What the game came to goes with the step once a second: where one played again
+            // from the tape is held to it.
+            t.step::<G>(next.is_multiple_of(G::TICK_HZ.max(1)).then(|| self.game.hash()));
+            self.stats.tape_broken = u64::from(t.broken);
+        }
         for (to, e) in self.events.iter() {
             for (k, s) in self.seats.iter_mut().enumerate() {
                 if s.who == Some(Who::Person)

@@ -78,6 +78,9 @@ counted! {
         /// as it is, or one whose way down grew half a second longer at once: pressure, and
         /// nobody's fault.
         ticks_held,
+        /// Matches whose tape was broken off: written faster than it was taken away to be
+        /// kept. The match itself is not touched.
+        tapes_broken,
         /// Datagrams the room made for its players, and their bytes.
         datagrams_out,
         bytes_out,

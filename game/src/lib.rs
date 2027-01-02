@@ -387,6 +387,30 @@ mod tests {
         println!("{tags} tags, {bought} shields");
     }
 
+    /// A match written down plays again to the same `hash`, second by second: people who come,
+    /// lose their lines and go, among bots. (What it can't tell is state `hash` leaves out.)
+    #[test]
+    fn a_match_written_down_plays_again_the_same() {
+        let mut room = Room::<Tag>::taped(5, true);
+        let mut tape = vec![];
+        for n in 0..3_000 {
+            match n % 700 {
+                100 | 150 | 200 => _ = room.join(),
+                300 => room.hold(0),
+                400 => _ = room.back(0),
+                500 => (0..3).for_each(|seat| room.leave(seat)),
+                _ => {}
+            }
+            room.step();
+            tape.extend_from_slice(room.tape());
+            room.took(usize::MAX);
+        }
+        room.end();
+        tape.extend_from_slice(room.tape());
+        let again = netkit_room::tape::replay::<Tag>(&tape).expect("the same match");
+        assert_eq!((again.ticks, again.end), (3_000, netkit_room::tape::End::Finished));
+    }
+
     #[test]
     fn grass_hides_whoever_is_not_beside_you() {
         let sees = |a, b| seen(&two(a, b), 0).iter().any(|(id, _)| *id == 1);

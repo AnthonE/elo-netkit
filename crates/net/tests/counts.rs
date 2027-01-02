@@ -119,6 +119,7 @@ const NEVER_HONESTLY: &[&str] = &[
     "events_dropped",
     "event_gaps",
     "retold_dropped",
+    "tapes_broken",
     "send_crowded",
     "send_too_large",
     "send_refused",

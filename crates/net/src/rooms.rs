@@ -1179,7 +1179,7 @@ impl<G: Game, L: Line> Drop for Table<G, L> {
 
 /// Adds to the counts outside what a room has counted since it last `told`: each to its own.
 fn tell(now: &Stats, told: &Stats, gauge: &Gauge) {
-    let each: [(u64, Pick); 16] = [
+    let each: [(u64, Pick); 17] = [
         (now.datagrams - told.datagrams, |c| &c.datagrams_out),
         (now.bytes - told.bytes, |c| &c.bytes_out),
         (now.records - told.records, |c| &c.records_out),
@@ -1196,6 +1196,7 @@ fn tell(now: &Stats, told: &Stats, gauge: &Gauge) {
         (now.events_held - told.events_held, |c| &c.events_held),
         (now.records_held - told.records_held, |c| &c.records_held),
         (now.ticks_held - told.ticks_held, |c| &c.ticks_held),
+        (now.tape_broken - told.tape_broken, |c| &c.tapes_broken),
     ];
     each.into_iter().for_each(|(n, which)| gauge.add(which, n));
 }
@@ -1806,6 +1807,7 @@ mod tests {
             events_held: 11,
             records_held: 12,
             ticks_held: 16,
+            tape_broken: 17,
         };
         let gauge = Gauge::default();
         tell(&now, &Stats::default(), &gauge);
@@ -1827,6 +1829,7 @@ mod tests {
                 ("events_held", 11),
                 ("records_held", 12),
                 ("ticks_held", 16),
+                ("tapes_broken", 17),
                 ("datagrams_out", 1),
                 ("bytes_out", 2),
                 ("records_out", 13),

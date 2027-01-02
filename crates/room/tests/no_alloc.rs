@@ -12,13 +12,15 @@ static A: CountingAlloc = CountingAlloc;
 
 #[test]
 fn a_step_and_its_datagrams_allocate_nothing() {
-    let mut room = Room::<Toy>::new(3, true);
+    // The match is written down as it goes, and what is written taken away: that is in the count.
+    let mut room = Room::<Toy>::taped(3, true);
     let seats: Vec<usize> = (0..6).map(|_| room.join().unwrap()).collect();
     // One of them is on a line of small datagrams, and sent the match in more of them.
     assert!(room.limit(seats[4], 60));
     let mut clients: Vec<Client<Toy>> = seats.iter().map(|_| Client::new()).collect();
     let mut mail = [(0usize, [0u8; 1200], 0usize); 32];
     let mut now = 1.0;
+    let (mut block, mut taped) = ([0u8; 1024], 0);
     for n in 0..900 {
         let mut k = 0;
         let ((), heap) = count(|| {
@@ -29,6 +31,12 @@ fn a_step_and_its_datagrams_allocate_nothing() {
                 mail[k].2 = b.len();
                 k += 1;
             });
+            if n % 30 == 0 {
+                let len = room.tape().len().min(block.len());
+                block[..len].copy_from_slice(&room.tape()[..len]);
+                room.took(len);
+                taped += len;
+            }
         });
         assert_eq!(heap, 0, "tick {n}");
         now += 1.0 / 30.0;
@@ -55,6 +63,7 @@ fn a_step_and_its_datagrams_allocate_nothing() {
         }
     }
     assert!(room.game().picks > 100);
+    assert!(taped > 900 && room.stats().tape_broken == 0, "{taped} bytes of tape");
     assert!((150..=225).contains(&room.stats().ticks_held), "{}", room.stats().ticks_held);
 }
 

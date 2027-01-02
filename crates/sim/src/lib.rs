@@ -129,7 +129,8 @@ pub trait Game: Sized + 'static {
     }
 
     /// The input for a tick whose own never came: the last one that did, for the first few ticks
-    /// `missed`, then hands off.
+    /// `missed`, then hands off. What it answers reaches [`step`](Self::step) as it would
+    /// cross, as a bot's does: a `range` on one of its steps.
     fn stand_in(last: &Self::Input, missed: u32) -> Self::Input {
         if missed < 4 { *last } else { Self::Input::default() }
     }
