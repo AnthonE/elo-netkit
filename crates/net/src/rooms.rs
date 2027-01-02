@@ -87,12 +87,35 @@ pub trait Line: Send + 'static {
     }
 }
 
-/// What a room's thread hands QUIC its datagrams from: two blocks of this size, each used again
-/// from its start once the other is at its end, when nothing of it is still waiting to go.
+/// What a room's thread hands QUIC its datagrams from: blocks of this size, each used again
+/// from its start when nothing of it is still waiting to go. (A datagram that waits keeps its
+/// whole block, the rest of which is other lines' that went long ago: one line that carries
+/// nothing holds a block for each 64 KB the room sent while its datagrams waited, until QUIC
+/// drops them for newer ones, where it held [`DATAGRAM_SEND_BUFFER`] of its own at most.)
+///
+/// [`DATAGRAM_SEND_BUFFER`]: crate::endpoint::DATAGRAM_SEND_BUFFER
 const BLOCK: usize = 64 << 10;
 
+/// The most blocks a room's thread keeps. It begins with two and keeps one more each time QUIC
+/// still holds some of every one it has: a room that sends more in a tick than its blocks hold
+/// comes to as many as its tick takes, and makes no more.
+const BLOCKS: usize = 8;
+
+/// A room's thread's blocks, and which it is writing to.
+struct Out {
+    blocks: Vec<BytesMut>,
+    at: usize,
+}
+
 thread_local! {
-    static OUT: RefCell<[BytesMut; 2]> = RefCell::new([block(), block()]);
+    static OUT: RefCell<Out> = RefCell::new(Out {
+        blocks: {
+            let mut blocks = Vec::with_capacity(BLOCKS);
+            blocks.extend([block(), block()]);
+            blocks
+        },
+        at: 0,
+    });
 }
 
 fn block() -> BytesMut {
@@ -114,17 +137,29 @@ impl Line for Connection {
         // byte, 0. Written here into a block this thread keeps and handed to QUIC as a slice of
         // it, where the transport library makes a box for each. (Any other session: its way.)
         let sent = if self.session_id().into_u64() == 0 {
-            let whole = OUT.with_borrow_mut(|[out, last]| {
+            let whole = OUT.with_borrow_mut(|Out { blocks, at }| {
                 // A block at its end is used again from its start if QUIC has let go of all it
-                // was handed from it, and if not is changed for the one before it, which QUIC
-                // was last handed a slice of a whole block ago. Only while a line that carries
-                // nothing still holds some of both is another made, a block for 64 KB sent.
-                if out.capacity() <= datagram.len() && !out.try_reclaim(BLOCK) {
-                    std::mem::swap(out, last);
-                    if !out.try_reclaim(BLOCK) {
-                        *out = block();
+                // was handed from it, and if not the next round that QUIC has let go of is.
+                // While it holds some of each (a tick's own datagrams not yet gone, in a room
+                // that sends more in a tick than its blocks hold; or what waits on a line that
+                // carries nothing), one more is kept, and past the most kept one is made in
+                // another's place: a block for 64 KB sent.
+                if blocks[*at].capacity() <= datagram.len() && !blocks[*at].try_reclaim(BLOCK) {
+                    let kept = blocks.len();
+                    let free = (1..kept).map(|k| (*at + k) % kept).find(|&k| blocks[k].try_reclaim(BLOCK));
+                    match free {
+                        Some(k) => *at = k,
+                        None if kept < BLOCKS => {
+                            blocks.push(block());
+                            *at = kept;
+                        }
+                        None => {
+                            *at = (*at + 1) % kept;
+                            blocks[*at] = block();
+                        }
                     }
                 }
+                let out = &mut blocks[*at];
                 out.put_u8(0);
                 out.put_slice(datagram);
                 out.split().freeze()
