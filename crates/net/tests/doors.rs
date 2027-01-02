@@ -5,7 +5,8 @@
 //! library as kept in `vendor/wtransport` has the fixes), and the connection lived on outside
 //! every count. Past a ceiling on what QUIC holds a new connection is refused; and one
 //! address opening and closing connections as fast as it can, each lingering in QUIC's count
-//! while it closes, can't fill that ceiling and shut everyone else out.
+//! while it closes, can't fill that ceiling and shut everyone else out. Nor can packets that
+//! only name an address shut out whoever is there.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -518,49 +519,63 @@ async fn an_address_leaving_every_handshake_half_done_leaves_quic_nothing_of_the
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_address_someone_only_wrote_on_packets_is_let_in_all_the_same() -> anyhow::Result<()> {
-    let limits = Limits {
-        connections: 4,
-        quic_connections: 4 * QUIC_HEADROOM,
-        per_address: 2,
-        loopback_excepted: false,
-        ..Limits::default()
-    };
+async fn an_address_someone_keeps_writing_on_packets_is_let_in_while_they_do() -> anyhow::Result<()> {
+    // This machine as any other address, and the server's own numbers.
+    let limits = Limits { loopback_excepted: false, ..Limits::default() };
     let (server, at) = server(limits).await;
-    let refused = || {
-        let counts = server.counts();
-        ["refused_address_share", "refused_address_pace", "refused_server_full", "refused_quic_full"]
-            .map(|c| counts.get(c).unwrap_or(0))
-    };
-    // An address's share of first packets that say they come from someone who answers none of
-    // them: a handshake is begun for each, and runs out of time.
-    let forger = tokio::net::UdpSocket::bind("127.0.0.3:0").await?;
-    let began = Instant::now();
-    for _ in 0..limits.per_address {
-        forger.send_to(&first_packet().await?, at).await?;
+    let n = |c: &str| server.counts().get(c).unwrap_or(0);
+    // First packets that say they come from an address, four a second for two deadlines and
+    // more, from someone who answers none of them: far faster than an address may open.
+    let (began, lasts) = (Instant::now(), HANDSHAKE * 2 + Duration::from_secs(2));
+    let forger = tokio::spawn(async move {
+        let forger = tokio::net::UdpSocket::bind("127.0.0.3:0").await?;
+        let mut sent = 0;
+        while began.elapsed() < lasts {
+            forger.send_to(&first_packet().await?, at).await?;
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        anyhow::Ok(sent)
+    });
+    // Whoever is really at that address comes meanwhile, from when those packets would have
+    // had its whole share until after the first of them have run out of time and been followed
+    // by more: every time, they are in.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (mut tries, mut came, mut most) = (0, 0, 0);
+    while began.elapsed() < lasts - Duration::from_secs(1) {
+        let there = peer([127, 0, 0, 3], quinn::TransportConfig::default())?;
+        tries += 1;
+        if let Ok(Ok(conn)) =
+            tokio::time::timeout(Duration::from_secs(1), there.connect(at, "localhost")?).await
+        {
+            came += 1;
+            conn.close(0u32.into(), b"");
+        }
+        most = most.max(server.connections());
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
     }
-    assert_eq!(held(&server, limits.per_address as usize, 2.0).await, limits.per_address as usize);
-    tokio::time::sleep((began + HANDSHAKE).saturating_duration_since(Instant::now())).await;
-    // (Closed at the deadline, and QUIC's for three probe timeouts more: three seconds, of a
-    // line it never heard back from.)
-    let left = held(&server, 0, 4.0).await;
-    let past = (began + HANDSHAKE).elapsed();
-    drop(forger);
-    // Whoever is really at that address comes in: nothing is held against them.
-    let was = refused();
-    let there = peer([127, 0, 0, 3], quinn::TransportConfig::default())?;
-    let came = tokio::time::timeout(Duration::from_secs(3), there.connect(at, "localhost")?).await;
+    let sent = forger.await??;
+    let share = limits.per_address as usize;
     println!(
-        "{} packets naming an address, none answered: QUIC held them {:.2} s past their deadline and holds {left}, then its own came {}; refused {:?}",
-        limits.per_address,
-        past.as_secs_f64(),
-        if matches!(came, Ok(Ok(_))) { "in" } else { "to nothing" },
-        refused(),
+        "{sent} packets naming an address in {} s, none answered, and whoever is there came {came} times of {tries} meanwhile: {} handshakes begun, {} asked to prove the address, refused {} for its share and {} for its pace; QUIC held {most} at most",
+        lasts.as_secs(),
+        n("connections_admitted"),
+        n("connections_retried"),
+        n("refused_address_share"),
+        n("refused_address_pace"),
     );
-    assert_eq!(left, 0, "QUIC holds handshakes nobody was there for");
-    assert!(matches!(came, Ok(Ok(_))), "refused for handshakes it never began: {came:?}");
-    assert_eq!(refused(), was, "and refused at first, for something");
-    assert_eq!(server.counts().get("handshakes_timed_out"), Some(u64::from(limits.per_address)));
+    assert!(tries >= 5, "{tries} tries");
+    assert_eq!(came, tries, "shut out by packets that only named its address");
+    // The packets had half the share and no more, each deadline of the three they ran into; the
+    // rest were asked first, and held against nobody.
+    let begun = (n("connections_admitted") as usize).saturating_sub(came);
+    assert!((share / 2..=3 * share / 2).contains(&begun), "{begun} handshakes begun for the packets");
+    assert!(n("connections_retried") as usize >= sent - begun, "the rest were not asked first");
+    assert_eq!((n("refused_address_share"), n("refused_address_pace")), (0, 0));
+    // What QUIC held of them: half a share in time, and as many still closing (three probe
+    // timeouts of a line it never heard back from, three seconds), and those that came.
+    assert!(most <= 2 * share, "QUIC held {most}");
+    assert_eq!(held(&server, 0, HANDSHAKE.as_secs_f64() + 4.0).await, 0, "and holds some in the end");
     Ok(())
 }
 

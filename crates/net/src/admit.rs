@@ -6,16 +6,25 @@
 //! - **Retry under load.** With more than [`Limits::retry_above`] handshakes under way, an address
 //!   that hasn't proved it hears back (QUIC's address validation) is sent a Retry first: a flood
 //!   from spoofed addresses never gets as far as a handshake.
+//! - **Retry for an address named too often.** Anyone can write an address on a first packet,
+//!   and each one begins a handshake that is that address's until its deadline. So once half an
+//!   address's share is handshakes it hasn't proved it asked for, the next is sent a Retry
+//!   before it is counted at all: whoever is really there answers it and comes in on the other
+//!   half, and packets that only name the address never hold more than the first half, or open
+//!   faster than that.
 //! - **A share per address.** One address holds at most [`Limits::per_address`] connections,
 //!   handshaking or open, and opens no more than that many each [`HANDSHAKE`] (a bucket that
 //!   refills at that rate). Loopback is excepted: the server's own agents connect from it.
 //! - **A ceiling.** At most [`Limits::connections`] in all, counted by the passes here; and at most
 //!   [`Limits::quic_connections`] that QUIC really holds (`take_players`), so a connection that
 //!   outlives its pass can't pile up unseen. QUIC keeps a closed connection for three probe
-//!   timeouts after its pass is given back, which a peer can stretch to most of a minute (its
-//!   `max_ack_delay`): the opening rate is what keeps one address from filling that count with
-//!   connections it opens and closes, at most about `per_address × (1 + 49 s / HANDSHAKE)` of
-//!   them, and the ceiling has room over the passes' for those that close in the ordinary way.
+//!   timeouts after its pass is given back, and a probe timeout is the peer's to stretch: the
+//!   round trip QUIC measured and four times how far that varied (three round trips, of a line
+//!   measured once), and, the handshake done, the `max_ack_delay` the peer named (16.4 s at
+//!   most). A tenth of a second on this machine; on a line made four seconds there and back,
+//!   half a minute ([`CLOSING`]). The opening rate is what keeps one address from filling
+//!   that count with connections it opens and closes ([`QUIC_HEADROOM`] has the sum), and the
+//!   ceiling has room over the passes' for those that close in the ordinary way.
 //! - **A share of the rooms.** One address has at most [`Limits::rooms_per_address`] rooms open
 //!   that were opened for it by a code (`rooms.rs`). A room for whoever comes is opened only when
 //!   every other is full, so those are bounded by the seats an address's connections can take.
@@ -24,7 +33,8 @@
 //!   seated nowhere new until one is taken back or given up (`rooms.rs`, `KeptFor`).
 //! - **A deadline.** A handshake, QUIC's and WebTransport's, finishes within [`HANDSHAKE`], or
 //!   its connection is closed: whatever the peer left half done, QUIC holds it for its three
-//!   probe timeouts more and no longer (`tests/doors.rs` holds each way found of leaving one).
+//!   probe timeouts more and no longer (`tests/doors.rs` holds each way found of leaving one,
+//!   on this machine's line, where those are a tenth of a second).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -35,9 +45,27 @@ use std::time::{Duration, Instant};
 /// How long a connection's handshakes may take, QUIC's and then WebTransport's.
 pub const HANDSHAKE: Duration = Duration::from_secs(5);
 
+/// The longest QUIC keeps a connection that is closed, of one that was `age` old: its three
+/// probe timeouts, each the round trip as QUIC smoothed it and four times its variance, neither
+/// of them more than the longest round trip measured, and, the handshake done, the largest
+/// `max_ack_delay` a peer can name (2^14 ms). No round trip was measured longer than the
+/// connection had lived, and that is all that bounds it: the peer acks as late as it likes.
+pub const fn closing(age: Duration) -> Duration {
+    Duration::from_millis(3 * (5 * age.as_millis() as u64 + (1 << 14)))
+}
+
+/// [`closing`] of a connection let go at the handshake's deadline, 124 s: more than a peer can
+/// make of it that stretches its line and its `max_ack_delay` as far as they go. (Measured,
+/// with only the line stretched: 5 s at a second there and back, 30 s at four.)
+pub const CLOSING: Duration = closing(HANDSHAKE);
+
 /// How many times the passes' ceiling QUIC may hold ([`Limits::quic_connections`]): room for the
-/// connections closing (a few per address that comes and goes, and at most
-/// `per_address × (1 + 49 s / HANDSHAKE)` from one that opens and closes as fast as it's let).
+/// connections closing. A few per address that comes and goes; and from one that opens and
+/// closes as fast as it's let, stretching each as far as it can, at most its share open and
+/// `per_address × CLOSING / HANDSHAKE` closing, 25 times its share (some 200 of the default
+/// 8). Keeping them open longer to stretch them further gains it nothing: it holds its share
+/// meanwhile, so closes `per_address` each `age`, and [`closing`] grows no faster than that.
+/// Eight addresses at that for two minutes fill the room there is over the passes.
 pub const QUIC_HEADROOM: u32 = 4;
 
 /// How many connections the server takes.
@@ -101,6 +129,8 @@ pub enum Refusal {
 #[derive(Debug)]
 struct Holder {
     held: u32,
+    /// Of those, handshakes under way that began before it proved it hears back there.
+    unproved: u32,
     /// Connections it may open now (a bucket of `per_address` refilling at `per_address` a
     /// [`HANDSHAKE`]), as of `at`.
     opens: f64,
@@ -169,10 +199,18 @@ impl Admission {
         if self.open.load(Ordering::Relaxed) >= self.limits.connections {
             return Verdict::Refuse(Refusal::Full);
         }
-        let mut holder =
-            addresses.by_ip.remove(&ip).unwrap_or(Holder { held: 0, opens: f64::from(per_address), at: now });
+        let mut holder = addresses.by_ip.remove(&ip).unwrap_or(Holder {
+            held: 0,
+            unproved: 0,
+            opens: f64::from(per_address),
+            at: now,
+        });
         holder.refill(now, per_address);
-        let verdict = if !local && holder.held >= per_address {
+        // Named on as many first packets as half its share, it is asked before it is counted:
+        // what is left of the share is for whoever answers.
+        let verdict = if !local && !validated && holder.unproved >= (per_address / 2).max(1) {
+            Verdict::Retry
+        } else if !local && holder.held >= per_address {
             Verdict::Refuse(Refusal::Address)
         } else if !local && holder.opens < 1.0 {
             Verdict::Refuse(Refusal::Pace)
@@ -183,9 +221,11 @@ impl Admission {
             if !local {
                 holder.opens -= 1.0;
             }
+            let unproved = !local && !validated;
+            holder.unproved += u32::from(unproved);
             self.open.fetch_add(1, Ordering::Relaxed);
             self.handshaking.fetch_add(1, Ordering::Relaxed);
-            Verdict::Admit(Pass { admission: self.clone(), ip, handshaking: true })
+            Verdict::Admit(Pass { admission: self.clone(), ip, handshaking: true, unproved })
         };
         // An address heard from but holding nothing is kept only while its bucket isn't full.
         if !holder.idle(now, per_address) {
@@ -230,6 +270,8 @@ pub struct Pass {
     admission: Arc<Admission>,
     ip: IpAddr,
     handshaking: bool,
+    /// Its handshake began before its address was proved, and is still under way.
+    unproved: bool,
 }
 
 impl Pass {
@@ -237,6 +279,13 @@ impl Pass {
     pub fn established(&mut self) {
         if std::mem::take(&mut self.handshaking) {
             self.admission.handshaking.fetch_sub(1, Ordering::Relaxed);
+        }
+        // (Done, it has heard back there.)
+        if std::mem::take(&mut self.unproved) {
+            let mut addresses = self.admission.by_address.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = addresses.by_ip.get_mut(&self.ip) {
+                h.unproved = h.unproved.saturating_sub(1);
+            }
         }
     }
 }
@@ -369,6 +418,59 @@ mod tests {
         assert!(matches!(a.admit(ip(9), true), Verdict::Refuse(Refusal::Full)));
         drop(local);
         assert_eq!((a.open(), a.handshaking(), a.addresses()), (0, 0, 0));
+    }
+
+    #[test]
+    fn an_address_named_on_packets_keeps_half_its_share_for_whoever_answers() {
+        let a = Admission::new(Limits {
+            connections: 100,
+            per_address: 8,
+            loopback_excepted: false,
+            retry_above: 100,
+            ..Limits::default()
+        });
+        let t0 = Instant::now();
+        // First packets that name an address, far faster than it may open: half its share of
+        // handshakes are begun for them, and every one after is asked first and counted nowhere.
+        let mut forged = vec![];
+        for ms in 0..1_000 {
+            match a.admit_at(ip(1), false, t0 + Duration::from_millis(ms)) {
+                Verdict::Admit(p) => forged.push(p),
+                Verdict::Retry => {}
+                Verdict::Refuse(why) => panic!("refused {why:?}, which whoever is there would be too"),
+            }
+        }
+        assert_eq!((forged.len(), a.open()), (4, 4));
+        // Whoever is really there has answered, and has the other half, at once.
+        let mut real: Vec<Pass> = (0..4)
+            .map(|_| match a.admit_at(ip(1), true, t0 + Duration::from_secs(1)) {
+                Verdict::Admit(p) => p,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(matches!(
+            a.admit_at(ip(1), true, t0 + Duration::from_secs(1)),
+            Verdict::Refuse(Refusal::Address)
+        ));
+        // A handshake that is done was asked for: it is held against nobody's next first packet.
+        for p in &mut real {
+            p.established();
+        }
+        real.truncate(2);
+        assert!(matches!(a.admit_at(ip(1), false, t0 + HANDSHAKE * 2), Verdict::Retry));
+        // The forged ones out of time, the next first packet begins a handshake as any does.
+        drop(forged);
+        assert!(matches!(a.admit_at(ip(1), false, t0 + HANDSHAKE * 2), Verdict::Admit(_)));
+        // This machine, let off its share, is let off this too; and one with a share of one is
+        // asked from its second on.
+        let local = Admission::new(Limits { per_address: 2, ..Limits::default() });
+        let here = IpAddr::from([127, 0, 0, 1]);
+        let kept: Vec<Verdict> = (0..6).map(|_| local.admit(here, false)).collect();
+        assert!(kept.iter().all(|v| matches!(v, Verdict::Admit(_))));
+        let one = Admission::new(Limits { per_address: 1, ..Limits::default() });
+        let first = one.admit(ip(1), false);
+        assert!(matches!(first, Verdict::Admit(_)));
+        assert!(matches!(one.admit(ip(1), false), Verdict::Retry));
     }
 
     #[test]

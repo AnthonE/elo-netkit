@@ -318,12 +318,9 @@ async fn take_players<G: Game>(
                 let request = incoming.await?;
                 if request.path() != endpoint::PATH {
                     wrong_path.store(true, Ordering::Relaxed);
-                    // Taken and closed, not told "not found": an answer given, the library
-                    // keeps the connection for any stream its peer left half a header on, and
-                    // only a session taken gives a hold on it to close it by.
-                    if let Ok(line) = request.accept().await {
-                        line.close(0u32.into(), b"no such path");
-                    }
+                    // Told "not found", and dropped: closed by the library then, as kept in
+                    // `vendor/wtransport`, whatever else the peer left half done.
+                    request.not_found().await;
                     return Ok(None);
                 }
                 anyhow::Ok(Some(request.accept().await?))
