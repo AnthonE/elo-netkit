@@ -135,9 +135,6 @@ counted! {
         refused_address_share,
         /// Connections refused: their address has opened its share this while.
         refused_address_pace,
-        /// Connections refused: their address left its share of handshakes half done, while QUIC
-        /// held a pile of connections that were nobody's.
-        refused_address_stalled,
         /// Handshakes that failed, that asked for a path that isn't ours, and that ran out of time:
         /// each under one of the three.
         handshakes_failed,

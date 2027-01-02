@@ -651,7 +651,7 @@ async fn a_page_on_a_slow_line_that_loses_is_seated_all_the_same() -> anyhow::Re
     assert!(shook >= Duration::from_secs(2) && shook < HANDSHAKE, "the handshakes took {shook:?}");
     let counts = server.counts();
     for never in
-        ["handshakes_timed_out", "handshakes_failed", "refused_address_stalled", "refused_address_pace"]
+        ["handshakes_timed_out", "handshakes_failed", "refused_address_share", "refused_address_pace"]
     {
         assert_eq!(counts.get(never), Some(0), "{never}");
     }
