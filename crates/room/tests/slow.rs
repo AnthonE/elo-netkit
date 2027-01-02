@@ -259,7 +259,11 @@ fn a_way_up_that_grew_longer_or_is_full_is_sent_every_tick() {
 /// (Taking a wait that sending less has not moved in five seconds for the line's new length does
 /// that, and was not kept: a line that carries just what one tick in four is, and one that is
 /// full whatever is sent, hold their waits as steady, were sent every tick again, and heard
-/// their events far later for it.)
+/// their events far later for it. Nor does the transport's own round trip tell the two apart,
+/// which a server could hand the room: over real sockets through a relay, QUIC's read 63 ms
+/// and then 663 for a way down 600 ms longer, and 63 and then 450 to 2,446 for one that
+/// carries 8 KB a second of the 13 it is sent. What waits, waits on the path, where it is
+/// round trip to QUIC as to the acks; what QUIC keeps to send stayed empty throughout.)
 #[test]
 #[ignore = "a way down that grew half a second longer for good is sent one tick in four for good"]
 fn a_way_down_that_grew_longer_for_good_is_sent_every_tick_again_in_seconds() {
