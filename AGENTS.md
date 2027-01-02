@@ -16,6 +16,14 @@ cargo play check    # must pass before you say it's done
 changing Rust. For a change to `web/` alone, reload the page. `check` can run
 beside it.
 
+`cargo play --tapes DIR` writes every match down in DIR as it is played: its
+seed, who sat and left, and each act and each step's inputs as the game was
+handed them. `cargo play verify DIR` plays each again on this build and
+compares `hash` at every second and at the end: it names the tick by which
+one differs and the last at which it was the same, and a match of another
+build is refused, not played. A tape holds its match's seed: DIR is not a
+folder to serve.
+
 To see what you made, open the page in a browser you can drive. `game.match`
 in its console is the match: `game.match.me`, `game.match.things`,
 `game.match.health()`. `node e2e/play.mjs URL` plays it in two real browsers
@@ -67,6 +75,8 @@ so a thing shown too long fails as one shown too soon. It fails too if the
 rule kept nothing from anyone. `leaks::blind(&a, &b, seat)` holds a bot to
 its seat's view: two games that seat can't tell apart, and its bot must do
 the same in both.
+`Room::taped(seed, true)` is a room that writes its match down (`tape()`,
+`took(n)`, `end()`), and `tape::replay::<Mine>(&bytes)` plays it again.
 
 ## The rules that matter
 
@@ -76,7 +86,9 @@ the same in both.
    from a `Pcg32` kept in the game. Clippy names most of these, and `cargo
    play check` plays a match of bots here and in the browser's build and
    compares them. It sees only what bots do and what `hash` covers, so put
-   every new piece of state in `hash`.
+   every new piece of state in `hash`: a match played again from its tape is
+   held to the same number. What `stand_in` answers reaches `step` as it
+   would cross, as a bot's input does.
 2. **`step` moves a player by calling `predict`.** One piece of code, or the
    player is pulled about. `predict` sees only `Me` and the input, so whatever
    affects how someone moves (a boost, a stun) is a field of `Me`.
@@ -183,6 +195,11 @@ needs changing.
   for as long as it is so, to the end of the match if it stays. A line that carries less than about half of the
   match (more at 60 ticks a second) is still seconds behind: send less
   (fewer entities in `view`, fewer bits in `Entity`).
+- A tape that `verify` calls cut short is of a server that was killed, a game
+  that panicked (it stops before that step), or a match still being played.
+  One broken off was written faster than the disk took it (`tapes_broken` in
+  `/status.json`; `tapes_failed` is a file that could not be written): the
+  match itself was not held up.
 - Something was dropped, refused or cut off, and you want to know what:
   `/status.json` has a count for every cause under `counts` (and each
   room's own under its `counts`): those of a drop or a refusal stay at 0
@@ -229,5 +246,7 @@ way is sent again each tick while its datagram has room, so a lost datagram
 seldom makes one late. So an event is an instant (a sound, a flash, a line
 of text): what must still be true later is a field of `Me` or an `Entity`.
 
-There is no lag compensation, no saved games and no accounts here. Don't tell
+There is no lag compensation, no saved games and no accounts here (a match
+written down is played again from its start, on the server's machine:
+nothing takes one up where it stopped, and no page plays one). Don't tell
 the person there is.

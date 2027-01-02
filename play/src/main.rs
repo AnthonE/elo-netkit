@@ -10,6 +10,7 @@ use anyhow::{Context, bail, ensure};
 use game::Mine;
 use netkit_net::bot::Bot;
 use netkit_net::{Config, run};
+use netkit_room::tape::{End, Played, Refused, VERSION, replay};
 use netkit_sim::{Game, Pcg32, anything};
 
 const HELP: &str = "\
@@ -19,6 +20,8 @@ cargo play pack [target]      a folder in dist/ to upload or hand someone: the p
                               server beside it. target: another machine's, such as
                               x86_64-pc-windows-gnu
 cargo play swarm N [url]      N players with no page, for ten seconds, and how the server did
+cargo play verify DIR         every match written down in DIR (--tapes) played again on this
+                              build: the first tick one differs at, if any does
 
 options
   --http ADDR:PORT   where the page is served (127.0.0.1:8080)
@@ -33,6 +36,8 @@ options
   --hold SECS        how long a seat is kept for a player whose line has gone, if not the
                      game's own HOLD_SECS (0: a lost line is a leave)
   --net-threads N    the threads the network is given, beside a thread a room (2)
+  --tapes DIR        write every match down in DIR as it is played, to play again with
+                     verify (each holds its match's seed: not a folder to serve)
   --no-bots          leave empty seats empty
   --no-build         serve web/ as it is";
 
@@ -49,6 +54,7 @@ fn main() -> anyhow::Result<()> {
             let n = args.get(1).and_then(|n| n.parse().ok()).context("how many? cargo play swarm 50")?;
             swarm(n, args.get(2).map_or("http://127.0.0.1:8080", String::as_str))
         }
+        Some("verify") => verify(Path::new(args.get(1).context("which folder? cargo play verify DIR")?)),
         _ => play(&args),
     }
 }
@@ -94,6 +100,7 @@ fn play(args: &[String]) -> anyhow::Result<()> {
                 c.net_threads = value()?.parse().context("--net-threads is a number")?;
                 ensure!((1..=256).contains(&c.net_threads), "--net-threads is 1 to 256");
             }
+            "--tapes" => c.tapes = Some(PathBuf::from(value()?)),
             "--no-bots" => c.bots = false,
             "--no-build" => build = false,
             other => bail!("{other}? \n\n{HELP}"),
@@ -197,6 +204,71 @@ fn check() -> anyhow::Result<()> {
     );
     println!("the browser plays the same game: {here}");
     println!("all good");
+    Ok(())
+}
+
+/// Plays again every tape in `dir`, and says of each how far it is the same match.
+fn verify(dir: &Path) -> anyhow::Result<()> {
+    let tape =
+        |p: &PathBuf| p.to_string_lossy().ends_with(".tape") || p.to_string_lossy().ends_with(".tape.part");
+    let all = std::fs::read_dir(dir).with_context(|| format!("no folder {}", dir.display()))?;
+    let mut tapes: Vec<PathBuf> = all.filter_map(|e| Some(e.ok()?.path())).filter(tape).collect();
+    tapes.sort();
+    ensure!(!tapes.is_empty(), "no tapes in {}: cargo play --tapes DIR writes them", dir.display());
+    let (mut same, mut wrong, mut unplayed) = (0, 0, 0);
+    for at in &tapes {
+        let bytes = std::fs::read(at)?;
+        // (A game changed since may panic on what it was handed then: that is said, and the
+        // rest are still played.)
+        let said = match std::panic::catch_unwind(|| replay::<Mine>(&bytes)) {
+            Ok(Ok(Played { ticks, checked, end })) => {
+                same += 1;
+                match end {
+                    End::Finished => format!("{ticks} ticks, the same to its end"),
+                    End::CutShort => {
+                        format!(
+                            "{ticks} ticks and cut short (or still played), the same as far as tick {checked}"
+                        )
+                    }
+                    End::Broken => format!(
+                        "{ticks} ticks and broken off (written faster than it was kept), the same as far as tick {checked}"
+                    ),
+                }
+            }
+            Ok(Err(Refused::Differs { tick, same })) => {
+                wrong += 1;
+                format!("DIFFERS by tick {tick}: it was the same at tick {same}")
+            }
+            Ok(Err(Refused::Malformed { tick })) => {
+                wrong += 1;
+                format!("DAMAGED after {tick} ticks: nothing of ours wrote what follows")
+            }
+            Err(_) => {
+                wrong += 1;
+                "the game PANICKED playing it again".to_string()
+            }
+            Ok(Err(why)) => {
+                unplayed += 1;
+                match why {
+                    Refused::OtherBuild { game } => {
+                        format!("not played: a match of {game} as another build of it plays")
+                    }
+                    Refused::Version(v) => {
+                        format!("not played: a tape of version {v}, and this kit's is {VERSION}")
+                    }
+                    _ => "not played: not a tape".to_string(),
+                }
+            }
+        };
+        println!("{}: {said}", at.file_name().unwrap_or_default().to_string_lossy());
+    }
+    println!("{} tapes: {same} the same, {wrong} not, {unplayed} not played", tapes.len());
+    ensure!(
+        wrong == 0,
+        "a match went another way played again. Something in the game is not a function of its \
+         inputs (a clock, HashMap order, something kept outside the game), the game was changed \
+         since it was played, or the file was"
+    );
     Ok(())
 }
 

@@ -95,6 +95,8 @@ It has no lag compensation, so a fast shooter needs more than this.
 | `cargo play` | build the page, start the server |
 | `cargo play check` | lint, tests, and that the browser's build plays the same match as this machine (needs [Node](https://nodejs.org)) |
 | `cargo play swarm 100` | a hundred players with no page, against a server that's running |
+| `cargo play --tapes DIR` | the same, and every match written down in DIR as it is played |
+| `cargo play verify DIR` | each of those played again on this build: the first tick one differs at, if any does |
 | `cargo play pack` | a folder to hand someone: the server, and the page it opens |
 | `cargo play help` | the options |
 
