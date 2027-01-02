@@ -378,10 +378,9 @@ class Match {
     let k = 1;
     if (f[0]) this.me = this.#read(schema.me, f, k, this.me ?? {});
     k += schema.me.length + 1;
-    const gone = new Set(this.things.keys());
+    const first = k;
     for (let i = 0; i < count; i++) {
       const id = f[k];
-      gone.delete(id);
       // The same thing is the same object from frame to frame, so you can hang a mesh on it.
       let thing = this.things.get(id);
       if (!thing) this.things.set(id, (thing = { id }));
@@ -398,7 +397,13 @@ class Match {
       settled = s.seen ? t - s.seen > SETTLE : t - s.since > 4 * SETTLE;
       if (settled) this.settling = null;
     }
-    if (settled) for (const id of gone) this.things.delete(id);
+    // Everything shown is in `things` by now, so there is something to take out only when it
+    // holds more than was shown: no list of them is made on a frame nothing went.
+    if (settled && this.things.size > count) {
+      const here = new Set();
+      for (let i = 0, at = first; i < count; i++, at += 1 + schema.entity.length) here.add(f[at]);
+      for (const id of this.things.keys()) if (!here.has(id)) this.things.delete(id);
+    }
     const events = [];
     while (nk.nk_event(t)) events.push(this.#read(schema.event, this.floats(), 0, {}));
     // What the server had no room to keep for this player it says so of, among the events.
@@ -478,11 +483,11 @@ class Match {
       throw new TypeError(`no field "${name}": there ${fields.length ? `is ${fields.join(", ")}` : "are none"}`);
     }
     const f = this.floats();
-    fields.forEach((name, k) => (f[k] = Number(from[name] ?? 0)));
+    for (let k = 0; k < fields.length; k++) f[k] = Number(from[fields[k]] ?? 0);
   }
 
   #read(fields, f, at, into) {
-    fields.forEach((name, k) => (into[name] = f[at + k]));
+    for (let k = 0; k < fields.length; k++) into[fields[k]] = f[at + k];
     return into;
   }
 }
