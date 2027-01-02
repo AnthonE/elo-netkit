@@ -263,7 +263,16 @@ fn a_way_up_that_grew_longer_or_is_full_is_sent_every_tick() {
 /// which a server could hand the room: over real sockets through a relay, QUIC's read 63 ms
 /// and then 663 for a way down 600 ms longer, and 63 and then 450 to 2,446 for one that
 /// carries 8 KB a second of the 13 it is sent. What waits, waits on the path, where it is
-/// round trip to QUIC as to the acks; what QUIC keeps to send stayed empty throughout.)
+/// round trip to QUIC as to the acks; what QUIC keeps to send stayed empty throughout.
+/// Tried again as one guess a seat, undone if the seat is behind again within ten seconds: a
+/// lateness that stayed within 300 ms for three seconds of being sent less is taken for the
+/// line's. The three rows here then hold 0 of the last 1,500 ticks and every other row of this
+/// file and of the matrix is as it was, but a line that carries about what one tick in four is
+/// holds its wait as even with nothing lost, and the guess is only found wrong through that
+/// wait, by when it is several times as long: 20 things at 18 kb/s with 64 KB waiting were
+/// 16,433 ms old half the time where 5,250, and 90 datagrams dropped where 0; at 6 kb/s with
+/// 8 KB, 1,519 dropped where 398. Made to wait for three seconds with nothing lost besides, the
+/// row with 3% lost holds 238 of its last 1,500 and the line at 18 kb/s is as much worse.)
 #[test]
 #[ignore = "a way down that grew half a second longer for good is sent one tick in four for good"]
 fn a_way_down_that_grew_longer_for_good_is_sent_every_tick_again_in_seconds() {
