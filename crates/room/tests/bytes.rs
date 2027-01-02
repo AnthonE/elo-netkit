@@ -144,3 +144,43 @@ fn a_seeded_match_says_the_same_bytes() {
     ];
     assert_eq!(runs.map(|r| r.1), held);
 }
+
+/// One thing, and it is the record's default.
+struct Still(Toy);
+
+impl Game for Still {
+    const NAME: &'static str = "still";
+    const SEATS: usize = Toy::SEATS;
+    type Input = Push;
+    type Act = Pick;
+    type Me = Me;
+    type Entity = Mover;
+    type Event = Picked;
+
+    fn new(seed: u64) -> Self {
+        Still(Toy::new(seed))
+    }
+    fn step(&mut self, inputs: &[Push], events: &mut Events<Picked>) {
+        self.0.step(inputs, events);
+    }
+    fn view(&self, _: usize, see: &mut View<'_, Mover>) {
+        see.put(0, &Mover::default());
+    }
+    fn me(&self, seat: usize) -> Me {
+        self.0.me(seat)
+    }
+    fn hash(&self) -> u64 {
+        self.0.hash()
+    }
+}
+
+/// A thing first shown as its record's default is packed like any other: a default record's
+/// words are not all zero (a range's zero is the middle of it), so words never made are not
+/// taken for its own.
+#[test]
+fn a_thing_first_shown_as_the_default_record_is_packed() {
+    let seen = netkit_room::seen(&Still::new(1), 0);
+    let (id, e) = seen[0];
+    assert_eq!((seen.len(), id), (1, 0));
+    assert!(e.x.abs() < 0.01 && e.y.abs() < 0.01, "a default record arrived at ({}, {})", e.x, e.y);
+}
